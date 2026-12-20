@@ -1,0 +1,158 @@
+const $ = selector => document.querySelector(selector);
+const main = $('main'), query = $('#query'), results = $('#results'), saved = $('#saved');
+const narrow = matchMedia('(max-width: 940px)');
+const compact = matchMedia('(max-width: 1150px)');
+let wasm, timer, index, wrap = false;
+const decoder = new TextDecoder();
+function run(action, text = '') {
+  for (const c of text) wasm.push(c.codePointAt(0));
+  const ptr = wasm.run(action);
+  return decoder.decode(new Uint8Array(wasm.memory.buffer, ptr, wasm.length()));
+}
+function notify(text) {
+  clearTimeout(timer);
+  $('#toast').textContent = text;
+  timer = setTimeout(() => $('#toast').textContent = '', 2400);
+}
+function dismiss() {
+  results.hidden = saved.hidden = true;
+  query.blur();
+}
+function bookmarks() {
+  try {
+    const list = JSON.parse(localStorage.getItem('kex:bookmarks'));
+    if (Array.isArray(list)) return list.filter(x => typeof x === 'string' && x.startsWith('#/linux/') && x.length < 16384);
+  } catch {}
+  return [];
+}
+function draw() {
+  dismiss();
+  query.value = '';
+  const dirs = [...document.querySelectorAll('details[data-dir][open]')].map(el => el.dataset.dir);
+  const hash = location.hash;
+  main.innerHTML = hash.length < 16384 ? run(0, hash) : '';
+  query.disabled = $('#bookmarks').disabled = !$('#source');
+  if (!$('#source')) {
+    document.title = "Unavailable selection · kex";
+    main.innerHTML = '<div class="error">This revision, file or range is outside the sample. <a href="#">Open schedule()</a></div>';
+    $('#release').textContent = $('#position').textContent = '';
+    return;
+  }
+  const {version, path, range, hash: canonical} = $('#source').dataset;
+  if (!hash) history.replaceState(null, '', canonical);
+  document.title = `${path}:${range} · Linux ${version} · kex`;
+  $('#version').value = $('#release').textContent = version;
+  $('#position').textContent = `${path}:${range}`;
+  $('#save').ariaPressed = bookmarks().includes(canonical);
+  for (const d of document.querySelectorAll('details[data-dir]')) if (dirs.includes(d.dataset.dir)) d.open = true;
+  if (narrow.matches) main.classList.remove('show-tree');
+  if (compact.matches) main.classList.remove('show-context');
+  $('#wrap').ariaPressed = wrap;
+  $('#code').classList.toggle('wrap', wrap);
+  const selected = $('.selected');
+  $('#code').scrollTop = selected.offsetTop - Math.min(144, $("#code").clientHeight * 0.23);
+  const active = $('.tree a[aria-current=true]');
+  if (active.offsetTop + active.offsetHeight > $('.tree').clientHeight) $('.tree').scrollTop = active.offsetTop - 60;
+}
+function search() {
+  saved.hidden = true;
+  results.innerHTML = run(1, query.value);
+  results.hidden = false;
+  results.scrollTop = index = 0;
+  results.querySelector('a')?.classList.add('chosen');
+}
+query.onfocus = query.oninput = search;
+document.addEventListener('keydown', e => {
+  if ($('dialog[open]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 'Escape') {
+    dismiss();
+    main.classList.remove('show-context','show-tree');
+  } else if (e.key === '/' && e.target !== query) {
+    e.preventDefault(); query.focus(); query.select();
+  } else if (e.target === query) {
+    const hits = results.querySelectorAll('a');
+    if (!hits.length) return;
+    if (e.key === 'Enter') hits[index].click();
+    if (['ArrowDown','ArrowUp'].includes(e.key)) {
+      e.preventDefault();
+      hits[index].classList.remove('chosen');
+      index = (index + (e.key === 'ArrowDown' ? 1 : -1) + hits.length) % hits.length;
+      hits[index].classList.add('chosen');
+      hits[index].scrollIntoView({block:'nearest'});
+    }
+  }
+});
+$('#bookmarks').onclick = () => {
+  const open = saved.hidden;
+  dismiss();
+  saved.innerHTML = '<h3>Bookmarks</h3>' + (bookmarks().map(hash => run(3, hash)).join('') || '<p>Use the bookmark icon beside Copy link to save a selection.</p>');
+  saved.hidden = !open;
+};
+$('#helpButton').onclick = () => $('#guide').showModal();
+main.onchange = e => {
+  if (e.target.id === 'version') location.hash = run(2, e.target.value);
+  if (e.target.id === 'outline' && e.target.value) location.hash = e.target.value;
+};
+document.addEventListener('click', async e => {
+  const target = e.target.closest('a,button');
+  if (!e.target.closest('#search,#saved,#bookmarks') || target?.matches('.popup a')) dismiss();
+  if (!target) return;
+  if (target.matches('a.num') && e.shiftKey) {
+    e.preventDefault();
+    if (target.parentNode.dataset.part !== $('.selected').dataset.part) return notify('Choose lines in the same excerpt');
+    const endpoints = $('#source').dataset.range.slice(1).split('-L').map(Number);
+    const a = endpoints.includes(history.state?.anchor) ? history.state.anchor : endpoints[0];
+    const b = +target.textContent;
+    const hash = target.hash.split(':L')[0] + ':L' + (a === b ? a : `${Math.min(a,b)}-L${Math.max(a,b)}`);
+    if (hash !== location.hash) {
+      history.pushState({anchor: a}, '', hash);
+      draw();
+    }
+    return;
+  }
+  if (target.hash && target.hash === location.hash && !e.ctrlKey && !e.metaKey) {
+    e.preventDefault(); draw(); return;
+  }
+  switch (target.id) {
+    case 'files':
+      main.classList.remove('show-context');
+      main.classList.toggle(narrow.matches ? 'show-tree' : 'hide-tree'); break;
+    case 'close': case 'info':
+      main.classList.remove('show-tree');
+      main.classList.toggle(compact.matches ? 'show-context' : 'hide-context'); break;
+    case 'collapse':
+      for (const el of document.querySelectorAll('nav details')) el.open = false;
+      break;
+    case 'wrap':
+      wrap = $('#code').classList.toggle('wrap');
+      target.ariaPressed = wrap;
+      $('.selected').scrollIntoView({block:'center'}); break;
+    case 'save': {
+      const list = new Set(bookmarks()), hash = $('#source').dataset.hash;
+      const add = !list.delete(hash);
+      if (add) list.add(hash);
+      try { localStorage.setItem('kex:bookmarks', JSON.stringify([...list])); }
+      catch { return notify('Browser storage unavailable'); }
+      target.ariaPressed = add;
+      notify(add ? 'Bookmark saved' : 'Bookmark removed'); break;
+    }
+    case 'copy': {
+      const link = location.origin + location.pathname + $('#source').dataset.hash;
+      try { await navigator.clipboard.writeText(link); notify('Link copied'); }
+      catch {
+        $('#fallback input').value = link;
+        $('#fallback').showModal(); $('#fallback input').select();
+      }
+    }
+  }
+});
+try {
+  const {instance} = await WebAssembly.instantiateStreaming(fetch('kex.wasm'));
+  wasm = instance.exports;
+  history.scrollRestoration = 'manual';
+  window.onhashchange = draw;
+  draw();
+} catch (error) {
+  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build.';
+  console.error(error);
+}

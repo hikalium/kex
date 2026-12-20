@@ -1,0 +1,192 @@
+mod render;
+mod source;
+use source::{Location, Tree};
+use std::cell::RefCell;
+
+struct Explorer {
+    trees: [Tree; 2],
+    input: String,
+    output: String,
+    current: Option<Location>,
+}
+impl Explorer {
+    fn new() -> Self {
+        Self {
+            trees: [
+                Tree::parse(
+                    "v6.12",
+                    "adc218676eef25575469234709c2d87185ca223a",
+                    include_str!("../samples/v6.12.txt"),
+                ),
+                Tree::parse(
+                    "v6.6",
+                    "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
+                    include_str!("../samples/v6.6.txt"),
+                ),
+            ],
+            input: String::new(),
+            output: String::new(),
+            current: None,
+        }
+    }
+    fn resolve(&self, hash: &str) -> Option<Location> {
+        if hash.is_empty() {
+            return self.trees[0].definition("schedule");
+        }
+        let (sha, path) = hash.strip_prefix("#/linux/")?.split_once('/')?;
+        let tree = self.trees.iter().find(|t| t.sha == sha)?;
+        let (path, range) = path.rsplit_once(":L")?;
+        let (a, b) = range.split_once("-L").unwrap_or((range, range));
+        let (start, end) = (a.parse().ok()?, b.parse().ok()?);
+        let part = tree
+            .parts
+            .iter()
+            .find(|p| p.path == path && p.contains(start) && p.contains(end))?;
+        let loc = part.at(tree.sha, start, end);
+        (start <= end && loc.url() == hash).then_some(loc)
+    }
+    fn run(&mut self, action: u32) -> String {
+        let input = std::mem::take(&mut self.input);
+        if action == 0 {
+            self.current = self.resolve(&input);
+        }
+        let Some(loc) = self.current else {
+            return String::new();
+        };
+        let tree = self.trees.iter().find(|t| t.sha == loc.sha).unwrap();
+        match action {
+            0 => render::workspace(tree, loc),
+            1 => render::search(tree, input.trim()),
+            2 => self
+                .trees
+                .iter()
+                .find(|t| t.version == input)
+                .map(|target| {
+                    tree.nearest(loc)
+                        .and_then(|s| target.definition(s))
+                        .unwrap_or_else(|| target.open(loc.path))
+                        .url()
+                })
+                .unwrap_or_default(),
+            3 => self
+                .resolve(&input)
+                .map(|saved| {
+                    let t = self.trees.iter().find(|t| t.sha == saved.sha).unwrap();
+                    render::bookmark(t, saved)
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+}
+thread_local! {static APP: RefCell<Explorer> = RefCell::new(Explorer::new());}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn push(code: u32) {
+    APP.with_borrow_mut(|app| {
+        if app.input.len() < 16384 {
+            app.input.push(char::from_u32(code).unwrap_or_default());
+        }
+    });
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn run(action: u32) -> *const u8 {
+    APP.with_borrow_mut(|app| {
+        app.output = app.run(action);
+        app.output.as_ptr()
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn length() -> usize {
+    APP.with_borrow(|app| app.output.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_indexed_name_and_line_agrees_with_its_excerpt() {
+        let app = Explorer::new();
+        for t in &app.trees {
+            for p in &t.parts {
+                assert!(
+                    p.path
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+                );
+                for &(name, n) in &p.names {
+                    assert!(name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+                    assert!(p.lines[n - p.start].contains(name));
+                }
+                for i in 0..p.lines.len() {
+                    let n = p.start + i;
+                    let loc = p.at(t.sha, n, n);
+                    assert_eq!(app.resolve(&loc.url()), Some(loc));
+                    assert_eq!(t.file(p.path).filter(|part| part.contains(n)).count(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_ambiguous_or_disjoint_selections() {
+        let app = Explorer::new();
+        let url = app.resolve("").unwrap().url();
+        assert_eq!(app.resolve(&(url.clone() + "-L6788")).unwrap().end, 6788);
+        for suffix in ["-L6775", "-L6774", "-L7572", "-L99999", "-L06776", "#oops"] {
+            assert_eq!(app.resolve(&format!("{url}{suffix}")), None);
+        }
+        for bad in [
+            url.replace("adc2", "xxxx"),
+            url.replace("core.c", "../core.c"),
+            url.replace("6775", "0"),
+            url.replace("6775", "10000"),
+        ] {
+            assert_eq!(app.resolve(&bad), None);
+        }
+    }
+    #[test]
+    fn lexical_references_exclude_comments_strings_and_partial_names() {
+        let t = Tree::parse(
+            "sample",
+            "id",
+            "@@ file.c 1 foo:1\nvoid foo() {}\n/* foo\nfoo */ foobar();\n\"foo\"; // foo\nfoo(); foo();\n",
+        );
+        assert_eq!(t.refs["foo"].len(), 1);
+        assert_eq!(t.refs["foo"][0].0.start, 5);
+        let app = Explorer::new();
+        assert_eq!(
+            app.trees[0].refs["schedule"]
+                .iter()
+                .map(|r| r.0.start)
+                .collect::<Vec<_>>(),
+            [318, 6788, 6829, 6842, 7577]
+        );
+    }
+    #[test]
+    fn mixed_case_paths_and_calls_before_any_definition() {
+        let tree = Tree::parse(
+            "sample",
+            "id",
+            "@@ arch/Makefile 1 schedule:4\n * schedule(); */\nschedule();\n\nvoid schedule() {}\n",
+        );
+        assert!(render::search(&tree, "ARCH/makeFILE").contains("arch/Makefile:L4"));
+        assert_eq!(tree.refs["schedule"].len(), 1);
+        assert!(
+            render::workspace(&tree, tree.open("arch/Makefile"))
+                .contains("<code>schedule();</code>")
+        );
+    }
+    #[test]
+    fn source_and_search_are_text_not_markup() {
+        let tree = Tree::parse("fake", "abc", "@@ test.c 1 foo:1\nfoo(\"<script>&\");\n");
+        for html in [
+            render::workspace(&tree, tree.open("test.c")),
+            render::search(&tree, "<script>"),
+        ] {
+            assert!(html.contains("&lt;script&gt;&amp;"));
+            assert!(!html.contains("<script>"));
+        }
+    }
+}

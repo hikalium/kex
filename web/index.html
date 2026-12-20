@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kex · Kernel source explorer</title>
+<link rel="icon" href="data:,">
+<link rel="preload" as="image" href="scene.svg">
+<link rel="stylesheet" href="style.css">
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="searchIcon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
+  <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 21V4q0-1 1-1h10q1 0 1 1v17l-6-4z"/></symbol>
+  <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9.2 9a2.85 2.85 0 1 1 4.6 2.3Q12 12.5 12 14m0 3v.1"/></symbol>
+  <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.3.8-.6v-2.3c-3.3.7-4-1.4-4-1.4-.6-1.4-1.4-1.7-1.4-1.7-1.1-.8.1-.8.1-.8 1.2.1 1.8 1.3 1.8 1.3 1 1.8 2.8 1.3 3.5 1a2.5 2.5 0 0 1 .8-1.6c-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.3-3.2-.1-.3-.6-1.5.2-3.2 0 0 1-.3 3.3 1.2a11 11 0 0 1 6 0C17.6 4.8 18.6 5 18.6 5c.8 1.8.3 3 .2 3.3.8.8 1.3 1.9 1.3 3.2 0 4.5-2.8 5.5-5.4 5.8.5.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.7 11.7 0 0 0 12 .6"/></symbol>
+  <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 3v12m1 0q1-3 6-3t5-3"/></symbol>
+  <symbol id="commit" viewBox="0 0 24 24"><circle cx="12" cy="12" r="5"/><path d="M1 12h6m10 0h6"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="folder" viewBox="0 0 24 24"><path d="M2 6q0-2 2-2h6l2 3h8q2 0 2 2v9q0 2-2 2H4q-2 0-2-2z"/></symbol>
+  <symbol id="collapseIcon" viewBox="0 0 24 24"><path d="M8 3h11q2 0 2 2v11"/><rect x="3" y="8" width="13" height="13" rx="2"/><path d="M7 14.5h5"/></symbol>
+  <symbol id="link" viewBox="0 0 24 24"><path d="m9 8 3-3a5 5 0 1 1 7 7l-3 3m-1 1-3 3a5 5 0 1 1-7-7l3-3m1 6 6-6"/></symbol>
+  <symbol id="external" viewBox="0 0 24 24"><path d="M13 4h7v7m0-7L9 15m0-10H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-4"/></symbol>
+  <symbol id="wrapIcon" viewBox="0 0 24 24"><path d="M3 5h18M3 11h14a3.5 3.5 0 0 1 0 7h-5m2 3-3-3 3-3M3 18h3"/></symbol>
+  <symbol id="panel" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M14.5 4v16"/></symbol>
+  <symbol id="leftpanel" viewBox="0 0 24 24"><use href="#panel" transform="translate(24) scale(-1 1)"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="codeIcon" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+  <symbol id="refs" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="13" r="2.5"/><path d="M6 8v8m0-9q0 6 6 6h3"/></symbol>
+  <symbol id="mail" viewBox="0 0 24 24"><rect x="2" y="4.5" width="20" height="15" rx="2"/><path d="m3 6 9 7 9-7"/></symbol>
+</svg>
+<header>
+  <a href="#" class="brand" aria-label="kex home">
+    <svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
+      <path fill="#192e3d" d="M11 1h10v2h3v3h2v10h2v3h2v6h-4v3h-4v2H10v-2H6v-3H2v-6h2v-3h2V6h2V3h3z"/>
+      <path fill="white" d="M10 7h4v2h4V7h4v8h2v4h1v6h-4v2H11v-2H7v-6h1v-4h2z"/>
+      <path fill="#192e3d" d="M12 9h2v3h-2zm6 0h2v3h-2z"/>
+      <path fill="#ffb330" d="M13 12h6v2h-2v1h-2v-1h-2zM7 26h6v4H5v-2h2zm12 0h6v2h2v2h-8z"/>
+      <path fill="#0aa58e" d="M6 16h20v3H14v4h-4v-4H6z"/>
+    </svg>kex
+  </a>
+  <div id="search"><svg><use href="#searchIcon"/></svg><input id="query" disabled type="search" maxlength="100" autocomplete="off" spellcheck="false" aria-label="Search symbols, files, or code" placeholder="Search symbols, files, or code…"><kbd>/</kbd><div id="results" class="popup" hidden></div></div>
+  <div class="actions">
+    <button id="bookmarks" disabled title="Bookmarks"><svg><use href="#bookmark"/></svg><span>Bookmarks</span></button>
+    <button id="helpButton" title="Help and shortcuts"><svg><use href="#help"/></svg></button>
+    <a href="https://github.com/hikalium/kex" title="kex on GitHub" target="_blank" rel="noreferrer"><svg><use href="#github"/></svg></a>
+  </div>
+  <div id="saved" class="popup" hidden></div>
+</header>
+<main>Loading kernel excerpts…</main>
+<footer><span><i></i> Linux <span id="release"></span> · Sample</span><span id="position"></span><span>Click a line number to select · Shift + click for range</span></footer>
+<dialog id="guide">
+  <form method="dialog"><button title="Close"><svg><use href="#x"/></svg></button></form>
+  <h2>kex · Kernel source explorer</h2>
+  <p>This prototype includes excerpts from 12 Linux files per release. Search by name, path or code. Select a linked identifier for its indexed definition. Context shows lexical references for the preceding indexed symbol, plus curated discussions for the file. Titles, authors and dates are from commits; each title opens the linked message on lore.</p>
+  <p>Select a line number, then Shift + click another in the same excerpt to share a range. Copy link pins the commit, file and lines. Bookmarks stay in this browser. Switching releases jumps to the corresponding indexed symbol or the file’s starting selection.</p>
+  <p><kbd>/</kbd> Search &nbsp; <kbd>↑</kbd> <kbd>↓</kbd> Choose &nbsp; <kbd>Enter</kbd> Open &nbsp; <kbd>Esc</kbd> Close</p>
+  <p>Linux excerpts · GPL-2.0 · <a href="https://github.com/torvalds/linux" target="_blank" rel="noreferrer">Upstream source</a></p>
+</dialog>
+<dialog id="fallback"><form method="dialog"><button title="Close">Close</button></form><h2>Copy this link</h2><input aria-label="Permalink" readonly></dialog>
+<div id="toast" role="status"></div>
+<script type="module" src="app.js"></script>
+</html>
