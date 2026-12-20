@@ -25,26 +25,80 @@ function bookmarks() {
   } catch {}
   return [];
 }
-function draw() {
+async function inflate(response) {
+  if (!response.ok) throw new Error('Bundle unavailable');
+  const stream = response.body.pipeThrough(new DecompressionStream('deflate'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+function upload(bytes) {
+  const ptr = wasm.buffer(bytes.length);
+  new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+}
+function expand(folder) {
+  const container = folder.lastElementChild;
+  if (!container.childElementCount) container.innerHTML = run(6, folder.dataset.dir);
+}
+main.addEventListener('toggle', e => {
+  if (e.target.open && e.target.dataset.dir) expand(e.target);
+}, true);
+main.onsubmit = e => {
+  e.preventDefault();
+  const n = $('#jump input').valueAsNumber;
+  const hash = $('#source').dataset.hash.split(':L')[0] + ':L' + n;
+  if (location.hash === hash) draw();
+  else location.hash = hash;
+};
+let navigation;
+async function draw() {
   dismiss();
   query.value = '';
   const dirs = [...document.querySelectorAll('details[data-dir][open]')].map(el => el.dataset.dir);
   const hash = location.hash;
-  main.innerHTML = hash.length < 16384 ? run(0, hash) : '';
+  navigation?.abort();
+  navigation = new AbortController();
+  const {signal} = navigation;
+  const slice = hash.length < 16384 ? run(4, hash) : '';
+  if (slice && slice !== 'ready') {
+    query.disabled = $('#bookmarks').disabled = true;
+    main.textContent = 'Loading source…';
+    try {
+      const response = await fetch('v6.12/source.pack', {headers:{Range:'bytes=' + slice}, signal});
+      if (response.status !== 206 || !response.headers.get('Content-Range')?.startsWith('bytes ' + slice + '/')) {
+        await response.body?.cancel();
+        throw new Error('Server must support byte ranges');
+      }
+      const bytes = await inflate(response);
+      if (signal.aborted || hash !== location.hash) return;
+      upload(bytes);
+      if (run(5, hash) !== 'ready') throw new Error('Invalid source data');
+    } catch (error) {
+      if (signal.aborted || hash !== location.hash) return;
+      main.innerHTML = '<div class="error">Could not load source. <button id="retry">Retry</button> <a href="#">Open schedule()</a></div>';
+      $('#position').textContent = '';
+      $('#retry').onclick = draw;
+      console.error(error);
+      return;
+    }
+  }
+  main.innerHTML = slice ? run(0, hash) : '';
   query.disabled = $('#bookmarks').disabled = !$('#source');
   if (!$('#source')) {
     document.title = "Unavailable selection · kex";
-    main.innerHTML = '<div class="error">This revision, file or range is outside the sample. <a href="#">Open schedule()</a></div>';
+    main.innerHTML = '<div class="error">This revision, file or range is unavailable in this release. <a href="#">Open schedule()</a></div>';
     $('#release').textContent = $('#position').textContent = '';
     return;
   }
   const {version, path, range, hash: canonical} = $('#source').dataset;
   if (!hash) history.replaceState(null, '', canonical);
   document.title = `${path}:${range} · Linux ${version} · kex`;
-  $('#version').value = $('#release').textContent = version;
+  $('#version').value = version;
+  $('#release').textContent = version === 'v6.12' ? 'v6.12 · 86,680 files' : 'v6.6 · Sample';
   $('#position').textContent = `${path}:${range}`;
   $('#save').ariaPressed = bookmarks().includes(canonical);
-  for (const d of document.querySelectorAll('details[data-dir]')) if (dirs.includes(d.dataset.dir)) d.open = true;
+  for (const dir of dirs) {
+    const d = document.querySelector('details[data-dir="' + CSS.escape(dir) + '"]');
+    if (d && !d.open) { expand(d); d.open = true; }
+  }
   if (narrow.matches) main.classList.remove('show-tree');
   if (compact.matches) main.classList.remove('show-context');
   $('#wrap').ariaPressed = wrap;
@@ -52,7 +106,8 @@ function draw() {
   const selected = $('.selected');
   $('#code').scrollTop = selected.offsetTop - Math.min(144, $("#code").clientHeight * 0.23);
   const active = $('.tree a[aria-current=true]');
-  if (active.offsetTop + active.offsetHeight > $('.tree').clientHeight) $('.tree').scrollTop = active.offsetTop - 60;
+  active.scrollIntoView({block:'nearest', inline:'nearest'});
+  $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
 }
 function search() {
   saved.hidden = true;
@@ -147,12 +202,17 @@ document.addEventListener('click', async e => {
   }
 });
 try {
-  const {instance} = await WebAssembly.instantiateStreaming(fetch('kex.wasm'));
+  const [{instance}, index] = await Promise.all([
+    WebAssembly.instantiateStreaming(fetch('kex.wasm')),
+    fetch('v6.12/index.z').then(inflate),
+  ]);
   wasm = instance.exports;
+  upload(index);
+  if (!wasm.install_index()) throw new Error('Invalid v6.12 file index');
   history.scrollRestoration = 'manual';
   window.onhashchange = draw;
-  draw();
+  await draw();
 } catch (error) {
-  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build.';
+  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build and v6.12 bundle.';
   console.error(error);
 }

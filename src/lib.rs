@@ -1,3 +1,5 @@
+mod catalog;
+use catalog::{Catalog, Document, SHA};
 mod render;
 mod source;
 use source::{Location, Tree};
@@ -5,6 +7,8 @@ use std::cell::RefCell;
 
 struct Explorer {
     trees: [Tree; 2],
+    document: Option<Document>,
+    buffer: Vec<u8>,
     input: String,
     output: String,
     current: Option<Location>,
@@ -12,12 +16,10 @@ struct Explorer {
 impl Explorer {
     fn new() -> Self {
         Self {
+            document: None,
+            buffer: Vec::new(),
             trees: [
-                Tree::parse(
-                    "v6.12",
-                    "adc218676eef25575469234709c2d87185ca223a",
-                    include_str!("../samples/v6.12.txt"),
-                ),
+                Tree::parse("v6.12", SHA, include_str!("../samples/v6.12.txt")),
                 Tree::parse(
                     "v6.6",
                     "ffc253263a1375a65fa6c9f62a893e9767fbebfa",
@@ -38,15 +40,48 @@ impl Explorer {
         let (path, range) = path.rsplit_once(":L")?;
         let (a, b) = range.split_once("-L").unwrap_or((range, range));
         let (start, end) = (a.parse().ok()?, b.parse().ok()?);
-        let part = tree
-            .parts
-            .iter()
-            .find(|p| p.path == path && p.contains(start) && p.contains(end))?;
-        let loc = part.at(tree.sha, start, end);
+        let loc = if let Some(index) = &tree.catalog {
+            index.resolve(path, start, end)?
+        } else {
+            let part = tree
+                .parts
+                .iter()
+                .find(|p| p.path == path && p.contains(start) && p.contains(end))?;
+            part.at(tree.sha, start, end)
+        };
         (start <= end && loc.url() == hash).then_some(loc)
     }
     fn run(&mut self, action: u32) -> String {
         let input = std::mem::take(&mut self.input);
+        if action == 4 {
+            let Some(loc) = self.resolve(&input) else {
+                return String::new();
+            };
+            if loc.sha == SHA
+                && let Some(index) = &self.trees[0].catalog
+                && !self
+                    .document
+                    .as_ref()
+                    .is_some_and(|doc| doc.path == loc.path)
+            {
+                let entry = &index.files[loc.path];
+                return format!("{}-{}", entry.offset, entry.offset + entry.packed - 1);
+            }
+            return "ready".into();
+        }
+        if action == 5 {
+            let Some(loc) = self.resolve(&input).filter(|l| l.sha == SHA) else {
+                return String::new();
+            };
+            if let Some(index) = &self.trees[0].catalog {
+                self.document =
+                    Document::read(&index.files[loc.path], std::mem::take(&mut self.buffer));
+                if self.document.is_some() {
+                    return "ready".into();
+                }
+            }
+            return String::new();
+        }
         if action == 0 {
             self.current = self.resolve(&input);
         }
@@ -54,9 +89,14 @@ impl Explorer {
             return String::new();
         };
         let tree = self.trees.iter().find(|t| t.sha == loc.sha).unwrap();
+        let doc = self
+            .document
+            .as_ref()
+            .filter(|d| tree.catalog.is_some() && d.path == loc.path);
         match action {
-            0 => render::workspace(tree, loc),
-            1 => render::search(tree, input.trim()),
+            0 if tree.catalog.is_none() || doc.is_some() => render::workspace(tree, loc, doc),
+            6 => render::directory(tree, loc.path, &input),
+            1 => render::search(tree, input.trim(), doc),
             2 => self
                 .trees
                 .iter()
@@ -64,7 +104,13 @@ impl Explorer {
                 .map(|target| {
                     tree.nearest(loc)
                         .and_then(|s| target.definition(s))
-                        .unwrap_or_else(|| target.open(loc.path))
+                        .unwrap_or_else(|| {
+                            if target.catalog.is_some() || target.file(loc.path).next().is_some() {
+                                target.open(loc.path)
+                            } else {
+                                target.defs["schedule"]
+                            }
+                        })
                         .url()
                 })
                 .unwrap_or_default(),
@@ -81,6 +127,27 @@ impl Explorer {
 }
 thread_local! {static APP: RefCell<Explorer> = RefCell::new(Explorer::new());}
 
+#[unsafe(no_mangle)]
+pub extern "C" fn buffer(size: usize) -> *mut u8 {
+    APP.with_borrow_mut(|app| {
+        app.buffer.resize(size, 0);
+        app.buffer.as_mut_ptr()
+    })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn install_index() -> bool {
+    APP.with_borrow_mut(|app| {
+        if app.trees[0].catalog.is_some() {
+            return false;
+        }
+        let Ok(index) = String::from_utf8(std::mem::take(&mut app.buffer)) else {
+            return false;
+        };
+        // Catalog paths live for the lifetime of this Wasm instance, unlike document contents.
+        app.trees[0].catalog = Catalog::parse(index.leak());
+        app.trees[0].catalog.is_some()
+    })
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn push(code: u32) {
     APP.with_borrow_mut(|app| {
@@ -171,10 +238,10 @@ mod tests {
             "id",
             "@@ arch/Makefile 1 schedule:4\n * schedule(); */\nschedule();\n\nvoid schedule() {}\n",
         );
-        assert!(render::search(&tree, "ARCH/makeFILE").contains("arch/Makefile:L4"));
+        assert!(render::search(&tree, "ARCH/makeFILE", None).contains("arch/Makefile:L4"));
         assert_eq!(tree.refs["schedule"].len(), 1);
         assert!(
-            render::workspace(&tree, tree.open("arch/Makefile"))
+            render::workspace(&tree, tree.open("arch/Makefile"), None)
                 .contains("<code>schedule();</code>")
         );
     }
@@ -182,8 +249,8 @@ mod tests {
     fn source_and_search_are_text_not_markup() {
         let tree = Tree::parse("fake", "abc", "@@ test.c 1 foo:1\nfoo(\"<script>&\");\n");
         for html in [
-            render::workspace(&tree, tree.open("test.c")),
-            render::search(&tree, "<script>"),
+            render::workspace(&tree, tree.open("test.c"), None),
+            render::search(&tree, "<script>", None),
         ] {
             assert!(html.contains("&lt;script&gt;&amp;"));
             assert!(!html.contains("<script>"));

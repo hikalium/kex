@@ -30,7 +30,7 @@ test('Wasm resolves searches, lore, selection and release changes', () => {
   assert.equal(run(0, '#/invalid'),'');
 });
 
-test('all bundled files open and rendered ids are unique', async () => {
+test('all embedded samples open and rendered ids are unique', async () => {
   const shell = await readFile('target/site/index.html','utf8');
   run(0);
   for (const version of ['v6.6','v6.12']) {

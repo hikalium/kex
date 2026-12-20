@@ -154,3 +154,14 @@ dialog input {width:100%; padding:8px; border:1px solid var(--line)}
   .tools a:first-of-type {font-size:11px}
   .tools a:first-of-type svg {display:none}
 }
+.tree details>div,.tree details,.tree a,.tree summary {width:max-content; min-width:100%}
+.tree a,.tree summary {padding-right:10px}
+.tree a svg {width:16px; color:var(--sub)}
+#jump {display:flex; align-items:center; gap:6px; flex:none; white-space:nowrap; font-size:12px}
+#jump input {appearance:textfield; width:7ch; border:1px solid #cfdae1; text-align:center; border-radius:4px; background:white; padding:3px 0}
+#jump input::-webkit-inner-spin-button {appearance:none}
+.page {display:block; padding:7px 18px; text-align:center; font:13px system-ui; color:var(--teal); background:var(--soft)}
+.page:hover {background:var(--mint)}
+.crumbs {justify-content:safe end; overflow:auto; scrollbar-width:thin}
+.popup span {direction:rtl; text-align:left; unicode-bidi:plaintext}
+@media(max-width:640px){.tools a:first-of-type {display:none}.tools #wrap {margin-left:auto}}

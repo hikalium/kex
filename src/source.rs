@@ -1,3 +1,4 @@
+use crate::catalog::{Catalog, encode};
 use std::collections::BTreeMap;
 
 pub type Text = &'static str;
@@ -11,7 +12,7 @@ pub struct Location {
 }
 impl Location {
     pub fn url(self) -> String {
-        let mut hash = format!("#/linux/{}/{}:L{}", self.sha, self.path, self.start);
+        let mut hash = format!("#/linux/{}/{}:L{}", self.sha, encode(self.path), self.start);
         if self.end != self.start {
             hash.push_str(&format!("-L{}", self.end));
         }
@@ -41,6 +42,7 @@ impl Part {
 }
 
 pub struct Tree {
+    pub catalog: Option<Catalog>,
     pub version: Text,
     pub sha: Text,
     pub parts: Vec<Part>,
@@ -88,6 +90,7 @@ impl Tree {
             }
         }
         Self {
+            catalog: None,
             version,
             sha,
             parts,
@@ -105,7 +108,14 @@ impl Tree {
         if path == "kernel/sched/core.c" {
             return self.defs["schedule"];
         }
-        let p = self.file(path).next().unwrap();
+        let Some(p) = self.file(path).next() else {
+            return Location {
+                sha: self.sha,
+                path,
+                start: 1,
+                end: 1,
+            };
+        };
         let n = p.names.first().map_or(p.start, |s| s.1);
         p.at(self.sha, n, n)
     }
@@ -119,7 +129,7 @@ impl Tree {
     }
 }
 
-pub fn tokens(mut s: Text, comment: &mut bool, mut emit: impl FnMut(Text, Text)) {
+pub fn tokens<'a>(mut s: &'a str, comment: &mut bool, mut emit: impl FnMut(&'a str, Text)) {
     while !s.is_empty() {
         let c = s.as_bytes()[0];
         let (n, kind) = if *comment || s.starts_with("/*") {

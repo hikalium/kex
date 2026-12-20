@@ -43,7 +43,9 @@ test('range anchor, browser history, bookmarks and a fresh context', async t => 
   await p.goForward();
   await range('L6770-L6788');
   await click(7577, true);
-  await p.waitForSelector('#toast:text("same excerpt")');
+  await range("L6788-L7577");
+  await p.goBack();
+  await range("L6770-L6788");
   await p.click('#save');
   await p.reload();
   await range('L6770-L6788');
@@ -86,4 +88,64 @@ test('mobile panels and keyboard navigation survive unavailable storage', async 
   await p.waitForSelector('[data-range=L743]');
   await p.click('#wrap');
   assert.ok(await p.locator('#code').evaluate(el => el.scrollWidth <= el.clientWidth));
+});
+
+test('full release: directory, paths, link targets, binary, empty and last lines', async t => {
+  const p = await launch(t, 1280);
+  const jump = async n => {
+    await p.fill('#jump input',String(n));
+    await p.press('#jump input','Enter');
+    await p.waitForSelector(`[data-range=L${n}]`);
+  };
+  const search = async path => {
+    await p.fill('#query',path);
+    await p.press('#query','Enter');
+    await p.waitForSelector(`[data-path="${path}"]`);
+  };
+  await p.fill("#query", "sched");
+  assert.equal(await p.locator("#results a[href*='kernel/sched/rt.c:']").count(),1);
+  assert.equal(await p.locator("#results a[href*='include/linux/sched.h:']").count(),1);
+  await p.keyboard.press("Escape");
+  await jump(10598);
+  assert.match(await p.textContent('.selected code'),/CONFIG_SCHED_CLASS_EXT/);
+  await p.click('.page');
+  await p.waitForSelector('[data-range=L8550]');
+  await p.click('[data-dir="Documentation/"]>summary');
+  await p.click('[title="Documentation/Changes"]');
+  await p.waitForSelector('[data-path="Documentation/Changes"]');
+  assert.equal(await p.textContent('.selected code'),'process/changes.rst');
+  await search('include/uapi/linux/netfilter/xt_CONNMARK.h');
+  await search('include/uapi/linux/netfilter/xt_connmark.h');
+  await search('Documentation/images/logo.gif');
+  assert.match(await p.textContent('.selected code'),/47 49 46 38/);
+  await search('drivers/s390/crypto/zcrypt_cex2a.c');
+  assert.equal(await p.textContent('.selected code'),'Empty file');
+  await search('tools/testing/selftests/devices/probe/boards/Dell Inc.,XPS 13 9300.yaml');
+  assert.match(p.url(),/Dell%20Inc\.%2CXPS%2013%209300.yaml:L1$/);
+  await p.reload();
+  await p.waitForSelector('.selected');
+  assert.match(await p.textContent('.selected code'),/SPDX/);
+  await search('drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h');
+  await jump(222948);
+  assert.equal(await p.textContent('.selected code'),'#endif');
+  assert.ok(await p.locator('.line').count() <= 2048);
+  await p.evaluate(() => location.hash = location.hash.replace('222948','222949'));
+  await p.waitForSelector('.error');
+  await p.click('.error a');
+  await p.waitForSelector('[data-range=L6775]');
+  await p.selectOption('#version','v6.6');
+  await p.waitForSelector('[data-range=L6764]');
+  await p.click('.num[href$=L9026]',{modifiers:['Shift']});
+  await p.waitForSelector('#toast:text("same excerpt")');
+});
+
+test('local server serves explicit ranges only', async () => {
+  const url = origin + '/v6.12/source.pack';
+  for (const Range of ['bytes=9-1','bytes=0-999999999','bytes=1-2,4-5','']) {
+    assert.equal((await fetch(url,{headers:{Range}})).status,416);
+  }
+  const res = await fetch(url,{headers:{Range:'bytes=0-99'}});
+  assert.equal(res.status,206);
+  assert.match(res.headers.get('Content-Range'),/^bytes 0-99\//);
+  assert.equal((await res.arrayBuffer()).byteLength,100);
 });

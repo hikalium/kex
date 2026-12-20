@@ -1,3 +1,4 @@
+use crate::catalog::{Document, PAGE, encode};
 use crate::source::{Location, Text, Tree, tokens};
 use std::fmt::Write;
 
@@ -10,7 +11,13 @@ fn icon(id: &str) -> String {
     format!("<svg aria-hidden='true'><use href='#{id}'/></svg>")
 }
 fn file_icon(path: &str) -> String {
-    let ext = if path.ends_with(".c") { "C" } else { "H" };
+    let ext = match path.rsplit('.').next() {
+        Some("c") => "C",
+        Some("h") => "H",
+        Some("rs") => "R",
+        Some("S" | "s") => "S",
+        _ => return icon("codeIcon"),
+    };
     format!("<b class='ext {ext}'>{ext}</b>")
 }
 fn files(t: &Tree) -> impl Iterator<Item = Text> + '_ {
@@ -21,40 +28,46 @@ fn files(t: &Tree) -> impl Iterator<Item = Text> + '_ {
         changed
     })
 }
-fn tree_html(t: &Tree, current: Text) -> String {
+pub fn directory(t: &Tree, current: Text, dir: &str) -> String {
     let mut html = String::new();
-    let mut stack = Vec::new();
-    for path in files(t) {
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut prefix = String::new();
-        let mut dirs = Vec::new();
-        for folder in dir.split('/').filter(|s| !s.is_empty()) {
-            prefix.push_str(folder);
-            prefix.push('/');
-            dirs.push((prefix.clone(), folder));
-        }
-        let common = stack.iter().zip(&dirs).take_while(|(a, b)| a == b).count();
-        html.push_str(&"</details>".repeat(stack.len() - common));
-        for (depth, (prefix, folder)) in dirs.iter().enumerate().skip(common) {
-            let open = if current.starts_with(prefix) {
+    let depth = dir.matches('/').count();
+    let mut child = |path: Text| {
+        let name = &path[dir.len()..];
+        if let Some(folder) = name.strip_suffix('/') {
+            let open = if current.starts_with(path) {
                 "open"
             } else {
                 ""
             };
-            write!(html,"<details data-dir='{prefix}' {open}><summary style='--depth:{depth}'>{}{}{folder}</summary>",icon("right"),icon("folder")).unwrap();
+            write!(html,"<details data-dir='{path}' {open}><summary style='--depth:{depth}'>{}{}{folder}</summary><div>",icon("right"),icon("folder")).unwrap();
+            if !open.is_empty() || t.catalog.is_none() {
+                html.push_str(&directory(t, current, path));
+            }
+            html.push_str("</div></details>");
+        } else {
+            write!(html,"<a href='{}' style='--depth:{depth}' aria-current='{}' title='{path}'>{}{name}</a>", t.open(path).url(),path==current,file_icon(path)).unwrap();
         }
-        stack = dirs;
-        write!(
-            html,
-            "<a href='{}' style='--depth:{}' aria-current='{}'>{}{name}</a>",
-            t.open(path).url(),
-            stack.len(),
-            path == current,
-            file_icon(path)
-        )
-        .unwrap();
+    };
+    if let Some(index) = &t.catalog {
+        if let Some(children) = index.dirs.get(dir) {
+            for path in children {
+                child(path);
+            }
+        }
+    } else {
+        let mut last = "";
+        for path in files(t) {
+            if let Some(suffix) = path.strip_prefix(dir) {
+                let item = suffix
+                    .find('/')
+                    .map_or(path, |pos| &path[..=dir.len() + pos]);
+                if item != last {
+                    child(item);
+                    last = item;
+                }
+            }
+        }
     }
-    html.push_str(&"</details>".repeat(stack.len()));
     html
 }
 fn kind(name: &str) -> Text {
@@ -73,7 +86,7 @@ fn badge(name: &str) -> String {
     };
     format!("<b class='badge'>{mark}</b>")
 }
-fn highlight(t: &Tree, word: Text, token: Text, output: &mut String) {
+fn highlight(t: &Tree, word: &str, token: Text, output: &mut String) {
     let class = if token != "id" {
         token
     } else if let Some(loc) = t.definition(word) {
@@ -132,25 +145,91 @@ fn highlight(t: &Tree, word: Text, token: Text, output: &mut String) {
         write!(output, "<span class='{class}'>{}</span>", escape(word)).unwrap();
     }
 }
-fn code(t: &Tree, loc: Location) -> String {
+fn row(
+    t: &Tree,
+    loc: Location,
+    n: usize,
+    line: &str,
+    part: usize,
+    comment: &mut bool,
+    html: &mut String,
+) {
+    let selected = if (loc.start..=loc.end).contains(&n) {
+        "selected"
+    } else {
+        ""
+    };
+    let url = Location {
+        start: n,
+        end: n,
+        ..loc
+    }
+    .url();
+    write!(html,"<div class='line {selected}' data-part='{part}'><a class='num' href='{url}' title='Shift + click to select a range'>{n}</a><code>").unwrap();
+    if line.len() > 8192 || !(loc.path.ends_with(".c") || loc.path.ends_with(".h")) {
+        html.push_str(&escape(line));
+    } else {
+        tokens(line, comment, |word, token| highlight(t, word, token, html));
+    }
+    html.push_str("</code></div>");
+}
+fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
     let mut html = String::new();
-    for part in t.file(loc.path) {
-        if !html.is_empty() {
-            html.push_str("<div class='gap'>···</div>");
+    if let Some(doc) = doc {
+        let first = loc
+            .start
+            .saturating_sub(PAGE / 4)
+            .max(1)
+            .min(doc.len().saturating_sub(PAGE - 1).max(1));
+        let last = (first + PAGE - 1).min(doc.len());
+        let link = |n| {
+            Location {
+                start: n,
+                end: n,
+                ..loc
+            }
+            .url()
+        };
+        if first > 1 {
+            write!(
+                html,
+                "<a class='page' href='{}'>↑ Previous lines · 1–{}</a>",
+                link(first - 1),
+                first - 1
+            )
+            .unwrap();
         }
-        let mut comment = part.in_comment;
-        for (i, line) in part.lines.iter().enumerate() {
-            let n = part.start + i;
-            let selected = if (loc.start..=loc.end).contains(&n) {
-                "selected"
-            } else {
-                ""
-            };
-            write!(html,"<div class='line {selected}' data-part='{}'><a class='num' href='{}' title='Shift + click to select a range'>{n}</a><code>",part.start,part.at(t.sha,n,n).url()).unwrap();
-            tokens(line, &mut comment, |word, token| {
-                highlight(t, word, token, &mut html)
-            });
-            html.push_str("</code></div>");
+        let mut comment = doc.in_comment(first);
+        for n in first..=last {
+            row(t, loc, n, doc.line(n), 1, &mut comment, &mut html);
+        }
+        if last < doc.len() {
+            write!(
+                html,
+                "<a class='page' href='{}'>↓ Next lines · {}–{}</a>",
+                link(last + 1),
+                last + 1,
+                doc.len()
+            )
+            .unwrap();
+        }
+    } else {
+        for part in t.file(loc.path) {
+            if !html.is_empty() {
+                html.push_str("<div class='gap'>···</div>");
+            }
+            let mut comment = part.in_comment;
+            for (i, line) in part.lines.iter().enumerate() {
+                row(
+                    t,
+                    loc,
+                    part.start + i,
+                    line,
+                    part.start,
+                    &mut comment,
+                    &mut html,
+                );
+            }
         }
     }
     html
@@ -167,7 +246,8 @@ pub fn bookmark(t: &Tree, loc: Location) -> String {
     )
 }
 
-pub fn search(t: &Tree, q: &str) -> String {
+pub fn search(t: &Tree, q: &str, doc: Option<&Document>) -> String {
+    let original = q;
     let q = q.to_ascii_lowercase();
     let mut results = Vec::new();
     for (&name, &loc) in &t.defs {
@@ -185,38 +265,80 @@ pub fn search(t: &Tree, q: &str) -> String {
             ));
         }
     }
-    for path in files(t) {
-        let lower = path.to_ascii_lowercase();
+    let mut paths = Vec::new();
+    let mut add_file = |path: Text, lower: &str| {
         if lower.contains(&q) {
-            results.push(((lower != q, 0, path.len()), bookmark(t, t.open(path))));
+            let exact = lower == q || lower.rsplit('/').next() == Some(q.as_str());
+            paths.push(((!exact, usize::from(path != original), path.len()), path));
+        }
+    };
+    if let Some(index) = &t.catalog {
+        for entry in index.files.values() {
+            add_file(entry.path, &entry.lower);
+        }
+    } else {
+        for path in files(t) {
+            add_file(path, &path.to_ascii_lowercase());
         }
     }
+    let mut count = results.len() + paths.len();
+    if paths.len() > 100 {
+        paths.select_nth_unstable(100);
+        paths.truncate(100);
+    }
+    paths.sort_unstable();
+    results.extend(
+        paths
+            .into_iter()
+            .map(|(rank, path)| (rank, bookmark(t, t.open(path)))),
+    );
     results.sort_by_key(|x| x.0);
     if !q.is_empty() {
-        for p in &t.parts {
-            for (i, line) in p.lines.iter().enumerate() {
-                if line.to_ascii_lowercase().contains(&q) {
-                    let n = p.start + i;
+        let mut hit = |path: Text, n: usize, line: &str| {
+            if line.to_ascii_lowercase().contains(&q) {
+                count += 1;
+                if results.len() < 100 {
+                    let loc = Location {
+                        sha: t.sha,
+                        path,
+                        start: n,
+                        end: n,
+                    };
+                    let preview: String = line.trim().chars().take(180).collect();
                     results.push((
                         (true, 0, 0),
                         format!(
-                            "<a href='{}'>{}<span>{}<small>{}:{n}</small></span></a>",
-                            p.at(t.sha, n, n).url(),
+                            "<a href='{}'>{}<span>{}<small>{path}:{n}</small></span></a>",
+                            loc.url(),
                             icon("codeIcon"),
-                            escape(line.trim()),
-                            p.path
+                            escape(&preview)
                         ),
                     ));
                 }
             }
+        };
+        if let Some(doc) = doc {
+            for n in 1..=doc.len() {
+                hit(doc.path, n, doc.line(n));
+            }
+        }
+        for p in &t.parts {
+            if doc.is_some_and(|d| d.path == p.path) {
+                continue;
+            }
+            for (i, line) in p.lines.iter().enumerate() {
+                hit(p.path, p.start + i, line);
+            }
         }
     }
-    let mut html = format!(
-        "<h3>{} matches · {} excerpts</h3>",
-        results.len(),
-        t.version
-    );
-    for (_, row) in results {
+    let scope = if doc.is_some() {
+        "paths, current file &amp; samples"
+    } else {
+        "excerpts"
+    };
+    let more = if count > 100 { " · first 100" } else { "" };
+    let mut html = format!("<h3>{count} matches{more} · {} {scope}</h3>", t.version);
+    for (_, row) in results.into_iter().take(100) {
         html.push_str(&row);
     }
     html
@@ -301,12 +423,12 @@ fn context(t: &Tree, loc: Location) -> String {
     for (title, author, date, id, sha) in links {
         write!(html,"<article><a target='_blank' rel='noreferrer' href='https://lore.kernel.org/all/{id}/'>{title}{}</a><a class='meta' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{sha}' title='Commit author and date · {sha}'>Commit: {author} · {date}</a></article>",icon("external")).unwrap();
     }
-    let query = t.nearest(loc).unwrap_or(loc.path);
+    let query = encode(t.nearest(loc).unwrap_or(loc.path)).replace('/', "%2F");
     write!(html,"<a class='lore' href='https://lore.kernel.org/all/?q={query}' target='_blank' rel='noreferrer'>Search lore.kernel.org {}</a></details>",icon("external")).unwrap();
     html
 }
 
-pub fn workspace(t: &Tree, loc: Location) -> String {
+pub fn workspace(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
     let mut options = String::new();
     let nearest = t.nearest(loc);
     for &(name, n) in t.file(loc.path).flat_map(|p| &p.names) {
@@ -322,6 +444,31 @@ pub fn workspace(t: &Tree, loc: Location) -> String {
         )
         .unwrap();
     }
+    let jump = if let Some(index) = &t.catalog {
+        let e = &index.files[loc.path];
+        let label = match e.kind {
+            "hex" => "Hex · ",
+            "empty" => "Empty · ",
+            "link" => "Symlink · ",
+            "bytes" => "Latin-1 · ",
+            _ => "",
+        };
+        format!(
+            "<form id='jump'><span>{label}</span><input aria-label='Go to line' type='number' min='1' max='{}' value='{}' required><span>/ {}</span></form>",
+            e.lines, loc.start, e.lines
+        )
+    } else {
+        String::new()
+    };
+    let outline = if options.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<label>{}<select id='outline' aria-label='Jump to symbol'><option value=''>Jump to symbol</option>{options}</select>{}</label>",
+            badge(nearest.unwrap_or("")),
+            icon("down")
+        )
+    };
     let mut crumbs = String::new();
     for p in loc.path.split('/') {
         if !crumbs.is_empty() {
@@ -337,31 +484,29 @@ pub fn workspace(t: &Tree, loc: Location) -> String {
     <div class='tree'>{}</div><div class='scene' aria-hidden='true'></div></nav>
     <section id='source' data-hash='{url}' data-version='{}' data-path='{}' data-range='{range}'>
     <div class='bar'><button id='files' title='Toggle files'>{}</button><div class='crumbs'>{crumbs}</div><button id='save' title='Bookmark selection'>{}</button><button id='copy' aria-label='Copy link' title='Copy link'>{}<span>Copy link</span></button><button id='info' title='Toggle context'>{}</button></div>
-    <div class='tools'><label>{}<select id='outline' aria-label='Jump to symbol'><option value=''>Jump to symbol</option>{options}</select>{}</label>
+    <div class='tools'>{outline}{jump}
     <a title='View commit {}' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{}'>{}{}</a><button id='wrap' aria-pressed='false' title='Wrap lines'>{}</button><a title='Full file on GitHub' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/blob/{}/{}#{range}'>{}</a></div>
-    <div id='code' tabindex='0' aria-label='Source excerpt'><div class='lines'>{}</div></div></section>
+    <div id='code' tabindex='0' aria-label='Source code'><div class='lines'>{}</div></div></section>
     <aside><div class='bar'>{}Context<button id='close' title='Hide context'>{}</button></div><div class='context'>{}</div></aside>"#,
         icon("branch"),
         icon("down"),
         icon("collapseIcon"),
-        tree_html(t, loc.path),
+        directory(t, loc.path, ""),
         t.version,
         loc.path,
         icon("leftpanel"),
         icon("bookmark"),
         icon("link"),
         icon("panel"),
-        badge(nearest.unwrap_or("")),
-        icon("down"),
         t.sha,
         t.sha,
         icon("commit"),
         t.sha.get(..10).unwrap_or(t.sha),
         icon("wrapIcon"),
         t.sha,
-        loc.path,
+        encode(loc.path),
         icon("external"),
-        code(t, loc),
+        code(t, loc, doc),
         icon("panel"),
         icon("x"),
         context(t, loc)
