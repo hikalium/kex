@@ -94,7 +94,8 @@ impl Explorer {
             .as_ref()
             .filter(|d| tree.catalog.is_some() && d.path == loc.path);
         match action {
-            0 if tree.catalog.is_none() || doc.is_some() => render::workspace(tree, loc, doc),
+            0 => render::workspace(tree, loc, doc),
+            7 if doc.is_some() => render::code(tree, loc, doc),
             6 => render::directory(tree, loc.path, &input),
             1 => render::search(tree, input.trim(), doc),
             2 => self

@@ -74,6 +74,8 @@ summary::-webkit-details-marker {display:none}
 .tools svg {width:16px}
 .badge {display:inline-grid; place-items:center; font:bold 14px var(--mono); height:19px; width:19px; background:#efeafd; color:#7241c0; border-radius:4px; flex:none}
 #code {flex:auto; color:#273446; font:14px/24px var(--mono); tab-size:4; overflow-anchor:none}
+.source-status {display:flex; justify-content:center; align-items:center; gap:12px; padding:30px 12px; color:var(--sub); font:14px system-ui}
+.source-status button,.source-status a {color:var(--teal); text-decoration:underline}
 .lines {width:100%; position:relative; padding:12px 0}
 .line {display:flex; min-height:24px}
 #code:not(.wrap) .line {content-visibility:auto; contain-intrinsic-size:auto 24px; width:max-content; min-width:100%}

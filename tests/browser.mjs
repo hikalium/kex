@@ -24,7 +24,7 @@ async function launch(t, width, args = []) {
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
   await page.goto(origin + '/?tracking=discard');
-  await page.waitForSelector('[data-range=L6775]');
+  await page.waitForSelector('[data-range=L6775] .selected');
   return page;
 }
 
@@ -100,7 +100,7 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   const search = async path => {
     await p.fill('#query',path);
     await p.press('#query','Enter');
-    await p.waitForSelector(`[data-path="${path}"]`);
+    await p.waitForSelector(`[data-path="${path}"] .selected`);
   };
   await p.fill("#query", "sched");
   assert.equal(await p.locator("#results a[href*='kernel/sched/rt.c:']").count(),1);
@@ -112,7 +112,7 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.waitForSelector('[data-range=L8550]');
   await p.click('[data-dir="Documentation/"]>summary');
   await p.click('[title="Documentation/Changes"]');
-  await p.waitForSelector('[data-path="Documentation/Changes"]');
+  await p.waitForSelector('[data-path="Documentation/Changes"] .selected');
   assert.equal(await p.textContent('.selected code'),'process/changes.rst');
   await search('include/uapi/linux/netfilter/xt_CONNMARK.h');
   await search('include/uapi/linux/netfilter/xt_connmark.h');
@@ -132,7 +132,7 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.evaluate(() => location.hash = location.hash.replace('222948','222949'));
   await p.waitForSelector('.error');
   await p.click('.error a');
-  await p.waitForSelector('[data-range=L6775]');
+  await p.waitForSelector('[data-range=L6775] .selected');
   await p.selectOption('#version','v6.6');
   await p.waitForSelector('[data-range=L6764]');
   await p.click('.num[href$=L9026]',{modifiers:['Shift']});
@@ -148,4 +148,60 @@ test('local server serves explicit ranges only', async () => {
   assert.equal(res.status,206);
   assert.match(res.headers.get('Content-Range'),/^bytes 0-99\//);
   assert.equal((await res.arrayBuffer()).byteLength,100);
+});
+
+test('only source content waits for a file; the tree stays live across switches and retry', {timeout:30000}, async t => {
+  const p = await launch(t, 1440);
+  const tree = await p.locator('.tree').elementHandle();
+  await p.locator('[title="kernel/sched/fair.c"]').scrollIntoViewIfNeeded();
+  const top = await tree.evaluate(el => el.scrollTop);
+  const pending = Promise.withResolvers();
+  await p.route('**/source.pack', route => pending.resolve(route), {times:1});
+  await p.click('[title="kernel/sched/fair.c"]');
+  const request = await pending.promise;
+  assert.ok(await tree.evaluate(el => el.isConnected), 'file switch removed the file tree');
+  assert.equal(await tree.evaluate(el => el.scrollTop), top);
+  assert.ok(await p.isVisible('#code [role=status]:text("Loading source")'));
+  assert.ok(await p.isVisible('aside'));
+  assert.equal(await p.getAttribute('.tree [aria-current=true]', 'title'), 'kernel/sched/fair.c');
+  assert.ok(await p.isEnabled('#query'));
+  assert.ok(await p.isEnabled('#bookmarks'));
+  await p.click('#wrap');
+  await p.click('[title="kernel/sched/idle.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/idle.c"] .selected');
+  await request.continue();
+  assert.ok(await tree.evaluate(el => el.isConnected));
+  assert.equal(await p.getAttribute('#wrap', 'aria-pressed'), 'true');
+  await p.context().setOffline(true);
+  await p.click('[title="kernel/sched/fair.c"]');
+  await p.waitForSelector('#code #retry');
+  assert.ok(await tree.evaluate(el => el.isConnected));
+  await p.context().setOffline(false);
+  const retry = Promise.withResolvers();
+  await p.route('**/source.pack', route => retry.resolve(route), {times:1});
+  await p.click('#retry');
+  const retried = await retry.promise;
+  await p.click('[data-dir="Documentation/"]>summary');
+  await p.waitForSelector('[title="Documentation/Changes"]');
+  const scrolled = await tree.evaluate(el => el.scrollTop);
+  await retried.continue();
+  await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
+  assert.ok(await tree.evaluate(el => el.isConnected));
+  assert.ok(await p.isVisible('[title="Documentation/Changes"]'));
+  assert.equal(await tree.evaluate(el => el.scrollTop), scrolled);
+  assert.equal(await p.locator('#code [role=status], #retry').count(), 0);
+});
+
+test('tree keeps shared folders across versions and reveals a collapsed selection', async t => {
+  const p = await launch(t, 1440);
+  await p.click('[data-dir="mm/"]>summary');
+  await p.waitForSelector('[title="mm/memory.c"]');
+  await p.selectOption('#version', 'v6.6');
+  await p.waitForSelector('[data-range=L6764] .selected');
+  assert.ok(await p.isVisible('[title="mm/memory.c"]'));
+  await p.click('#collapse');
+  assert.equal(await p.isVisible('.tree [aria-current=true]'), false);
+  await p.click('.num[href$=L6765]');
+  await p.waitForSelector('[data-range=L6765] .selected');
+  assert.ok(await p.isVisible('.tree [aria-current=true]'));
 });

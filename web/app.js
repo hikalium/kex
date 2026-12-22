@@ -70,41 +70,50 @@ main.onsubmit = e => {
   if (location.hash === hash) draw();
   else location.hash = hash;
 };
+function openFolder(dir) {
+  const folder = document.querySelector('details[data-dir="' + CSS.escape(dir) + '"]');
+  if (!folder || folder.open) return;
+  expand(folder);
+  folder.open = true;
+}
+function showWorkspace(html) {
+  const view = document.createElement('template');
+  view.innerHTML = html;
+  const next = view.content.querySelector('#source');
+  if (next.dataset.version === $('#source')?.dataset.version) {
+    $('#source').replaceWith(next);
+    $('aside').replaceWith(view.content.querySelector('aside'));
+  } else {
+    const open = [...main.querySelectorAll('details[data-dir][open]')];
+    main.replaceChildren(view.content);
+    for (const folder of open) openFolder(folder.dataset.dir);
+  }
+  const {path} = next.dataset;
+  const tree = $('.tree');
+  for (const match of path.matchAll(/\//g)) openFolder(path.slice(0, match.index + 1));
+  const active = tree.querySelector('[aria-current=true]');
+  const target = tree.querySelector('a[title="' + CSS.escape(path) + '"]');
+  if (active && active !== target) active.ariaCurrent = 'false';
+  target.ariaCurrent = 'true';
+  target.scrollIntoView({block:'nearest', inline:'nearest'});
+}
 let navigation;
 async function draw() {
   dismiss();
   query.value = '';
-  const dirs = [...document.querySelectorAll('details[data-dir][open]')].map(el => el.dataset.dir);
   const hash = location.hash;
   navigation?.abort();
   navigation = new AbortController();
   const {signal} = navigation;
   const slice = hash.length < 16384 ? run(4, hash) : '';
-  if (slice && slice !== 'ready') {
-    query.disabled = $('#bookmarks').disabled = true;
-    main.textContent = 'Loading source…';
-    try {
-      const bytes = await sourceBytes(slice, signal);
-      if (signal.aborted || hash !== location.hash) return;
-      upload(bytes);
-      if (run(5, hash) !== 'ready') throw new Error('Invalid source data');
-    } catch (error) {
-      if (signal.aborted || hash !== location.hash) return;
-      main.innerHTML = '<div class="error">Could not load source. <button id="retry">Retry</button> <a href="#">Open schedule()</a></div>';
-      $('#position').textContent = '';
-      $('#retry').onclick = draw;
-      console.error(error);
-      return;
-    }
-  }
-  main.innerHTML = slice ? run(0, hash) : '';
-  query.disabled = $('#bookmarks').disabled = !$('#source');
-  if (!$('#source')) {
+  query.disabled = $('#bookmarks').disabled = !slice;
+  if (!slice) {
     document.title = "Unavailable selection · kex";
     main.innerHTML = '<div class="error">This revision, file or range is unavailable in this release. <a href="#">Open schedule()</a></div>';
     $('#release').textContent = $('#position').textContent = '';
     return;
   }
+  showWorkspace(run(0, hash));
   const {version, path, range, hash: canonical} = $('#source').dataset;
   if (!hash) history.replaceState(null, '', canonical);
   document.title = `${path}:${range} · Linux ${version} · kex`;
@@ -112,19 +121,31 @@ async function draw() {
   $('#release').textContent = version === 'v6.12' ? 'v6.12 · 86,680 files' : 'v6.6 · Sample';
   $('#position').textContent = `${path}:${range}`;
   $('#save').ariaPressed = bookmarks().includes(canonical);
-  for (const dir of dirs) {
-    const d = document.querySelector('details[data-dir="' + CSS.escape(dir) + '"]');
-    if (d && !d.open) { expand(d); d.open = true; }
-  }
   if (narrow.matches) main.classList.remove('show-tree');
   if (compact.matches) main.classList.remove('show-context');
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
-  const selected = $('.selected');
-  $('#code').scrollTop = selected.offsetTop - Math.min(144, $("#code").clientHeight * 0.23);
-  const active = $('.tree a[aria-current=true]');
-  active.scrollIntoView({block:'nearest', inline:'nearest'});
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
+  const code = $('#code');
+  if (slice !== 'ready') {
+    code.setAttribute('aria-busy', 'true');
+    try {
+      const bytes = await sourceBytes(slice, signal);
+      if (signal.aborted || !code.isConnected) return;
+      upload(bytes);
+      if (run(5, canonical) !== 'ready') throw new Error('Invalid source data');
+      code.querySelector('.lines').innerHTML = run(7);
+    } catch (error) {
+      if (signal.aborted || !code.isConnected) return;
+      code.innerHTML = '<div class="source-status" role="alert">Could not load source. <button id="retry">Retry</button> <a href="#">Open schedule()</a></div>';
+      $('#retry').onclick = draw;
+      console.error(error);
+      return;
+    } finally {
+      code.removeAttribute('aria-busy');
+    }
+  }
+  code.scrollTop = code.querySelector('.selected').offsetTop - Math.min(144, code.clientHeight * 0.23);
 }
 function search() {
   saved.hidden = true;
@@ -198,7 +219,7 @@ document.addEventListener('click', async e => {
     case 'wrap':
       wrap = $('#code').classList.toggle('wrap');
       target.ariaPressed = wrap;
-      $('.selected').scrollIntoView({block:'center'}); break;
+      $('.selected')?.scrollIntoView({block:'center'}); break;
     case 'save': {
       const list = new Set(bookmarks()), hash = $('#source').dataset.hash;
       const add = !list.delete(hash);

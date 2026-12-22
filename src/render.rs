@@ -173,7 +173,10 @@ fn row(
     }
     html.push_str("</code></div>");
 }
-fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
+pub fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
+    if t.catalog.is_some() && doc.is_none() {
+        return "<div class='source-status' role='status'>Loading source…</div>".into();
+    }
     let mut html = String::new();
     if let Some(doc) = doc {
         let first = loc
