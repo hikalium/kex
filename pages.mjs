@@ -1,5 +1,4 @@
 import {mkdir, copyFile, readFile, rm, writeFile} from 'node:fs/promises';
-import {createReadStream} from 'node:fs';
 
 const from = 'target/site';
 const to = 'target/pages';
@@ -13,7 +12,7 @@ for (const asset of ['app.js', 'style.css', 'scene.svg', 'kex.wasm', 'v6.12/inde
 const html = await readFile(`${from}/index.html`, 'utf8');
 await writeFile(`${to}/index.html`, html.replace('<html ', `<html data-chunk-size="${chunkSize}" `));
 
-let part = 0;
-for await (const bytes of createReadStream(`${from}/v6.12/source.pack`, {highWaterMark:chunkSize})) {
-  await writeFile(`${to}/v6.12/${part++}.bin`, bytes);
+const pack = await readFile(`${from}/v6.12/source.pack`);
+for (let pos = 0; pos < pack.length; pos += chunkSize) {
+  await writeFile(`${to}/v6.12/${pos / chunkSize}.bin`, pack.subarray(pos, pos + chunkSize));
 }
