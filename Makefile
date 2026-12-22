@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := build
-.PHONY: build serve check bundle
+.PHONY: build serve check bundle pages
 
 bundle:
 	cargo run --release --locked --bin bundle
@@ -15,7 +15,10 @@ build: target/site/v6.12/index.z target/site/v6.12/source.pack
 serve: build
 	node serve.mjs
 
-check: build
+pages: build
+	node pages.mjs
+
+check: pages
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
 	cargo test

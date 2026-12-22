@@ -12,6 +12,12 @@ Rust stable（edition 2024）、`wasm32-unknown-unknown` ターゲット、Git�
 
 テストには Chromium と `npm ci` で入る `playwright-core` を使います。ブラウザが `/usr/bin/chromium` 以外にある場合は環境変数 `CHROMIUM` に実行ファイルのパスを指定してください。`make check` で rustfmt、Clippy、Rust、Wasm、ブラウザの各検査を実行します。
 
+## GitHub Pages での公開
+
+[GitHub Actions](.github/workflows/pages.yml) は `main` または `mock/kernel-explorer` への push で `make check` を実行し、全検査に合格すると `target/pages/` の内容だけを公開します。初回はリポジトリの **Settings → Pages → Build and deployment → Source** で **GitHub Actions** を選びます。`mock/kernel-explorer` から公開する場合、**Settings → Environments → github-pages** で許可されているブランチを確認し、`main` だけなら `mock/kernel-explorer` を追加してください。
+
+`make pages` で同じ静的サイトを作れます。`make pages` は、`Range` に対応しないサーバーでも配信できるように、`source.pack` を 256 KiB ずつのファイルに分けます。ブラウザは、開いたソースの本文を含む分割ファイルだけを取得します。
+
 ## Linux v6.12 のバンドルを再生成する
 
 ```sh

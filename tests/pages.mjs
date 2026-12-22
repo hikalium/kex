@@ -1,0 +1,64 @@
+import assert from 'node:assert/strict';
+import {once} from 'node:events';
+import {readFile, readdir} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import test from 'node:test';
+import {chromium} from 'playwright-core';
+
+const root = 'target/pages';
+const rev = 'adc218676eef25575469234709c2d87185ca223a';
+
+test('Pages publishes only static assets and a byte-exact partition of the bundle', async () => {
+  assert.deepEqual((await readdir(root)).sort(),
+    ['app.js','index.html','kex.wasm','scene.svg','style.css','v6.12']);
+  const html = await readFile(`${root}/index.html`,'utf8');
+  const size = Number(html.match(/data-chunk-size="(\d+)"/)[1]);
+  assert.ok(size > 0 && size <= 1024 * 1024);
+  const pack = await readFile('target/site/v6.12/source.pack');
+  assert.equal((await readdir(`${root}/v6.12`)).length, Math.ceil(pack.length/size) + 1);
+  for (let pos = 0; pos < pack.length; pos += size) {
+    const part = await readFile(`${root}/v6.12/${pos/size}.bin`);
+    assert.ok(part.equals(pack.subarray(pos, pos+size)), `mismatched chunk at ${pos}`);
+  }
+});
+
+test('Pages works under /kex/ with HTTP 200 only and preserves deep links', async t => {
+  const files = new Set(await readdir(root, {recursive:true}));
+  const requests = [];
+  const server = createServer(async (req,res) => {
+    const path = req.url.slice('/kex/'.length) || 'index.html';
+    if (!req.url.startsWith('/kex/') || !files.has(path) || path === 'v6.12') {
+      return res.writeHead(404).end();
+    }
+    requests.push([path,req.headers.range]);
+    const types = {html:'text/html',js:'text/javascript',css:'text/css',svg:'image/svg+xml',wasm:'application/wasm'};
+    res.setHeader('Content-Type', types[path.split('.').pop()] || 'application/octet-stream');
+    res.end(await readFile(`${root}/${path}`));
+  });
+  server.listen(0,'127.0.0.1');
+  t.after(() => server.close());
+  await once(server,'listening');
+  const browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({permissions:['clipboard-read','clipboard-write']});
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  page.setDefaultTimeout(10000);
+  const base = `http://127.0.0.1:${server.address().port}/kex/`;
+  await page.goto(base);
+  await page.waitForSelector('[data-range=L6775]');
+  assert.ok(requests.filter(([path]) => path.endsWith('.bin')).length <= 2);
+  const url = `${base}#/linux/${rev}/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h:L222948`;
+  await page.goto(url);
+  await page.waitForSelector('[data-range=L222948]');
+  assert.equal(await page.textContent('.selected code'), '#endif');
+  await page.click('#copy');
+  await page.waitForSelector('#toast:text("Link copied")');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), url);
+  await page.reload();
+  await page.waitForSelector('[data-range=L222948]');
+  await page.goto(`${base}#/linux/${rev}/virt/lib/irqbypass.c:L1`);
+  await page.waitForSelector('[data-path="virt/lib/irqbypass.c"]');
+  assert.ok(requests.every(([,range]) => !range));
+  assert.deepEqual(errors, []);
+});

@@ -30,6 +30,28 @@ async function inflate(response) {
   const stream = response.body.pipeThrough(new DecompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
+async function sourceBytes(slice, signal) {
+  const size = Number(document.documentElement.dataset.chunkSize);
+  if (size) {
+    const [start, end] = slice.split('-').map(Number);
+    const first = Math.floor(start / size);
+    const count = Math.floor(end / size) - first + 1;
+    const chunks = await Promise.all(Array.from({length:count}, async (_, i) => {
+      const part = await fetch(`v6.12/${first + i}.bin`, {signal});
+      if (!part.ok) throw new Error('Source chunk unavailable');
+      return part.arrayBuffer();
+    }));
+    const offset = start % size;
+    const file = new Blob(chunks).slice(offset, offset + end - start + 1);
+    return inflate(new Response(file));
+  }
+  const response = await fetch('v6.12/source.pack', {headers:{Range:'bytes=' + slice}, signal});
+  if (response.status !== 206 || !response.headers.get('Content-Range')?.startsWith('bytes ' + slice + '/')) {
+    await response.body?.cancel();
+    throw new Error('Server must support byte ranges');
+  }
+  return inflate(response);
+}
 function upload(bytes) {
   const ptr = wasm.buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
@@ -62,12 +84,7 @@ async function draw() {
     query.disabled = $('#bookmarks').disabled = true;
     main.textContent = 'Loading source…';
     try {
-      const response = await fetch('v6.12/source.pack', {headers:{Range:'bytes=' + slice}, signal});
-      if (response.status !== 206 || !response.headers.get('Content-Range')?.startsWith('bytes ' + slice + '/')) {
-        await response.body?.cancel();
-        throw new Error('Server must support byte ranges');
-      }
-      const bytes = await inflate(response);
+      const bytes = await sourceBytes(slice, signal);
       if (signal.aborted || hash !== location.hash) return;
       upload(bytes);
       if (run(5, hash) !== 'ready') throw new Error('Invalid source data');
