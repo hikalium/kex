@@ -149,6 +149,12 @@ struct Parser<'a> {
     tentative: Vec<usize>,
     includes: Vec<Include>,
     health: Health,
+    /// Macros of this file without parameters whose text starts with `{`:
+    /// `struct tag NAME;` then defines the struct.
+    bodies: Vec<&'a [u8]>,
+    /// Macros of this file that pass a parameter to a macro with a rule as
+    /// its name argument, with the rule they inherit.
+    wrappers: Vec<(&'a [u8], Rule)>,
 }
 
 pub fn scan(src: &[u8]) -> FileScan {
@@ -161,6 +167,8 @@ pub fn scan(src: &[u8]) -> FileScan {
         tentative: Vec::new(),
         includes: Vec::new(),
         health: Health::default(),
+        bodies: Vec::new(),
+        wrappers: Vec::new(),
     };
     for item in Lexer::new(src) {
         match item {
@@ -173,6 +181,7 @@ pub fn scan(src: &[u8]) -> FileScan {
             }
         }
     }
+    parser.lone_invocations();
     parser.conds.finish();
     parser.health.unclosed = parser.state.ctx.len() as u32;
     parser.health.unbalanced = std::mem::take(&mut parser.conds.unbalanced);
@@ -238,6 +247,7 @@ impl<'a> Parser<'a> {
                 {
                     let cond = self.conds.current();
                     self.emit(DefKind::Macro, lexer.text(&token), directive.line, cond);
+                    self.learn_wrapper(directive.body, &token, lexer);
                 }
                 return;
             }
@@ -289,6 +299,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// A file can be a list of invocations without semicolons, as
+    /// include/linux/lsm_hook_defs.h is: before a new line of code at file
+    /// scope, a pending statement that is nothing but one invocation of a
+    /// known macro is complete.
+    fn lone_invocations(&mut self) {
+        let file_scope = matches!(self.state.ctx.last(), None | Some(Ctx::Transparent));
+        if !file_scope || self.state.paren != 0 || self.state.overflow {
+            return;
+        }
+        let lone = |alt: &Vec<Tok>| {
+            let mut top = alt.iter().filter(|t| t.depth == 0);
+            match (top.next(), top.next(), top.next(), top.next()) {
+                (Some(name), Some(open), Some(close), None) => {
+                    name.kind == TK::Ident
+                        && open.kind == TK::Punct(b'(')
+                        && close.kind == TK::Punct(b')')
+                        && self.rule(self.text(name)).is_some()
+                }
+                _ => false,
+            }
+        };
+        let alts = &self.state.alts;
+        if alts.iter().all(|alt| alt.is_empty())
+            || !alts.iter().all(|alt| alt.is_empty() || lone(alt))
+        {
+            return;
+        }
+        let alts = std::mem::replace(&mut self.state.alts, vec![Vec::new()]);
+        for alt in alts.iter().filter(|alt| !alt.is_empty()) {
+            self.statement(alt);
+        }
+        self.state.reset_statement();
+    }
+
     fn token(&mut self, token: &Token) {
         let kind = match token.kind {
             Kind::Ident => TK::Ident,
@@ -321,6 +365,9 @@ impl<'a> Parser<'a> {
                 if self.state.overflow && token.col0 && kind == TK::Ident {
                     self.health.overflow += 1;
                     self.state.reset_statement();
+                }
+                if token.col0 && kind == TK::Ident {
+                    self.lone_invocations();
                 }
                 match kind {
                     TK::Punct(b';') if self.state.paren == 0 => {
@@ -576,6 +623,86 @@ impl<'a> Parser<'a> {
         Class::Function
     }
 
+    /// The rule of macro `name`: one of the table, or one that a `#define`
+    /// earlier in the file inherits.
+    fn rule(&self, name: &[u8]) -> Option<Rule> {
+        rules::find(rules::C_RULES, name).copied().or_else(|| {
+            let found = self.wrappers.iter().rev().find(|w| w.0 == name);
+            found.map(|w| w.1)
+        })
+    }
+
+    /// Reads the rest of `#define NAME(a, b) ... KNOWN(x, a, y) ...`: when
+    /// the body hands parameter `a` to a macro with a rule as the argument
+    /// that carries the name, `NAME` defines the same symbols from its own
+    /// argument, as `DEFINE_INODE_EVENT(name)` does with
+    /// `DEFINE_EVENT(xfs_inode_class, name, ...)`.
+    fn learn_wrapper(&mut self, body: &'a [u8], name: &crate::lex::Token, lexer: Lexer<'a>) {
+        let text = |t: &crate::lex::Token| &body[t.start as usize..t.end as usize];
+        let mut tokens = Vec::new();
+        for item in lexer {
+            if let Item::Token(token) = item {
+                tokens.push(token);
+            }
+        }
+        if tokens.first().is_some_and(|t| t.kind == Kind::Punct(b'{')) {
+            self.bodies.push(text(name));
+            return;
+        }
+        // A function-like macro has its `(` directly after the name.
+        if tokens
+            .first()
+            .is_none_or(|t| t.kind != Kind::Punct(b'(') || t.start != name.end)
+        {
+            return;
+        }
+        let Some(close) = tokens.iter().position(|t| t.kind == Kind::Punct(b')')) else {
+            return;
+        };
+        let params: Vec<&[u8]> = tokens[1..close]
+            .iter()
+            .filter(|t| t.kind == Kind::Ident)
+            .map(text)
+            .collect();
+        let rest = &tokens[close + 1..];
+        for (i, token) in rest.iter().enumerate() {
+            if token.kind != Kind::Ident
+                || rest.get(i + 1).is_none_or(|t| t.kind != Kind::Punct(b'('))
+            {
+                continue;
+            }
+            let Some(rule) = self.rule(text(token)) else {
+                continue;
+            };
+            // The argument of the known macro that carries the name.
+            let (mut depth, mut arg) = (0, 0);
+            let mut carried = Vec::new();
+            for t in &rest[i + 1..] {
+                match t.kind {
+                    Kind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                    Kind::Punct(b')' | b']' | b'}') => depth -= 1,
+                    Kind::Punct(b',') if depth == 1 => arg += 1,
+                    _ if depth >= 1 && arg == rule.arg => carried.push(t),
+                    _ => {}
+                }
+                if depth == 0 || arg > rule.arg {
+                    break;
+                }
+            }
+            let [carried] = carried.as_slice() else {
+                continue;
+            };
+            if carried.kind != Kind::Ident {
+                continue;
+            }
+            if let Some(arg) = params.iter().position(|p| *p == text(carried)) {
+                let inherited = Rule { arg, ..rule };
+                self.wrappers.push((text(name), inherited));
+                return;
+            }
+        }
+    }
+
     /// Applies the rule of macro `name`, whose `(` is `alt[open]`.
     fn apply(&mut self, rule: &Rule, alt: &[Tok], open: usize, kind_override: Option<DefKind>) {
         let depth = alt[open].depth + 1;
@@ -628,6 +755,17 @@ impl<'a> Parser<'a> {
             {
                 at += 1;
             }
+            // A macro without parentheses before the invocation of a known
+            // one, as in `BTF_ID_UNUSED BTF_ID(func, f)`.
+            if top.len() > at + 2
+                && top[at].kind == TK::Ident
+                && top[at + 1].kind == TK::Ident
+                && top[at + 2].kind == TK::Punct(b'(')
+                && self.rule(self.text(&top[at + 1])).is_some()
+                && !rules::keyword(self.text(&top[at]))
+            {
+                at += 1;
+            }
             // `type (*name)(…)` and `type (name)(…)` are declarators.
             let declarator = top.get(at + 1).is_some_and(|open| {
                 let inside = alt.iter().find(|t| t.start > open.start);
@@ -643,8 +781,8 @@ impl<'a> Parser<'a> {
                 return (start, type_macro);
             }
             let name = self.text(&top[at]);
-            let rule = rules::find(rules::C_RULES, name);
-            if let Some(rule) = rule {
+            let rule = self.rule(name);
+            if let Some(rule) = &rule {
                 let open = alt
                     .iter()
                     .position(|t| t.start == top[at + 1].start)
@@ -717,18 +855,32 @@ impl<'a> Parser<'a> {
         let typedef = top.get(at).is_some_and(|t| self.is(t, b"typedef"));
         // `typedef DECLARE_BITMAP(name, bits);`
         if typedef
-            && let Some(rule) = top
-                .get(at + 1)
-                .and_then(|t| rules::find(rules::C_RULES, self.text(t)))
+            && let Some(rule) = top.get(at + 1).and_then(|t| self.rule(self.text(t)))
             && let Some(open) = alt
                 .iter()
                 .position(|t| t.depth == 0 && t.kind == TK::Punct(b'('))
             && top.get(at + 2).is_some_and(|t| t.start == alt[open].start)
         {
-            self.apply(rule, alt, open, Some(DefKind::Typedef));
+            self.apply(&rule, alt, open, Some(DefKind::Typedef));
             return;
         }
         at += usize::from(typedef);
+        // `struct tag MEMBERS;` where `MEMBERS` is a macro for `{ ... }`.
+        if !typedef
+            && top.len() == at + 3
+            && matches!(self.text(&top[at]), b"struct" | b"union")
+            && top[at + 1].kind == TK::Ident
+            && top[at + 2].kind == TK::Ident
+            && self.bodies.contains(&self.text(&top[at + 2]))
+        {
+            let kind = if self.is(&top[at], b"union") {
+                DefKind::Union
+            } else {
+                DefKind::Struct
+            };
+            self.emit_tok(kind, &top[at + 1]);
+            return;
+        }
         if top.len() == at + 2
             && matches!(self.text(&top[at]), b"struct" | b"union" | b"enum")
             && top[at].kind == TK::Ident

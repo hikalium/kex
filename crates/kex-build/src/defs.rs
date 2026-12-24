@@ -312,6 +312,11 @@ pub fn build_rules(git_dir: &str, commit: &str) -> Scanned<Vec<BuildRule>> {
     let tree = kex_kbuild::Tree::from_git(std::path::Path::new(git_dir), commit)
         .map_err(|e| format!("cannot read the Makefiles of {commit}: {e}"))?;
     let index = kex_kbuild::scan(&tree, &kex_kbuild::Arch::ALL);
+    for dir in index.incomplete() {
+        eprintln!(
+            "kex-build: warning: {commit}: the Makefiles of {dir} were not read to the end; files below it may lack Kbuild rules"
+        );
+    }
     let mut rules = Vec::new();
     for (path, of_path) in index.iter() {
         for rule in of_path {

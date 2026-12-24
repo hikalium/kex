@@ -7,6 +7,7 @@
 use crate::DefKind;
 
 /// A macro whose invocation defines symbols named after one of its arguments.
+#[derive(Clone, Copy)]
 pub struct Rule {
     /// Macro name. A trailing `#` stands for one decimal digit and a
     /// trailing `*` for any ending.
@@ -51,6 +52,27 @@ const COMPAT_SYSCALL: &[Generated] = &[
     (F, "__arm64_compat_sys_", ""),
     (F, "__riscv_compat_sys_", ""),
 ];
+/// The stubs that `COND_SYSCALL` makes for a system call that may be absent.
+const COND_SYSCALL: &[Generated] = &[
+    (F, "sys_", ""),
+    (F, "__x64_sys_", ""),
+    (F, "__ia32_sys_", ""),
+    (F, "__arm64_sys_", ""),
+    (F, "__riscv_sys_", ""),
+];
+const COND_SYSCALL_COMPAT: &[Generated] = &[
+    (F, "compat_sys_", ""),
+    (F, "__ia32_compat_sys_", ""),
+    (F, "__arm64_compat_sys_", ""),
+    (F, "__riscv_compat_sys_", ""),
+];
+const GROUPS: &[Generated] = &[(V, "", "_groups"), (V, "", "_group")];
+const BUFFER_FNS: &[Generated] = &[
+    (F, "buffer_", ""),
+    (F, "set_buffer_", ""),
+    (F, "clear_buffer_", ""),
+];
+const TAS_BUFFER_FNS: &[Generated] = &[(F, "test_set_buffer_", ""), (F, "test_clear_buffer_", "")];
 /// What `DECLARE_TRACE` and `DEFINE_EVENT` make for one tracepoint.
 const TRACEPOINT: &[Generated] = &[
     (F, "trace_", ""),
@@ -187,6 +209,72 @@ pub const C_RULES: &[Rule] = &[
     rule("PLIST_HEAD", 0, VARIABLE),
     rule("RADIX_TREE", 0, VARIABLE),
     rule("DEFINE_XARRAY", 0, VARIABLE),
+    rule("DEFINE_XARRAY_FLAGS", 0, VARIABLE),
+    rule("DEFINE_XARRAY_ALLOC", 0, VARIABLE),
+    rule("DEFINE_XARRAY_ALLOC1", 0, VARIABLE),
+    // Names that sources refer to, found by comparing with what compilers
+    // record (see docs/defcheck.md). Symbols that only the build refers
+    // to, such as `__param_<name>` or `__tpstrtab_<name>`, are left out.
+    rule("COND_SYSCALL", 0, COND_SYSCALL),
+    rule("COND_SYSCALL_COMPAT", 0, COND_SYSCALL_COMPAT),
+    rule("ATTRIBUTE_GROUPS", 0, GROUPS),
+    rule("BIN_ATTRIBUTE_GROUPS", 0, GROUPS),
+    rule(
+        "PMU_FORMAT_ATTR",
+        0,
+        &[(V, "format_attr_", ""), (F, "", "_show")],
+    ),
+    rule("DEFINE_UNCORE_FORMAT_ATTR", 0, &[(V, "format_attr_", "")]),
+    rule("EVENT_ATTR_STR", 1, &[(V, "event_attr_", "")]),
+    rule("EVENT_ATTR_STR_HYBRID", 1, &[(V, "event_attr_", "")]),
+    rule("PMU_EVENT_ATTR_STRING", 1, VARIABLE),
+    rule("BUFFER_FNS", 1, BUFFER_FNS),
+    rule("TAS_BUFFER_FNS", 1, TAS_BUFFER_FNS),
+    rule("LSM_HOOK", 2, &[(F, "bpf_lsm_", "")]),
+    rule("DEFINE_BPF_ITER_FUNC", 0, &[(F, "bpf_iter_", "")]),
+    rule("BTF_ID_LIST", 0, VARIABLE),
+    rule("BTF_ID_LIST_SINGLE", 0, VARIABLE),
+    rule("BTF_ID_LIST_GLOBAL", 0, VARIABLE),
+    rule("BTF_ID_LIST_GLOBAL_SINGLE", 0, VARIABLE),
+    rule("BTF_SET_START", 0, VARIABLE),
+    rule("BTF_SET_START_GLOBAL", 0, VARIABLE),
+    rule("BTF_SET8_START", 0, VARIABLE),
+    rule("BTF_KFUNCS_START", 0, VARIABLE),
+    // Entries and ends of such a list define nothing; knowing them keeps
+    // `BTF_ID_UNUSED BTF_ID(func, f)` from reading as a function `BTF_ID`.
+    rule("BTF_ID", 0, &[]),
+    rule("BTF_ID_FLAGS", 0, &[]),
+    rule("BTF_SET_END", 0, &[]),
+    rule("BTF_SET_END_GLOBAL", 0, &[]),
+    rule("BTF_SET8_END", 0, &[]),
+    rule("BTF_KFUNCS_END", 0, &[]),
+    rule("QUEUE_RO_ENTRY", 0, &[(V, "", "_entry")]),
+    rule("QUEUE_RW_ENTRY", 0, &[(V, "", "_entry")]),
+    rule("QUEUE_RW_LOAD_MODULE_ENTRY", 0, &[(V, "", "_entry")]),
+    rule("SLAB_ATTR", 0, &[(V, "", "_attr")]),
+    rule("SLAB_ATTR_RO", 0, &[(V, "", "_attr")]),
+    rule("power_attr", 0, &[(V, "", "_attr")]),
+    rule("power_attr_ro", 0, &[(V, "", "_attr")]),
+    rule(
+        "NETSTAT_ENTRY",
+        0,
+        &[(V, "dev_attr_", ""), (F, "", "_show")],
+    ),
+    rule("cpufreq_freq_attr_ro", 0, VARIABLE),
+    rule("cpufreq_freq_attr_ro_perm", 0, VARIABLE),
+    rule("cpufreq_freq_attr_rw", 0, VARIABLE),
+    rule("cpufreq_freq_attr_wo", 0, VARIABLE),
+    rule("define_one_global_ro", 0, VARIABLE),
+    rule("define_one_global_rw", 0, VARIABLE),
+    rule("I915_DECL_PW_DOMAINS", 0, VARIABLE),
+    rule("DECLARE_RTL_COND", 0, &[(V, "", ""), (F, "", "_check")]),
+    rule("DECLARE_TRANSPORT_CLASS", 0, VARIABLE),
+    rule("DEF_PCI_AC_RET", 0, FUNCTION),
+    rule("DEF_PCI_AC_NORET", 0, FUNCTION),
+    rule("DRM_ENUM_NAME_FN", 0, FUNCTION),
+    rule("kstrto_from_user", 0, FUNCTION),
+    rule("define_dev_printk_level", 0, FUNCTION),
+    rule("define_netdev_printk_level", 0, FUNCTION),
     rule("DEFINE_KFIFO", 0, VARIABLE),
     rule("DEFINE_PER_CPU", 1, VARIABLE),
     rule("DEFINE_PER_CPU_SHARED_ALIGNED", 1, VARIABLE),
@@ -294,6 +382,7 @@ pub const ASM_RULES: &[Rule] = &[
     rule("SYM_DATA_START*", 0, VARIABLE),
     rule("SYM_DATA", 0, VARIABLE),
     rule("SYM_DATA_LOCAL", 0, VARIABLE),
+    rule("OPAL_CALL", 0, FUNCTION),
 ];
 
 pub fn find(rules: &'static [Rule], name: &[u8]) -> Option<&'static Rule> {

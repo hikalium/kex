@@ -782,3 +782,110 @@ int after;
     assert_eq!(c(src), ["1 function f", "6 variable after"]);
     assert_eq!(result.health.unclosed, 0);
 }
+
+#[test]
+fn macros_that_wrap_a_known_macro_define_the_same_names() {
+    // As in fs/xfs/xfs_trace.h: the file's own macro hands its parameter
+    // to DEFINE_EVENT as the name.
+    let src = "\
+#define DEFINE_INODE_EVENT(name) \\
+DEFINE_EVENT(xfs_inode_class, name, \\
+	TP_PROTO(struct xfs_inode *ip), \\
+	TP_ARGS(ip))
+DEFINE_INODE_EVENT(xfs_irele);
+#define LOCAL_LIST(type, list) static LIST_HEAD(list)
+LOCAL_LIST(int, pending);
+#define NOT_A_NAME(x) LIST_HEAD(fixed_##x)
+NOT_A_NAME(y);
+#define OTHER(x) helper(x)
+OTHER(z);
+";
+    let found = c(src);
+    for expected in [
+        "5 function trace_xfs_irele",
+        "5 variable __tracepoint_xfs_irele",
+        "7 variable pending",
+    ] {
+        assert!(found.iter().any(|d| d == expected), "{expected}: {found:?}");
+    }
+    assert!(!found.iter().any(|d| d.ends_with(" y") || d.ends_with(" z")));
+}
+
+#[test]
+fn names_that_sources_refer_to_come_from_their_macros() {
+    let src = "\
+COND_SYSCALL(io_setup);
+ATTRIBUTE_GROUPS(uncore_alias);
+BUFFER_FNS(Uptodate, uptodate)
+PMU_FORMAT_ATTR(event, \"config:0-7\");
+LSM_HOOK(int, 0, binder_set_context_mgr, const struct cred *mgr)
+";
+    let found = c(src);
+    for expected in [
+        "1 function sys_io_setup",
+        "1 function __x64_sys_io_setup",
+        "2 variable uncore_alias_groups",
+        "2 variable uncore_alias_group",
+        "3 function buffer_uptodate",
+        "3 function set_buffer_uptodate",
+        "4 variable format_attr_event",
+        "5 function bpf_lsm_binder_set_context_mgr",
+    ] {
+        assert!(found.iter().any(|d| d == expected), "{expected}: {found:?}");
+    }
+}
+
+#[test]
+fn id_lists_do_not_hide_what_follows_them() {
+    // As in kernel/bpf/verifier.c and net/core/xdp.c.
+    let src = "\
+BTF_SET_START(btf_id_deny)
+BTF_ID_UNUSED
+#ifdef CONFIG_SMP
+BTF_ID(func, migrate_disable)
+#endif
+BTF_SET_END(btf_id_deny)
+
+static bool can_be_sleepable(struct bpf_prog *prog)
+{
+	return true;
+}
+
+BTF_KFUNCS_START(ids)
+XDP_METADATA_KFUNC_xxx
+BTF_KFUNCS_END(ids)
+
+static const struct btf_kfunc_id_set kfunc_set = {
+	.owner = THIS_MODULE,
+};
+";
+    assert_eq!(
+        c(src),
+        [
+            "1 variable btf_id_deny",
+            "8 function can_be_sleepable",
+            "13 variable ids",
+            "17 variable kfunc_set",
+        ]
+    );
+}
+
+#[test]
+fn a_macro_can_hold_the_members_of_a_struct() {
+    // As in include/crypto/acompress.h.
+    let src = "\
+#define COMP_ALG_COMMON {		\\
+	struct crypto_alg base;		\\
+}
+struct comp_alg_common COMP_ALG_COMMON;
+struct other VALUE;
+";
+    assert_eq!(
+        c(src),
+        [
+            "1 macro COMP_ALG_COMMON",
+            "4 struct comp_alg_common",
+            "5 variable VALUE",
+        ]
+    );
+}
