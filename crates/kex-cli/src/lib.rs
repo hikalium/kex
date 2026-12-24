@@ -28,6 +28,7 @@ or a kex permalink (anything containing #/linux/<commit>/<path>:L<first>).
 --data defaults to $KEX_DATA, then target/site/data. It names a directory
 that kex-build wrote, or the http:// URL where one is served. The data is
 public, so kex reads it over plain HTTP and does not support https://.
+A proxy is taken from $ALL_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
 --json prints one JSON object per line.
 
 Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.

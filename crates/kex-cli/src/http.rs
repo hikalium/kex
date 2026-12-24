@@ -1,5 +1,11 @@
-//! Reading published data over plain HTTP. Everything published is public,
-//! so the client carries no TLS.
+//! Reading published data over HTTP.
+//!
+//! Everything published is public, so the client carries no TLS and only
+//! `http://` is supported. A request
+//! that fails in transit, or that the origin answers with 429 or a 5xx
+//! status, is sent again up to [`ATTEMPTS`] times in total. Every other
+//! unexpected answer is a data error at once. Connections are kept open and
+//! reused by the agent for the life of the store.
 
 use kex_data::{Error, Result, Store};
 use std::cell::RefCell;
@@ -7,6 +13,36 @@ use std::time::Duration;
 
 /// Largest response the client reads, in bytes: a chunk file is far smaller.
 const MAX_BODY: u64 = 256 * 1024 * 1024;
+
+/// How many times one request is sent before the store gives up.
+const ATTEMPTS: u32 = 3;
+
+/// Pause before the second attempt. Each later pause is twice as long.
+const PAUSE: Duration = Duration::from_millis(200);
+
+/// The parts of a response the store looks at.
+struct Answer {
+    status: u16,
+    /// The `Content-Range` header, when the origin sent one.
+    content_range: Option<String>,
+    body: Vec<u8>,
+}
+
+/// Whether `value` is the `Content-Range` of bytes `first..=last`.
+/// The total after the slash may be a number or `*`.
+fn labels(value: &str, first: u64, last: u64) -> bool {
+    let number = |s: &str| s.parse().ok().filter(|n: &u64| n.to_string() == s);
+    value
+        .trim()
+        .strip_prefix("bytes ")
+        .and_then(|rest| rest.split_once('/'))
+        .and_then(|(range, total)| {
+            let (a, b) = range.split_once('-')?;
+            let fits = total == "*" || number(total)? > last;
+            Some(fits && number(a)? == first && number(b)? == last)
+        })
+        .unwrap_or(false)
+}
 
 /// A data root served at a URL. Ranges use the `Range` header. A server
 /// that ignores it sends the whole object, which is kept for the ranges
@@ -22,6 +58,7 @@ impl Http {
     pub fn new(base: &str) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(60)))
+            .http_status_as_error(false)
             .user_agent(concat!("kex/", env!("CARGO_PKG_VERSION")))
             .build();
         Self {
@@ -31,26 +68,50 @@ impl Http {
         }
     }
 
-    /// Status and body of a GET, with an optional `Range` header.
-    fn fetch(&self, key: &str, range: Option<&str>) -> Result<(u16, Vec<u8>)> {
+    /// The answer to a GET with an optional `Range` header, after retries.
+    fn fetch(&self, key: &str, range: Option<&str>) -> Result<Answer> {
         if key.split('/').any(|c| matches!(c, "" | "." | "..")) {
             return Err(Error::Data(format!("unsafe key {key}")));
         }
         let url = format!("{}{key}", self.base);
-        let mut request = self.agent.get(&url);
+        let mut attempt = 1;
+        loop {
+            let failure = match self.once(&url, range) {
+                Ok(answer) if answer.status != 429 && answer.status < 500 => return Ok(answer),
+                Ok(answer) => format!("HTTP {}", answer.status),
+                Err(e) => e.to_string(),
+            };
+            if attempt == ATTEMPTS {
+                return Err(Error::Data(format!(
+                    "{url}: {failure} ({ATTEMPTS} attempts)"
+                )));
+            }
+            std::thread::sleep(PAUSE * 2u32.pow(attempt - 1));
+            attempt += 1;
+        }
+    }
+
+    fn once(&self, url: &str, range: Option<&str>) -> std::result::Result<Answer, ureq::Error> {
+        let mut request = self.agent.get(url);
         if let Some(range) = range {
             request = request.header("Range", range);
         }
-        let mut response = request
-            .call()
-            .map_err(|e| Error::Data(format!("{url}: {e}")))?;
+        let mut response = request.call()?;
+        let content_range = response
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
         let body = response
             .body_mut()
             .with_config()
             .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(|e| Error::Data(format!("{url}: {e}")))?;
-        Ok((response.status().as_u16(), body))
+            .read_to_vec()?;
+        Ok(Answer {
+            status: response.status().as_u16(),
+            content_range,
+            body,
+        })
     }
 }
 
@@ -65,9 +126,10 @@ fn slice(key: &str, object: &[u8], offset: u64, len: u64) -> Result<Vec<u8>> {
 
 impl Store for Http {
     fn get(&self, key: &str) -> Result<Vec<u8>> {
-        match self.fetch(key, None)? {
-            (200, body) => Ok(body),
-            (status, _) => Err(Error::Data(format!("{}{key}: HTTP {status}", self.base))),
+        let answer = self.fetch(key, None)?;
+        match answer.status {
+            200 => Ok(answer.body),
+            status => Err(Error::Data(format!("{}{key}: HTTP {status}", self.base))),
         }
     }
 
@@ -83,19 +145,54 @@ impl Store for Http {
         let last = offset
             .checked_add(len - 1)
             .ok_or_else(|| Error::Data(format!("{key} at {offset}+{len}: out of range")))?;
-        match self.fetch(key, Some(&format!("bytes={offset}-{last}")))? {
-            (206, body) if body.len() as u64 == len => Ok(body),
-            (206, body) => Err(Error::Data(format!(
-                "{}{key} at {offset}+{len}: {} bytes received",
-                self.base,
-                body.len()
-            ))),
-            (200, body) => {
-                let part = slice(key, &body, offset, len);
-                *self.whole.borrow_mut() = Some((key.into(), body));
+        let answer = self.fetch(key, Some(&format!("bytes={offset}-{last}")))?;
+        let wrong = |what: String| {
+            Err(Error::Data(format!(
+                "{}{key} at {offset}+{len}: {what}",
+                self.base
+            )))
+        };
+        match (answer.status, answer.content_range) {
+            (206, Some(label)) if !labels(&label, offset, last) => {
+                wrong(format!("Content-Range is {label}"))
+            }
+            (206, None) => wrong("206 without Content-Range".into()),
+            (206, _) if answer.body.len() as u64 != len => {
+                wrong(format!("{} bytes received", answer.body.len()))
+            }
+            (206, _) => Ok(answer.body),
+            (200, _) => {
+                let part = slice(key, &answer.body, offset, len);
+                *self.whole.borrow_mut() = Some((key.into(), answer.body));
                 part
             }
-            (status, _) => Err(Error::Data(format!("{}{key}: HTTP {status}", self.base))),
+            (status, _) => wrong(format!("HTTP {status}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::labels;
+
+    #[test]
+    fn content_range_must_name_the_bytes_asked_for() {
+        assert!(labels("bytes 5-9/100", 5, 9));
+        assert!(labels("bytes 5-9/10", 5, 9));
+        assert!(labels("bytes 5-9/*", 5, 9));
+        assert!(labels(" bytes 0-0/1 ", 0, 0));
+        for bad in [
+            "bytes 6-10/100",
+            "bytes 5-8/100",
+            "bytes 5-9/9",
+            "bytes 5-9",
+            "bytes */100",
+            "bytes 05-9/100",
+            "bytes +5-9/100",
+            "items 5-9/100",
+            "",
+        ] {
+            assert!(!labels(bad, 5, 9), "{bad}");
         }
     }
 }
