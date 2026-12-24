@@ -33,8 +33,9 @@ Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
 extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
 index    writes <out>/mail.z and <out>/mail.pack from every file in <state>
-covers   counts how many of the Message-IDs in <file>, one per line, the
-         state files hold, and writes the others to --missing
+covers   counts how many of the Message-IDs in <file>, one per line, each
+         list's state files hold and how many each list adds to the lists
+         before it, and writes the Message-IDs none holds to --missing
 
 --since  leave out mails sent before this day (UTC)
 ";
@@ -662,29 +663,43 @@ fn covers(words: &[String]) -> Result<io::Result<()>, String> {
     Ok((|| {
         let text = fs::read_to_string(&ids)?;
         let wanted: HashSet<&str> = text.lines().filter(|id| !id.is_empty()).collect();
-        let mut held: HashSet<&str> = HashSet::new();
-        let mut lists: Vec<(String, usize)> = Vec::new();
-        let mut in_list: HashSet<&str> = HashSet::new();
+        // The wanted Message-IDs each list holds.
+        let mut lists: Vec<(String, HashSet<&str>)> = Vec::new();
         for state in states(&dir)? {
             if lists.last().is_none_or(|(list, _)| *list != state.list) {
-                lists.push((state.list.clone(), 0));
-                in_list.clear();
+                lists.push((state.list.clone(), HashSet::new()));
             }
+            let mine = &mut lists.last_mut().expect("pushed").1;
             for line in state.lines.lines() {
                 let id = line.split('\t').nth(1).unwrap_or("");
                 if let Some(&id) = wanted.get(id) {
-                    held.insert(id);
-                    if in_list.insert(id) {
-                        lists.last_mut().expect("pushed").1 += 1;
-                    }
+                    mine.insert(id);
                 }
             }
         }
         println!("Message-IDs: {}", wanted.len());
-        println!("held: {}", held.len());
-        for (list, count) in &lists {
-            println!("held by {list}: {count}");
+        for (list, mine) in &lists {
+            println!("held by {list}: {}", mine.len());
         }
+        // The list that adds the most comes first, then the list that adds
+        // the most to that, and so on.
+        let mut held: HashSet<&str> = HashSet::new();
+        loop {
+            let gain = |mine: &HashSet<&str>| mine.iter().filter(|id| !held.contains(*id)).count();
+            let best = lists
+                .iter()
+                .enumerate()
+                .map(|(at, (list, mine))| (gain(mine), list, at))
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(a.1)))
+                .map(|(added, _, at)| (added, at));
+            let Some((added, at)) = best.filter(|(added, _)| *added > 0) else {
+                break;
+            };
+            let (list, mine) = lists.remove(at);
+            held.extend(mine);
+            println!("adds {list}: {added}, {} held", held.len());
+        }
+        println!("held: {}", held.len());
         if let Some(path) = missing {
             let mut rest: Vec<&str> = wanted.difference(&held).copied().collect();
             rest.sort_unstable();

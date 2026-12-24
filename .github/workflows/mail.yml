@@ -2,9 +2,9 @@ name: Measure the mail index
 
 # Clones the public-inbox archives of some lists from lore.kernel.org, epoch
 # by epoch, builds the kex mail index from them and reports sizes and times.
-# It can also count how many of the mails that Linux commits link to the
-# lists hold. See docs/mail-index.md. Nothing is published; the result is in
-# the job summary.
+# With a range of Linux commits it instead counts how many of the mails that
+# those commits link to each list holds. See docs/mail-index.md. Nothing is
+# published; the result is in the job summary.
 
 on:
   workflow_dispatch:
@@ -104,6 +104,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the index for several ranges
+        if: env.LINKS == ''
         run: |
           {
             echo "### $LISTS"

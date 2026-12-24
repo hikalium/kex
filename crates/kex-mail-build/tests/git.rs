@@ -302,7 +302,7 @@ fn indexes_epochs_and_follows_them_as_they_grow() {
     ]);
     assert_eq!(
         said,
-        "Message-IDs: 4\nheld: 3\nheld by linux-mm: 2\nheld by lkml: 2\n"
+        "Message-IDs: 4\nheld by linux-mm: 2\nheld by lkml: 2\nadds linux-mm: 2, 2 held\nadds lkml: 1, 3 held\nheld: 3\n"
     );
     assert_eq!(
         std::fs::read_to_string(work.0.join("rest")).unwrap(),
