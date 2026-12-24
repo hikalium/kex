@@ -1,0 +1,162 @@
+name: Verify definitions
+
+# Checks the definition scanner against two independent sources: what clang
+# compiled for four architectures (DWARF) and what universal-ctags finds in
+# every file. Both sources depend only on the Linux commit and on the files
+# named in the cache keys, so they are built once and then restored from the
+# cache; a change to the scanner reruns only the comparison. The weekly run
+# keeps the caches from expiring.
+
+on:
+  pull_request:
+    paths:
+      - crates/kex-scan/**
+      - crates/kex-defcheck/**
+      - defcheck/**
+      - .github/workflows/defcheck.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/kex-scan/**
+      - crates/kex-defcheck/**
+      - defcheck/**
+      - .github/workflows/defcheck.yml
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: defcheck-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  LINUX_REV: adc218676eef25575469234709c2d87185ca223a # v6.12
+
+jobs:
+  dwarf:
+    name: DWARF truth (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64, riscv64, ppc64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: truth/dwarf-${{ matrix.arch }}
+          key: dwarf-v1-${{ matrix.arch }}-${{ env.LINUX_REV }}-${{ hashFiles('defcheck/build-vmlinux.sh', 'crates/kex-defcheck/src/dwarf.rs', 'crates/kex-defcheck/src/defs.rs') }}
+      - name: Build vmlinux with clang and read its DWARF
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            clang lld llvm flex bison bc libelf-dev libssl-dev
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build --release --locked -p kex-defcheck
+          defcheck/fetch-linux.sh "$LINUX_REV" "$RUNNER_TEMP/linux"
+          clang --version | head -n 1
+          defcheck/build-vmlinux.sh "$ARCH" "$RUNNER_TEMP/linux" "$RUNNER_TEMP/build"
+          mkdir -p "truth/dwarf-$ARCH"
+          target/release/kex-defcheck dwarf-defs \
+            --source-root "$RUNNER_TEMP/linux" --build-root "$RUNNER_TEMP/build" \
+            "$RUNNER_TEMP/build/vmlinux" > "truth/dwarf-$ARCH/defs.tsv"
+          cp "$RUNNER_TEMP/build/.config" "truth/dwarf-$ARCH/config"
+          wc -l "truth/dwarf-$ARCH/defs.tsv"
+        env:
+          ARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: truth-dwarf-${{ matrix.arch }}
+          path: truth
+          retention-days: 7
+
+  ctags:
+    name: ctags truth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: truth/ctags
+          key: ctags-v1-${{ env.LINUX_REV }}-${{ hashFiles('defcheck/ctags-defs.sh', 'crates/kex-defcheck/src/ctags.rs', 'crates/kex-defcheck/src/defs.rs') }}
+      - name: Run universal-ctags on every file
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends universal-ctags
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build --release --locked -p kex-defcheck
+          defcheck/fetch-linux.sh "$LINUX_REV" "$RUNNER_TEMP/linux"
+          ctags --version | head -n 1
+          mkdir -p truth/ctags
+          defcheck/ctags-defs.sh "$RUNNER_TEMP/linux" \
+            | target/release/kex-defcheck ctags-defs > truth/ctags/defs.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: truth-ctags
+          path: truth
+          retention-days: 7
+
+  compare:
+    name: Compare
+    needs: [dwarf, ctags]
+    # An architecture that fails to build must not hide the others.
+    if: ${{ !cancelled() && needs.ctags.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: truth-*
+          path: truth
+          merge-multiple: true
+      - name: Build the tools
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo test --locked -p kex-defcheck
+          cargo build --release --locked -p kex-defcheck
+      - name: Scan Linux with kex-scan
+        if: ${{ hashFiles('crates/kex-scan/Cargo.toml') != '' }}
+        run: |
+          defcheck/fetch-linux.sh "$LINUX_REV" "$RUNNER_TEMP/linux"
+          cargo run --release --locked -p kex-scan -- defs "$RUNNER_TEMP/linux" > "$RUNNER_TEMP/scan.tsv"
+          echo "SCAN=$RUNNER_TEMP/scan.tsv" >> "$GITHUB_ENV"
+      - name: Compare
+        run: |
+          ls -l truth/*
+          status=0
+          defcheck/run-compare.sh truth target/defcheck $SCAN || status=$?
+          cat target/defcheck/report.md >> "$GITHUB_STEP_SUMMARY"
+          for arch in x86_64 arm64 riscv64 ppc64; do
+            if [ ! -f "truth/dwarf-$arch/defs.tsv" ]; then
+              echo "**Failed:** no DWARF truth for $arch." >> "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+          done
+          exit "$status"
+        env:
+          KEX_DEFCHECK: target/release/kex-defcheck
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: defcheck-report
+          path: target/defcheck
+          retention-days: 30

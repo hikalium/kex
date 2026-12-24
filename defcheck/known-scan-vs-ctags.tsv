@@ -1,0 +1,3 @@
+# Known differences when the scanner is checked against universal-ctags.
+# Columns: side, class, kind, path, name, reason. `*` stands for any text.
+# A difference no line covers is unclassified.

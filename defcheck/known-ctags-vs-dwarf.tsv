@@ -1,0 +1,20 @@
+# Known differences when the ctags list is checked against DWARF.
+# Columns: side, class, kind, path, name, reason. `*` stands for any text.
+# ctags does not expand macros, so names a macro pastes together are absent.
+missing	*	variable	*	__UNIQUE_ID_*	name pasted by a macro
+missing	*	*	*	*trace_event_*	tracepoint macros
+missing	*	variable	*	event_*	tracepoint macros
+missing	*	variable	*	__event_*	tracepoint macros
+missing	*	variable	*	__SCK__*	static call macros
+missing	*	variable	*	__tpstrtab_*	tracepoint macros
+missing	*	variable	*	__tracepoint_*	tracepoint macros
+missing	*	function	*	__traceiter_*	tracepoint macros
+missing	*	function	*	__probestub_*	tracepoint macros
+missing	*	function	*	trace_raw_output_*	tracepoint macros
+missing	*	function	*	perf_trace_*	tracepoint macros
+missing	*	variable	*	print_fmt_*	tracepoint macros
+missing	*	variable	*	__TRACE_SYSTEM_*	tracepoint macros
+missing	*	variable	*	__param_*	module_param macros
+missing	*	variable	*	__setup_*	__setup macro
+missing	*	variable	*	__exitcall_*	initcall macros
+missing	*	function	*	__*_sys_*	SYSCALL_DEFINE macros

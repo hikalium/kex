@@ -78,6 +78,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kex-defcheck"
+version = "0.1.0"
+
+[[package]]
 name = "kex-format"
 version = "0.1.0"
 

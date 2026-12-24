@@ -1,0 +1,4 @@
+# Known differences when the scanner is checked against DWARF.
+# Columns: side, class, kind, path, name, reason. `*` stands for any text.
+# A difference no line covers is unclassified.
+missing	*	variable	*	__UNIQUE_ID_*	name with a counter, pasted by __UNIQUE_ID

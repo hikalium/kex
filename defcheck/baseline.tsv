@@ -1,0 +1,14 @@
+# Limits per comparison: label, metric, value. Metrics are min_recall,
+# min_precision, max_unclassified and max_violations. A comparison that
+# falls outside a limit fails CI. Values are a little under what was
+# measured on Linux v6.12; raise them when the numbers improve.
+ctags-vs-dwarf-x86_64	min_recall	0.66
+ctags-vs-dwarf-x86_64	min_precision	0.82
+scan-vs-dwarf-x86_64	min_recall	0.775
+scan-vs-dwarf-x86_64	min_precision	0.91
+scan-vs-dwarf-x86_64	max_violations	0
+scan-vs-dwarf-arm64	max_violations	0
+scan-vs-dwarf-riscv64	max_violations	0
+scan-vs-dwarf-ppc64	max_violations	0
+scan-vs-ctags	min_recall	0.975
+scan-vs-ctags	min_precision	0.985
