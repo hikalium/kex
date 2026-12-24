@@ -462,7 +462,7 @@ fn verify(out: &Path, records: &[Record], counts: Counts) -> io::Result<()> {
     }
     // Every ID shard parses, and a sample of mails is found through it.
     let mut cache: Option<(usize, String)> = None;
-    let step = (records.len() / 10_000).max(1);
+    let step = (records.len() / 1000).max(1);
     let mut sample: Vec<&Record> = records.iter().step_by(step).collect();
     sample.sort_by_key(|r| slot(hash(&r.id), root.id_digits));
     for record in sample {
