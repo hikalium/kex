@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := build
-.PHONY: build serve check bundle pages
+.PHONY: build serve check bundle pages perf
 
 bundle:
 	cargo run --release --locked --bin bundle
@@ -24,3 +24,7 @@ check: pages
 	cargo test
 	node --check web/app.js
 	node --test tests/*.mjs
+
+# Requirements 3 and 4: 100 runs per condition; writes target/perf/report.{json,md}.
+perf: pages
+	node tests/perf/run.mjs $(PERF_FLAGS)
