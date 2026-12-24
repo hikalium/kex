@@ -5,8 +5,8 @@ import {pipeline} from 'node:stream/promises';
 const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
   ['/scene.svg', 'image/svg+xml'], ['/app.js', 'text/javascript'], ['/kex.wasm', 'application/wasm'],
   ['/v6.12/index.z', 'application/octet-stream'], ['/v6.12/history.z', 'application/octet-stream'],
-  ['/v6.6/history.z', 'application/octet-stream']]);
-const packs = new Set(['/v6.12/source.pack', '/v6.12/history.pack', '/v6.6/history.pack']);
+  ['/v6.6/history.z', 'application/octet-stream'], ['/v6.12/lines.z', 'application/octet-stream']]);
+const packs = new Set(['/v6.12/source.pack', '/v6.12/history.pack', '/v6.6/history.pack', '/v6.12/lines.pack']);
 
 async function serveSlice(path, req, res) {
   const file = await open(`target/site${path}`);

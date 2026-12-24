@@ -1,5 +1,6 @@
 mod catalog;
 use catalog::{Catalog, Document, SHA};
+mod lines;
 mod mail;
 mod render;
 mod source;
@@ -10,6 +11,8 @@ struct Explorer {
     trees: [Tree; 2],
     /// The history index of each tree, as far as it has been fetched.
     histories: [mail::History; 2],
+    /// The line index of each tree, as far as it has been fetched.
+    line_indexes: [lines::Lines; 2],
     lookup: Option<mail::Lookup>,
     document: Option<Document>,
     buffer: Vec<u8>,
@@ -21,6 +24,7 @@ impl Explorer {
     fn new() -> Self {
         Self {
             histories: Default::default(),
+            line_indexes: Default::default(),
             lookup: None,
             document: None,
             buffer: Vec::new(),
@@ -106,6 +110,29 @@ impl Explorer {
                 21 => history.need(loc.path),
                 22 if history.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
                 23 => mail::section(&self.trees[at], loc, &history.view(loc.path)),
+                _ => String::new(),
+            };
+        }
+        if action == 40 {
+            // Install the line index root in the buffer for the version in the input.
+            let bytes = std::mem::take(&mut self.buffer);
+            let at = self.trees.iter().position(|t| t.version == input);
+            let ok = at.is_some_and(|at| self.line_indexes[at].install(self.trees[at].sha, bytes));
+            return if ok { "ready".into() } else { String::new() };
+        }
+        if (41..=43).contains(&action) {
+            // The panel for the commits that last changed the selection in
+            // the input: 41 says which bytes of the line pack it still
+            // needs, 42 takes them, 43 renders the panel.
+            let Some(loc) = self.resolve(&input) else {
+                return String::new();
+            };
+            let at = self.trees.iter().position(|t| t.sha == loc.sha).unwrap();
+            let index = &mut self.line_indexes[at];
+            return match action {
+                41 => index.need(loc.path),
+                42 if index.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
+                43 => lines::section(loc, index, &self.histories[at].view(loc.path)),
                 _ => String::new(),
             };
         }

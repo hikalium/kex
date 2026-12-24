@@ -433,6 +433,8 @@ fn context(t: &Tree, loc: Location, mail: &View) -> String {
         }
         html.push_str("</details>");
     }
+    // The page fills this in once it has the line index: see `lines::section`.
+    html.push_str("<details id='changes' hidden></details>");
     html.push_str(&section(t, loc, mail));
     html
 }

@@ -79,10 +79,10 @@ function upload(bytes) {
 const shards = new Map();
 // A fetch is not cancelled when the person moves on: it is small, and the next
 // visit to the same directory then finds it here.
-async function historyBytes(version, slice) {
-  const key = version + ':' + slice;
+async function historyBytes(version, slice, index = 'history') {
+  const key = version + ':' + index + ':' + slice;
   let bytes = shards.get(key);
-  if (!bytes) bytes = await packBytes(`${version}/history.pack`, `${version}/history`, slice);
+  if (!bytes) bytes = await packBytes(`${version}/${index}.pack`, `${version}/${index}`, slice);
   shards.delete(key);
   shards.set(key, bytes);
   if (shards.size > 24) shards.delete(shards.keys().next().value);
@@ -91,17 +91,38 @@ async function historyBytes(version, slice) {
 // Resolves to whether `version` has a history index. A release without one
 // answers 404; any other failure rejects and is tried again next time.
 const roots = new Map();
-function historyRoot(version) {
-  if (!roots.has(version)) {
-    roots.set(version, (async () => {
-      const response = await fetch(`${version}/history.z`);
+function historyRoot(version, index = 'history', install = 20) {
+  const key = version + ':' + index;
+  if (!roots.has(key)) {
+    roots.set(key, (async () => {
+      const response = await fetch(`${version}/${index}.z`);
       if (response.status === 404) return false;
       upload(await inflate(response));
-      if (run(20, version) !== 'ready') throw new Error('Invalid history index');
+      if (run(install, version) !== 'ready') throw new Error(`Invalid ${index} index`);
       return true;
-    })().catch(error => { roots.delete(version); throw error; }));
+    })().catch(error => { roots.delete(key); throw error; }));
   }
-  return roots.get(version);
+  return roots.get(key);
+}
+// Fills the panel that names the commits which last changed the selection
+// `hash`. The line index gives the commit IDs; their subjects and mails come
+// from the commits the Mailing list panel has fetched for the same file.
+async function showChanges(hash, version, signal) {
+  try {
+    if (!await historyRoot(version, 'lines', 40) || signal.aborted) return;
+    const slice = run(41, hash);
+    if (slice) {
+      $('#changes').outerHTML = run(43, hash);
+      const bytes = await historyBytes(version, slice, 'lines');
+      if (signal.aborted) return;
+      upload(bytes);
+      if (run(42, hash) !== 'ready') throw new Error('Invalid line data');
+    }
+    $('#changes').outerHTML = run(43, hash);
+  } catch (error) {
+    if (signal.aborted || !$('#changes')) return;
+    $('#changes').outerHTML = "<details open id='changes'><summary>Last changed by</summary><p class='status' role='alert'>Could not load the commits for these lines.</p></details>";
+  }
 }
 // Fills the Mailing list panel of the selection `hash` once its commits arrive.
 async function showMail(hash, version, signal) {
@@ -116,6 +137,8 @@ async function showMail(hash, version, signal) {
       if (run(22, hash) !== 'ready') throw new Error('Invalid history data');
     }
     $('#mails').outerHTML = run(23, hash);
+    // The commits that just arrived may be the ones the selected lines name.
+    if (!$('#changes').hidden) $('#changes').outerHTML = run(43, hash);
   } catch (error) {
     if (signal.aborted || !$('#mails')) return;
     const status = $('#mails .status') || $('#mails summary').insertAdjacentElement('afterend', document.createElement('p'));
@@ -215,6 +238,7 @@ async function draw() {
   $('#code').classList.toggle('wrap', wrap);
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
   showMail(canonical, version, signal);
+  showChanges(canonical, version, signal);
   const code = $('#code');
   if (slice !== 'ready') {
     code.setAttribute('aria-busy', 'true');

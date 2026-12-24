@@ -21,6 +21,7 @@ panic = "abort"
 [dependencies]
 kex-format = { path = "crates/kex-format" }
 kex-history = { path = "crates/kex-history" }
+kex-lines = { path = "crates/kex-lines" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 miniz_oxide = "0.9"

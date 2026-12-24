@@ -95,7 +95,7 @@ impl History {
     }
 }
 
-fn commit_url(id: &str) -> String {
+pub(crate) fn commit_url(id: &str) -> String {
     format!("https://github.com/torvalds/linux/commit/{id}")
 }
 
@@ -104,7 +104,8 @@ fn search_url(words: &str) -> String {
     format!("https://lore.kernel.org/all/?q={}", lore::escape(words))
 }
 
-fn entry(html: &mut String, c: &Commit) {
+/// One commit as an article. `tail` is HTML to put at its end.
+pub(crate) fn entry(html: &mut String, c: &Commit, tail: &str) {
     let subject = escape(&c.subject);
     let mails = c.mails();
     let (href, title) = match mails.first() {
@@ -136,7 +137,7 @@ fn entry(html: &mut String, c: &Commit) {
     }
     write!(
         html,
-        "<a class='meta' target='_blank' rel='noreferrer' href='{}' title='Commit author and date · {}'>Commit: {} · {}</a></article>",
+        "<a class='meta' target='_blank' rel='noreferrer' href='{}' title='Commit author and date · {}'>Commit: {} · {}</a>{tail}</article>",
         commit_url(&c.id),
         c.id,
         escape(&c.author),
@@ -171,7 +172,7 @@ pub fn section(t: &Tree, loc: Location, view: &View) -> String {
                     )
                     .unwrap();
                 }
-                entry(&mut html, &shard.commits[at]);
+                entry(&mut html, &shard.commits[at], "");
             }
             if log.commits.len() > SHOWN {
                 html.push_str("</details>");

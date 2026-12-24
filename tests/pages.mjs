@@ -15,8 +15,9 @@ test('Pages publishes only static assets and a byte-exact partition of the bundl
   const size = Number(html.match(/data-chunk-size="(\d+)"/)[1]);
   assert.ok(size > 0 && size <= 1024 * 1024);
   const pack = await readFile('target/site/v6.12/source.pack');
-  // index.z, history.z and the history/ directory sit beside the source chunks.
-  assert.equal((await readdir(`${root}/v6.12`)).length, Math.ceil(pack.length/size) + 3);
+  // index.z, history.z, lines.z and the history/ and lines/ directories sit
+  // beside the source chunks.
+  assert.equal((await readdir(`${root}/v6.12`)).length, Math.ceil(pack.length/size) + 5);
   for (let pos = 0; pos < pack.length; pos += size) {
     const part = await readFile(`${root}/v6.12/${pos/size}.bin`);
     assert.ok(part.equals(pack.subarray(pos, pos+size)), `mismatched chunk at ${pos}`);
@@ -31,6 +32,12 @@ test('Pages publishes only static assets and a byte-exact partition of the bundl
     assert.ok(Buffer.concat(parts).equals(history), `mismatched history chunks in ${version}`);
   }
   assert.deepEqual((await readdir(`${root}/v6.6`)).sort(), ['history','history.z']);
+  assert.ok((await readFile(`${root}/v6.12/lines.z`)).equals(await readFile('target/site/v6.12/lines.z')));
+  const lines = await readFile('target/site/v6.12/lines.pack');
+  const chunks = await readdir(`${root}/v6.12/lines`);
+  assert.equal(chunks.length, Math.ceil(lines.length/size));
+  const parts = await Promise.all(chunks.map((_, n) => readFile(`${root}/v6.12/lines/${n}.bin`)));
+  assert.ok(Buffer.concat(parts).equals(lines), 'mismatched chunks of the line index');
 });
 
 test('Pages works under /kex/ with HTTP 200 only and preserves deep links', async t => {
@@ -62,6 +69,9 @@ test('Pages works under /kex/ with HTTP 200 only and preserves deep links', asyn
   await page.waitForSelector('#mails article a[href^="https://lore.kernel.org/all/"]');
   assert.ok(requests.some(([path]) => path === 'v6.12/history.z'));
   assert.ok(requests.filter(([path]) => path.startsWith('v6.12/history/')).length <= 2);
+  await page.waitForSelector('#changes article a[href^="https://lore.kernel.org/all/"]');
+  assert.ok(requests.some(([path]) => path === 'v6.12/lines.z'));
+  assert.ok(requests.filter(([path]) => path.startsWith('v6.12/lines/')).length <= 2);
   const url = `${base}#/linux/${rev}/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h:L222948`;
   await page.goto(url);
   await page.waitForSelector('[data-range=L222948] .selected');

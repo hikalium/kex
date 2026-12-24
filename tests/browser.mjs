@@ -245,3 +245,28 @@ test('tree keeps shared folders across versions and reveals a collapsed selectio
   await p.waitForSelector('[data-range=L6765] .selected');
   assert.ok(await p.isVisible('.tree [aria-current=true]'));
 });
+
+test('the selected lines name the commits that last changed them', async t => {
+  const p = await launch(t, 1280);
+  // schedule() opens at its first line, which one commit changed last.
+  const first = '#changes article:first-of-type';
+  await p.waitForSelector(`${first} a[href^="https://lore.kernel.org/all/"]`);
+  assert.equal(await p.textContent('#changes .count'), '1');
+  assert.match(await p.textContent(`${first} a`), /sched: Extract __schedule_loop\(\)/);
+  assert.equal(await p.textContent(`${first} .meta a[href^="#/linux/"]`), '6775');
+  // A wider selection names more commits, each with the lines it changed.
+  await p.click('.num[href$=":L6800"]', {modifiers:['Shift']});
+  await p.waitForFunction(() => Number(document.querySelector('#changes .count')?.textContent) > 1);
+  const rows = await p.$$eval('#changes article', all => all.length);
+  assert.equal(rows, Number(await p.textContent('#changes .count')));
+  // A run of lines in the panel selects those lines.
+  const run = await p.getAttribute(`${first} .meta a[href^="#/linux/"]`, 'href');
+  await p.click(`${first} .meta a[href^="#/linux/"]`);
+  await p.waitForFunction(hash => location.hash === hash, run);
+  await p.waitForSelector('#changes article');
+  // The sample of the older release has no line index, and no panel.
+  await p.selectOption('#version', 'v6.6');
+  await p.waitForSelector('#source[data-version="v6.6"]');
+  await p.waitForSelector('#mails article');
+  assert.equal(await p.isHidden('#changes'), true);
+});

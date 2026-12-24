@@ -48,6 +48,7 @@ version = "0.1.0"
 dependencies = [
  "kex-format",
  "kex-history",
+ "kex-lines",
  "miniz_oxide",
 ]
 

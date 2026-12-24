@@ -97,6 +97,56 @@ test('Wasm lists commits with their mails and looks up a mail or a commit', asyn
   assert.equal(run(26), '');
 });
 
+test('Wasm names the commits that last changed the selected lines', async () => {
+  const version = 'v6.12';
+  const hash = root + '-L6788';
+  // Without a line index the panel is an empty, hidden placeholder.
+  const hidden = "<details id='changes' hidden></details>";
+  assert.ok(run(0, hash).includes(hidden));
+  assert.equal(run(41, hash), '');
+  upload(Buffer.from('not an index'));
+  assert.equal(run(40, version), '');
+  assert.equal(run(43, hash), hidden);
+  upload(inflateSync(await readFile(`target/site/${version}/lines.z`)));
+  assert.equal(run(40, version), 'ready');
+  assert.equal(run(40, 'v6.6'), '');
+  assert.match(run(43, hash), /aria-busy/);
+  const range = run(41, hash);
+  assert.match(range, /^\d+-\d+$/);
+  upload(Buffer.from('C broken'));
+  assert.equal(run(42, hash), '');
+  const [start, end] = range.split('-').map(Number);
+  const pack = await readFile(`target/site/${version}/lines.pack`);
+  upload(inflateSync(pack.subarray(start, end + 1)));
+  assert.equal(run(42, hash), 'ready');
+  assert.equal(run(41, hash), '');
+
+  // The history shard of the file gives the commits their subjects and mails.
+  upload(inflateSync(await readFile(`target/site/${version}/history.z`)));
+  assert.equal(run(20, version), 'ready');
+  const bare = run(43, hash);
+  assert.doesNotMatch(bare, /lore\.kernel\.org/);
+  assert.match(bare, /<article><a target='_blank' rel='noreferrer' title='View commit de1474b46d889ee0367f6e71d9adfeb0711e4a8d'/);
+  upload(await shard(version, run(21, hash)));
+  assert.equal(run(22, hash), 'ready');
+  const panel = run(43, hash);
+  assert.match(panel, /^<details open id='changes'>/);
+  const first = panel.split('<article>')[1];
+  assert.ok(first.includes(`href='https://lore.kernel.org/all/${mail}/'`));
+  assert.ok(first.includes('sched: Extract __schedule_loop()'));
+  // Each run of lines is a link that selects it.
+  assert.match(first, /<span class='meta'>Lines <a href='#\/linux\/[0-9a-f]{40}\/kernel\/sched\/core\.c:L\d+(-L\d+)?'>\d+(–\d+)?<\/a>/);
+  const count = Number(panel.match(/<span class='count'>(\d+)<\/span>/)[1]);
+  assert.equal(panel.split('<article>').length - 1, count);
+  const covered = [...panel.matchAll(/core\.c:L(\d+)(?:-L(\d+))?'/g)]
+    .reduce((sum, [, a, b = a]) => sum + Number(b) - Number(a) + 1, 0);
+  assert.equal(covered, 14);
+  // One line names one commit; a file outside the sample index names none.
+  assert.equal(run(43, root).split('<article>').length - 1, 1);
+  assert.equal(run(43, root.replace('kernel/sched/core.c:L6775', 'include/linux/sched.h:L144')), hidden);
+  assert.equal(run(43, '#/invalid'), '');
+});
+
 test('all embedded samples open and rendered ids are unique', async () => {
   const shell = await readFile('target/site/index.html','utf8');
   run(0);
