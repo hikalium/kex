@@ -4,6 +4,8 @@
 //! A [`Store`] hands out bytes by key and range. A [`Release`] is one pinned
 //! commit read through a store.
 
+pub mod history;
+
 use kex_format::index::{self, Entry, Index};
 use kex_format::text::Text;
 use std::fmt;

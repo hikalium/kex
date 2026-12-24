@@ -2,6 +2,8 @@
 //!
 //! Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.
 
+mod history;
+
 use kex_data::{Child, Directory, Error, Release, Store};
 use kex_format::address;
 use kex_format::index::Entry;
@@ -18,6 +20,12 @@ Commands:
   cat <position> [-C <n>]   print a file, or lines with <n> lines of context
   stat <position>           describe a file
   verify [<rev>]            read every file and check it against the index
+  log <rev>:<path>          list the commits that changed a file, with mails
+  commit [<rev>] <commit>   describe a commit and what it relates to
+  mail [<rev>] <mail>       find the commits that link to a mail
+
+<mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
+mail search every release.
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
@@ -362,6 +370,9 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["stat", arg] => stat(out, &o, &store, arg),
         ["verify"] => verify(out, &o, &store, None),
         ["verify", rev] => verify(out, &o, &store, Some(rev)),
+        ["log", arg] => history::log(out, &o, &store, arg),
+        ["commit", ref rest @ ..] => history::commit(out, &o, &store, rest),
+        ["mail", ref rest @ ..] => history::mail(out, &o, &store, rest),
         [] => usage("a command is required"),
         _ => usage(format!(
             "unknown command or wrong arguments: {}",

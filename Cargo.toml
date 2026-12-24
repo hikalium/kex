@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli"]
+members = [
+    "crates/kex-format",
+    "crates/kex-data",
+    "crates/kex-cli",
+    "crates/kex-history",
+    "crates/kex-history-build",
+]
 
 [package]
 name = "kex"

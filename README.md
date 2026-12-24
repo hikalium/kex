@@ -44,6 +44,14 @@ target/release/kex verify
 
 版にはリリース名、40 桁のコミット ID、7 桁以上の一意な接頭辞を指定できます。行を指定しない `cat` は Git が保存しているバイト列をそのまま出力し、行を指定すると選択した行を `行番号:`、前後の行を `行番号-` で始めて出力します。`--json` は 1 行に 1 件の JSON を出力します。データの場所は `--data` か環境変数 `KEX_DATA` で指定します。終了コードは、結果ありが 0、該当なしが 1、引数の誤りが 2、データの取得失敗または破損が 3 です。
 
+`make history` で [履歴の索引](docs/history-index.md) を作ると、ファイルを変更したコミットとメール、コミット同士の関係、メールからコミットへの逆引きを読めます。
+
+```sh
+target/release/kex log v6.12:kernel/sched/core.c
+target/release/kex commit de1474b46d88
+target/release/kex mail https://lore.kernel.org/r/20230908162254.999499-4-bigeasy@linutronix.de
+```
+
 形式の読み取りは `crates/kex-format`、問い合わせは `crates/kex-data`、コマンドは `crates/kex-cli` にあります。ブラウザ用の Wasm も `kex-format` で固定 URL と索引を読みます。
 
 ## kex を試す手順
