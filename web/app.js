@@ -30,7 +30,7 @@ async function inflate(response) {
   const stream = response.body.pipeThrough(new DecompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
-// Inflated files by byte range, most recently used last, so that reopening a file needs no fetch.
+// Inflated files by their pieces, most recently used last, so that reopening a file needs no fetch.
 const opened = new Map();
 function remember(slice, bytes) {
   opened.delete(slice);
@@ -42,9 +42,6 @@ function remember(slice, bytes) {
     opened.delete(key);
     total -= kept.length;
   }
-}
-function sourceBytes(slice, signal) {
-  return packBytes('v6.12/source.pack', 'v6.12', slice, signal);
 }
 // Bytes `slice` of a pack: by Range from `pack`, or from the fixed-size
 // chunks in `chunkDir/` where the host serves whole files only.
@@ -69,6 +66,45 @@ async function packBytes(pack, chunkDir, slice, signal) {
     throw new Error('Server must support byte ranges');
   }
   return inflate(response);
+}
+// Servers that ignore Range answer with a whole chunk. The latest few are kept by chunk number.
+const whole = new Map();
+let ranges = true;
+function chunk(n) {
+  if (!whole.has(n)) {
+    const bytes = fetch(`data/pack/${n}`).then(response => {
+      if (!response.ok) throw new Error('Pack chunk unavailable');
+      return response.arrayBuffer();
+    });
+    keep(n, bytes);
+  }
+  return whole.get(n);
+}
+function keep(n, bytes) {
+  whole.set(n, bytes);
+  bytes.catch(() => whole.delete(n));
+  if (whole.size > 8) whole.delete(whole.keys().next().value);
+}
+async function piece(n, skip, take, signal) {
+  if (ranges && !whole.has(n)) {
+    const response = await fetch(`data/pack/${n}`, {headers:{Range:`bytes=${skip}-${skip + take - 1}`}, signal});
+    if (response.status === 206) {
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== take) throw new Error('Unexpected byte range');
+      return bytes;
+    }
+    if (!response.ok) throw new Error('Pack chunk unavailable');
+    ranges = false;
+    keep(n, response.arrayBuffer());
+  }
+  const bytes = await chunk(n);
+  if (bytes.byteLength < skip + take) throw new Error('Pack chunk too short');
+  return bytes.slice(skip, skip + take);
+}
+// `pieces` is what Wasm computed for one object: chunk:skip:take, joined by commas.
+async function object(pieces, signal) {
+  const parts = await Promise.all(pieces.split(',').map(p => piece(...p.split(':').map(Number), signal)));
+  return inflate(new Response(new Blob(parts)));
 }
 function upload(bytes) {
   const ptr = wasm.buffer(bytes.length);
@@ -149,9 +185,33 @@ async function showMail(hash, version, signal) {
     console.error(error);
   }
 }
+// Runs an action again until Wasm holds every index object that its answer depends on.
+async function settle(action, text, signal) {
+  for (;;) {
+    const answer = run(action, text);
+    if (!answer.startsWith('want\n')) return answer;
+    await Promise.all(answer.split('\n').slice(1).map(async row => {
+      const tab = row.indexOf('\t');
+      const bytes = await object(row.slice(0, tab), signal);
+      upload(bytes);
+      if (run(12, row.slice(tab + 1)) !== 'ok') throw new Error('Invalid index data');
+    }));
+  }
+}
 function expand(folder) {
   const container = folder.lastElementChild;
-  if (!container.childElementCount) container.innerHTML = run(6, folder.dataset.dir);
+  if (container.childElementCount || folder.ariaBusy) return;
+  const {dir} = folder.dataset;
+  const html = run(6, dir);
+  if (!html.startsWith('want\n')) return void (container.innerHTML = html);
+  folder.ariaBusy = 'true';
+  settle(6, dir).then(html => {
+    container.innerHTML = html;
+  }, error => {
+    folder.open = false;
+    notify('Could not load this folder');
+    console.error(error);
+  }).finally(() => folder.ariaBusy = null);
 }
 main.addEventListener('toggle', e => {
   if (e.target.open && e.target.dataset.dir) expand(e.target);
@@ -206,7 +266,17 @@ async function draw() {
   navigation?.abort();
   navigation = new AbortController();
   const {signal} = navigation;
-  let slice = hash.length < 16384 ? run(4, hash) : '';
+  let slice = '';
+  try {
+    if (hash.length < 16384) slice = await settle(4, hash, signal);
+  } catch (error) {
+    if (signal.aborted) return;
+    main.innerHTML = '<div class="error" role="alert">Could not load the file index. <button id="retry">Retry</button></div>';
+    $('#retry').onclick = draw;
+    console.error(error);
+    return;
+  }
+  if (signal.aborted) return;
   query.disabled = $('#bookmarks').disabled = !slice;
   if (!slice) {
     document.title = "Unavailable selection · kex";
@@ -243,7 +313,7 @@ async function draw() {
   if (slice !== 'ready') {
     code.setAttribute('aria-busy', 'true');
     try {
-      const bytes = await sourceBytes(slice, signal);
+      const bytes = await object(slice.slice('source '.length), signal);
       if (signal.aborted || !code.isConnected) return;
       upload(bytes);
       if (run(5, canonical) !== 'ready') throw new Error('Invalid source data');
@@ -297,8 +367,23 @@ function complete(lines, signal) {
   }));
 }
 let lookups = 0, pause;
+// The path index arrives with the first search. Until then the list holds the other matches and is busy.
+let paths, submit;
 function search() {
   saved.hidden = true;
+  const pending = run(13) !== 'ready';
+  // Ask for the path index first, so that the requests are on their way while the list is drawn.
+  if (pending) paths ??= settle(13).then(() => {
+    if (results.hidden) return;
+    search();
+    // Enter was pressed while the paths were loading: open the best match for the same words.
+    if (submit === query.value) results.querySelector('a')?.click();
+  }, error => {
+    results.ariaBusy = null;
+    results.lastElementChild.textContent = 'Could not load file paths. Type again to retry.';
+    results.lastElementChild.role = 'alert';
+    console.error(error);
+  }).finally(() => paths = null);
   results.innerHTML = run(1, query.value);
   results.hidden = false;
   results.scrollTop = index = 0;
@@ -307,6 +392,8 @@ function search() {
   const turn = ++lookups, text = query.value;
   clearTimeout(pause);
   pause = setTimeout(() => lookup(text, turn), 150);
+  results.ariaBusy = pending ? 'true' : null;
+  if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
 }
 // A commit ID, Message-ID or lore URL in the search box: show the commits
 // and the files they changed above the ordinary matches.
@@ -341,7 +428,10 @@ async function lookup(text, turn) {
 document.addEventListener('scroll', e => {
   if (e.target.id === 'code') e.target.classList.toggle('pan', e.target.scrollLeft > 0);
 }, {capture:true, passive:true});
-query.onfocus = query.oninput = search;
+query.onfocus = query.oninput = () => {
+  submit = null;
+  search();
+};
 document.addEventListener('keydown', e => {
   if ($('dialog[open]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'Escape') {
@@ -351,6 +441,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); query.focus(); query.select();
   } else if (e.target === query) {
     const hits = results.querySelectorAll('a');
+    if (e.key === 'Enter' && results.ariaBusy) return void (submit = query.value);
     if (!hits.length) return;
     if (e.key === 'Enter') hits[index].click();
     if (['ArrowDown','ArrowUp'].includes(e.key)) {
@@ -430,17 +521,20 @@ document.addEventListener('click', async e => {
   }
 });
 try {
-  const [{instance}, index] = await Promise.all([
+  const [{instance}, releases] = await Promise.all([
     WebAssembly.instantiateStreaming(fetch('kex.wasm')),
-    fetch('v6.12/index.z').then(inflate),
+    fetch('data/releases').then(response => {
+      if (!response.ok) throw new Error('Release list unavailable');
+      return response.arrayBuffer();
+    }),
   ]);
   wasm = instance.exports;
-  upload(index);
-  if (!wasm.install_index()) throw new Error('Invalid v6.12 file index');
+  upload(new Uint8Array(releases));
+  if (run(11) !== 'ok') throw new Error('Invalid release list');
   history.scrollRestoration = 'manual';
   window.onhashchange = draw;
   await draw();
 } catch (error) {
-  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build and v6.12 bundle.';
+  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build and the published data.';
   console.error(error);
 }

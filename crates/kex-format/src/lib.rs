@@ -10,5 +10,6 @@ pub mod checked;
 pub mod defs;
 pub mod index;
 pub mod kbuild;
+pub mod paths;
 pub mod site;
 pub mod text;

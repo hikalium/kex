@@ -8,7 +8,7 @@ target/site/v6.12/source.pack target/site/v6.12/index.z &: src/bin/bundle.rs Car
 	$(MAKE) bundle
 
 # The same tree in the layout of docs/format.md, which the kex command reads.
-target/site/data/releases: target/site/v6.12/index.z crates/kex-build/src/main.rs crates/kex-build/src/defs.rs crates/kex-scan/src/*.rs crates/kex-kbuild/src/*.rs crates/kex-format/src/defs.rs crates/kex-format/src/kbuild.rs crates/kex-data/src/lib.rs crates/kex-format/src/site.rs crates/kex-core/src/lib.rs Cargo.lock samples/history-v6.12.txt crates/kex-data/src/history.rs crates/kex-history-build/src/main.rs samples/lines-v6.12.txt crates/kex-data/src/lines.rs crates/kex-lines-build/src/main.rs
+target/site/data/releases: target/site/v6.12/index.z crates/kex-build/src/main.rs crates/kex-build/src/defs.rs crates/kex-scan/src/*.rs crates/kex-kbuild/src/*.rs crates/kex-format/src/defs.rs crates/kex-format/src/kbuild.rs crates/kex-format/src/paths.rs crates/kex-data/src/lib.rs crates/kex-format/src/site.rs crates/kex-core/src/lib.rs Cargo.lock samples/history-v6.12.txt crates/kex-data/src/history.rs crates/kex-history-build/src/main.rs samples/lines-v6.12.txt crates/kex-data/src/lines.rs crates/kex-lines-build/src/main.rs
 	rm -rf target/site/data
 	cargo run --release --locked -p kex-build -- --git target/linux.git --out target/site/data v6.12=adc218676eef25575469234709c2d87185ca223a
 	cargo run --release --locked -p kex-history-build -- --commits samples/history-v6.12.txt --rev adc218676eef25575469234709c2d87185ca223a --data target/site/data

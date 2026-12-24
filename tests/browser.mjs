@@ -103,6 +103,8 @@ test('full release: directory, paths, link targets, binary, empty and last lines
     await p.waitForSelector(`[data-path="${path}"] .selected`);
   };
   await p.fill("#query", "sched");
+  assert.ok(await p.isVisible('#results [role=status]:text("Searching file paths")'));
+  await p.waitForSelector('#results:not([aria-busy])');
   assert.equal(await p.locator("#results a[href*='kernel/sched/rt.c:']").count(),1);
   assert.equal(await p.locator("#results a[href*='include/linux/sched.h:']").count(),1);
   await p.keyboard.press("Escape");
@@ -139,11 +141,16 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.waitForSelector('#toast:text("same excerpt")');
 });
 
-test('local server serves explicit ranges only', async () => {
-  const url = origin + '/v6.12/source.pack';
-  for (const Range of ['bytes=9-1','bytes=0-999999999','bytes=1-2,4-5','']) {
+test('local server serves whole chunks and explicit ranges', async () => {
+  const url = origin + '/data/pack/0';
+  for (const Range of ['bytes=9-1','bytes=0-999999999','bytes=1-2,4-5']) {
     assert.equal((await fetch(url,{headers:{Range}})).status,416);
   }
+  const all = await fetch(url);
+  assert.equal(all.status,200);
+  assert.equal((await all.arrayBuffer()).byteLength,1024 * 1024);
+  assert.equal((await fetch(origin + '/data/pack/999999')).status,404);
+  assert.equal((await fetch(origin + '/data/build/blobs')).status,404);
   const res = await fetch(url,{headers:{Range:'bytes=0-99'}});
   assert.equal(res.status,206);
   assert.match(res.headers.get('Content-Range'),/^bytes 0-99\//);
@@ -156,7 +163,7 @@ test('only source content waits for a file; the tree stays live across switches 
   await p.locator('[title="kernel/sched/fair.c"]').scrollIntoViewIfNeeded();
   const top = await tree.evaluate(el => el.scrollTop);
   const pending = Promise.withResolvers();
-  await p.route('**/source.pack', route => pending.resolve(route), {times:1});
+  await p.route('**/data/pack/*', route => pending.resolve(route), {times:1});
   await p.click('[title="kernel/sched/fair.c"]');
   const request = await pending.promise;
   assert.ok(await tree.evaluate(el => el.isConnected), 'file switch removed the file tree');
@@ -178,7 +185,7 @@ test('only source content waits for a file; the tree stays live across switches 
   assert.ok(await tree.evaluate(el => el.isConnected));
   await p.context().setOffline(false);
   const retry = Promise.withResolvers();
-  await p.route('**/source.pack', route => retry.resolve(route), {times:1});
+  await p.route('**/data/pack/*', route => retry.resolve(route), {times:1});
   await p.click('#retry');
   const retried = await retry.promise;
   await p.click('[data-dir="Documentation/"]>summary');

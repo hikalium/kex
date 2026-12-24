@@ -5,7 +5,7 @@
 //! and turns them into HTML.
 
 use crate::catalog::encode;
-use crate::render::{bookmark, escape, icon};
+use crate::render::{bookmark, escape, icon, saved};
 use crate::source::{Location, Tree};
 use kex_history::index::{Commit, PathLog, Root, Shard, Span, find_mail, hex};
 use kex_history::{iso_date, lore};
@@ -339,11 +339,19 @@ pub fn results(t: &Tree, lookup: &Lookup) -> String {
         }
         let mut missing = c.more_paths;
         for touch in &c.paths {
-            let known = match &t.catalog {
-                Some(index) => index.files.get(touch.path.as_str()).map(|e| e.path),
-                None => t.parts.iter().map(|p| p.path).find(|p| *p == touch.path),
-            };
-            match known {
+            let path = touch.path.as_str();
+            if let Some(index) = &t.catalog {
+                // Listings arrive as directories are opened, so the link is
+                // built from the path and checked when it is opened.
+                if index.offers(path) {
+                    let first = kex_format::address::format(t.sha, path, 1, 1);
+                    html.push_str(&saved(t, &first, path));
+                } else {
+                    missing += 1;
+                }
+                continue;
+            }
+            match t.parts.iter().map(|p| p.path).find(|p| *p == path) {
                 Some(path) => html.push_str(&bookmark(t, t.open(path))),
                 None => missing += 1,
             }

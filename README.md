@@ -8,7 +8,7 @@ Linux のコードを検索し、定義・参照とパッチの議論を辿る�
 Rust stable（edition 2024）、`wasm32-unknown-unknown` ターゲット、Git、GNU Make 4.3 以上、Node.js 22.18 以上を使います。
 `rustup target add wasm32-unknown-unknown` でターゲットを追加し、`make serve` で起動します。
 [ローカルのモック](http://127.0.0.1:8080/) を開いてください。
-初回は GitHub から Linux v6.12 を取得して閲覧用のデータ（バンドル）を生成します。`make build` で作る `target/site/` を別のサーバーで配信する場合、`.wasm` の MIME 型を `application/wasm` に設定し、`source.pack` に対して `Range` ヘッダーで範囲を指定した要求には HTTP 206 と `Content-Range` を返してください。サーバーが `source.pack` を gzip などで圧縮して送ると、要求した範囲と違うバイトが届きます。
+初回は GitHub から Linux v6.12 を取得して閲覧用のデータ（バンドル）を生成します。`make build` で作る `target/site/` を別のサーバーで配信する場合、`.wasm` の MIME 型を `application/wasm` に設定してください。ブラウザは `data/pack/<n>` に `Range` ヘッダーで必要なバイトだけを要求します。サーバーが HTTP 206 を返せばその範囲だけを、`Range` を無視して HTTP 200 を返せばチャンク全体を受け取って必要な部分を切り出します。サーバーが `data/pack/<n>` を gzip などで圧縮して送ると、要求した範囲と違うバイトが届きます。
 
 テストには Chromium と `npm ci` で入る `playwright-core` を使います。ブラウザが `/usr/bin/chromium` 以外にある場合は環境変数 `CHROMIUM` に実行ファイルのパスを指定してください。`make check` で rustfmt、Clippy、Rust、Wasm、ブラウザの各検査を実行します。
 
@@ -16,7 +16,7 @@ Rust stable（edition 2024）、`wasm32-unknown-unknown` ターゲット、Git�
 
 [GitHub Actions](.github/workflows/pages.yml) は `main` または `mock/kernel-explorer` への push で `make check` を実行し、全検査に合格すると `target/pages/` の内容だけを公開します。初回はリポジトリの **Settings → Pages → Build and deployment → Source** で **GitHub Actions** を選びます。`mock/kernel-explorer` から公開する場合、**Settings → Environments → github-pages** で許可されているブランチを確認し、`main` だけなら `mock/kernel-explorer` を追加してください。
 
-`make pages` で同じ静的サイトを作れます。`make pages` は、`Range` に対応しないサーバーでも配信できるように、`source.pack` を 256 KiB ずつのファイルに分けます。ブラウザは、開いたソースの本文を含む分割ファイルだけを取得します。
+`make pages` で同じ静的サイトを作れます。公開するのはアプリ本体と、`target/site/data/` の `releases`、`pack/<n>` です。ブラウザは初回に版の一覧、ディレクトリ表、開くファイルまでの各ディレクトリの一覧、本文だけを取得します。全パスを検索するための索引は、最初の検索のときに取得します。
 
 ## Linux v6.12 のバンドルを再生成する
 
@@ -26,7 +26,7 @@ make bundle
 
 `target/linux.git` にコミット `adc218676eef25575469234709c2d87185ca223a` があれば再利用し、なければ取得します。作業ツリーを展開せず、Git に記録された全 86,680 パスを読みます。生成先は `target/site/v6.12/` の `index.z`（パスと位置の一覧）と `source.pack`（各ファイルを個別に圧縮した本文）です。生成時間と合計バイト数を最後に表示します。生成物と Git のキャッシュは `target/` に置き、コミットには含めません。
 
-`make check` では全ファイルの圧縮を解き、Git のパスと blob ID が一致すること、各ファイルの最終行を指す URL を Wasm が受け付け、本文を読み込めることを確認します。
+`make check` では配信用のデータ（`target/site/data/`）の全ファイルの圧縮を解き、Git のパスと blob ID が一致すること、各ファイルの最終行を指す URL を Wasm が受け付け、本文を読み込めること、ディレクトリの一覧とパス検索用の索引が Git と同じパスを持つことを確認します。
 
 ## コマンドラインから読む
 
@@ -61,7 +61,7 @@ target/release/kex --json refs --kind maintained-by v6.12:kernel/sched/core.c
 
 判定の規則はカーネルの `scripts/get_maintainer.pl` と同じで、`crates/kex-maintainers` にあります。事前に作る索引はなく、同じ版の `MAINTAINERS` の本文とディレクトリの一覧から計算します。`make maintainers` は Linux v6.12 の全ファイルについて `get_maintainer.pl` の結果と照合します。4 コアで約 50 分かかるため、`make check` には含めていません。詳細は [crates/kex-maintainers/README.md](crates/kex-maintainers/README.md) にあります。
 
-形式の読み取りは `crates/kex-format`、問い合わせと書き込みは `crates/kex-data`、コマンドは `crates/kex-cli`、生成は `crates/kex-build` にあります。データの形式は [docs/format.md](docs/format.md) に書いています。版の一覧と、固定長のチャンクに分けた 1 本の pack で構成し、同じ内容のファイルは版の間で共有します。ブラウザは今のところ以前の形式（`v6.12/index.z` と `source.pack`）を読みます。
+形式の読み取りは `crates/kex-format`、問い合わせと書き込みは `crates/kex-data`、コマンドは `crates/kex-cli`、生成は `crates/kex-build` にあります。データの形式は [docs/format.md](docs/format.md) に書いています。版の一覧と、固定長のチャンクに分けた 1 本の pack で構成し、同じ内容のファイルは版の間で共有します。ブラウザも同じデータを読みます。
 
 別のコミットを同じデータに追加するには、次のように実行します。既存のチャンクは書き換えず、新しいファイルだけを追記します。
 
