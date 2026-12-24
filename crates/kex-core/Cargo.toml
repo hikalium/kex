@@ -1,0 +1,11 @@
+# The decisions that are proved in Lean. Charon reads only this crate, so it
+# has no dependencies and stands outside the workspace (the empty [workspace]
+# table). kex-format includes src/lib.rs with #[path], so the code that runs
+# and the code that is proved are the same file.
+[package]
+name = "kex_core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only"
+
+[workspace]

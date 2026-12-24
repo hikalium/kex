@@ -4,14 +4,14 @@ import test from 'node:test';
 
 const rev = 'adc218676eef25575469234709c2d87185ca223a';
 const options = {maxBuffer:64 * 1024 * 1024};
-const kex = (...args) => execFileSync('target/release/kex', ['--data', 'target/site', ...args], options);
+const kex = (...args) => execFileSync('target/release/kex', ['--data', 'target/site/data', ...args], options);
 const git = (...args) => execFileSync('git', ['--no-replace-objects', '--git-dir=target/linux.git', ...args], options);
 
 test('kex verify reads every Linux v6.12 file through the data layer', () => {
   const [summary] = kex('--json', 'verify').toString().trim().split('\n').map(JSON.parse);
   assert.deepEqual({release:summary.release, commit:summary.commit, files:summary.files, failed:summary.failed},
     {release:'v6.12', commit:rev, files:86680, failed:0});
-  assert.equal(kex('revs').toString(), `v6.12\t${rev}\t86680\n`);
+  assert.equal(kex('revs').toString(), `v6.12\t${rev}\tlatest\n`);
 });
 
 test('kex cat returns the bytes Git stores, for every kind of file', () => {
@@ -41,8 +41,8 @@ test('kex cat accepts the permalink the browser copies and separates failures', 
   assert.deepEqual(JSON.parse(json), {v:1, commit:rev, path:'kernel/sched/core.c', line:6775, selected:true,
     text:'asmlinkage __visible void __sched schedule(void)'});
   const status = (...args) => spawnSync('target/release/kex', args).status;
-  assert.equal(status('--data', 'target/site', 'cat', 'v6.12:kernel/sched/core.c:L999999'), 1);
-  assert.equal(status('--data', 'target/site', 'cat', 'v6.12:no/such/file'), 1);
-  assert.equal(status('--data', 'target/site', 'bogus'), 2);
+  assert.equal(status('--data', 'target/site/data', 'cat', 'v6.12:kernel/sched/core.c:L999999'), 1);
+  assert.equal(status('--data', 'target/site/data', 'cat', 'v6.12:no/such/file'), 1);
+  assert.equal(status('--data', 'target/site/data', 'bogus'), 2);
   assert.equal(status('--data', 'target/missing', 'revs'), 3);
 });

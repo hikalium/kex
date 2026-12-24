@@ -5,8 +5,10 @@
 //! <path>\t<offset> <packed> <size> <lines> <kind>
 //! ```
 
+use crate::checked;
+
 /// Largest file the readers accept, in bytes.
-pub const MAX_FILE: usize = 32 * 1024 * 1024;
+pub const MAX_FILE: usize = checked::MAX_FILE as usize;
 
 /// How a file's bytes are shown.
 pub const KINDS: [&str; 5] = ["text", "hex", "bytes", "link", "empty"];
@@ -58,16 +60,16 @@ fn entry<'a>(row: &'a str, expected: usize) -> Option<Entry<'a>> {
     let size: usize = fields.next()?.parse().ok()?;
     let lines: usize = fields.next()?.parse().ok()?;
     let kind = fields.next()?;
-    if offset != expected
-        || packed == 0
-        || size > MAX_FILE
-        || lines == 0
-        || lines > size + 1
-        || !KINDS.contains(&kind)
-    {
+    let end = checked::entry_end(
+        expected as u64,
+        offset as u64,
+        packed as u64,
+        size as u64,
+        lines as u64,
+    )?;
+    if usize::try_from(end).is_err() || !KINDS.contains(&kind) {
         return None;
     }
-    offset.checked_add(packed)?;
     Some(Entry {
         path,
         offset,

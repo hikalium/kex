@@ -2,28 +2,31 @@
 //!
 //! Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.
 
-use kex_data::{Child, Directory, Error, Release, Store};
+use kex_data::{Child, Directory, Error, File, Release, Site, Store};
 use kex_format::address;
-use kex_format::index::Entry;
+use kex_format::checked;
 use std::io::{self, Write};
+
+mod http;
 
 pub const USAGE: &str = "\
 kex - read published kex data
 
-Usage: kex [--data <dir>] [--json] <command>
+Usage: kex [--data <dir or URL>] [--json] <command>
 
 Commands:
-  revs                      list published releases
+  revs                      list published commits, the latest of each name first
   ls [-r] <rev>[:<dir>]     list a directory (-r: every file below it)
   cat <position> [-C <n>]   print a file, or lines with <n> lines of context
   stat <position>           describe a file
-  verify [<rev>]            read every file and check it against the index
+  verify [<rev>]            read every file and check it against its listing
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
 or a kex permalink (anything containing #/linux/<commit>/<path>:L<first>).
 
---data defaults to $KEX_DATA, then target/site.
+--data defaults to $KEX_DATA, then target/site/data. It names a directory
+that kex-build wrote, or the http:// or https:// URL where one is served.
 --json prints one JSON object per line.
 
 Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.
@@ -133,7 +136,7 @@ struct Options {
 
 fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
     let mut o = Options {
-        data: env.unwrap_or("target/site").into(),
+        data: env.unwrap_or("target/site/data").into(),
         json: false,
         recursive: false,
         context: 0,
@@ -146,7 +149,7 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
             "-r" | "--recursive" => o.recursive = true,
             "--data" => match args.next() {
                 Some(dir) => o.data = dir.clone(),
-                None => return usage("--data needs a directory"),
+                None => return usage("--data needs a directory or a URL"),
             },
             "-C" | "--context" => match args.next().and_then(|n| number(n)) {
                 Some(n) => o.context = n,
@@ -161,153 +164,152 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
     Ok(o)
 }
 
-fn file_row(out: &mut dyn Write, o: &Options, r: &Release, e: &Entry) -> io::Result<()> {
+fn file_row(out: &mut dyn Write, o: &Options, r: &Release, f: &File) -> io::Result<()> {
     if o.json {
         writeln!(
             out,
             "{{\"v\":{SCHEMA},\"commit\":{},\"path\":{},\"type\":\"file\",\"kind\":{},\"size\":{},\"lines\":{},\"pack_offset\":{},\"pack_length\":{}}}",
             json(r.commit()),
-            json(e.path),
-            json(e.kind),
-            e.size,
-            e.lines,
-            e.offset,
-            e.packed
+            json(&f.path),
+            json(f.kind),
+            f.at.size,
+            f.lines,
+            f.at.offset,
+            f.at.packed
         )
     } else {
-        writeln!(out, "{}\t{}\t{}\t{}", e.kind, e.lines, e.size, e.path)
+        writeln!(out, "{}\t{}\t{}\t{}", f.kind, f.lines, f.at.size, f.path)
     }
 }
 
-fn revs(out: &mut dyn Write, o: &Options, store: &dyn Store) -> Outcome {
-    let names = store.releases()?;
-    if names.is_empty() {
+fn revs(out: &mut dyn Write, o: &Options, site: &Site) -> Outcome {
+    if site.releases().is_empty() {
         return Err(Error::NotFound(format!("releases in {}", o.data)).into());
     }
-    for name in names {
-        let r = Release::open(store, &name)?;
-        let files = r.index().entries.len();
+    let mut seen = Vec::new();
+    for row in site.releases() {
+        let latest = !seen.contains(&&row.name);
+        seen.push(&row.name);
         if o.json {
             writeln!(
                 out,
-                "{{\"v\":{SCHEMA},\"release\":{},\"commit\":{},\"files\":{files}}}",
-                json(&name),
-                json(r.commit())
+                "{{\"v\":{SCHEMA},\"release\":{},\"commit\":{},\"latest\":{latest}}}",
+                json(&row.name),
+                json(&row.commit)
             )?;
         } else {
-            writeln!(out, "{name}\t{}\t{files}", r.commit())?;
+            let mark = if latest { "latest" } else { "older" };
+            writeln!(out, "{}\t{}\t{mark}", row.name, row.commit)?;
         }
     }
     Ok(())
 }
 
-fn ls(out: &mut dyn Write, o: &Options, store: &dyn Store, arg: &str) -> Outcome {
+fn ls(out: &mut dyn Write, o: &Options, site: &Site, arg: &str) -> Outcome {
     let Some(p) = position(arg).filter(|p| p.lines.is_none()) else {
         return usage("ls takes <rev>[:<dir>]");
     };
-    let r = Release::resolve(store, &p.rev)?;
+    let r = site.release(&p.rev)?;
     if o.recursive {
-        for e in r.walk(&p.path)? {
-            file_row(out, o, &r, &e)?;
+        for f in r.walk(&p.path)? {
+            file_row(out, o, &r, &f)?;
         }
         return Ok(());
     }
     for child in r.list(&p.path)? {
         match child {
-            Child::File(e) => file_row(out, o, &r, &e)?,
+            Child::File(f) => file_row(out, o, &r, &f)?,
             Child::Dir(path) if o.json => writeln!(
                 out,
                 "{{\"v\":{SCHEMA},\"commit\":{},\"path\":{},\"type\":\"dir\"}}",
                 json(r.commit()),
-                json(path)
+                json(&format!("{path}/"))
             )?,
-            Child::Dir(path) => writeln!(out, "dir\t-\t-\t{path}")?,
+            Child::Dir(path) => writeln!(out, "dir\t-\t-\t{path}/")?,
         }
     }
     Ok(())
 }
 
-fn file<'r>(r: &'r Release, p: &Position) -> Result<Entry<'r>, Failure> {
+fn file(r: &Release, p: &Position) -> Result<File, Failure> {
     if p.path.is_empty() {
         return usage("a file path is required: <rev>:<path>");
     }
     Ok(r.stat(&p.path)?)
 }
 
-fn stat(out: &mut dyn Write, o: &Options, store: &dyn Store, arg: &str) -> Outcome {
+fn stat(out: &mut dyn Write, o: &Options, site: &Site, arg: &str) -> Outcome {
     let Some(p) = position(arg) else {
         return usage("stat takes <position>");
     };
-    let r = Release::resolve(store, &p.rev)?;
-    let e = file(&r, &p)?;
-    Ok(file_row(out, o, &r, &e)?)
+    let r = site.release(&p.rev)?;
+    let f = file(&r, &p)?;
+    Ok(file_row(out, o, &r, &f)?)
 }
 
-fn cat(out: &mut dyn Write, o: &Options, store: &dyn Store, arg: &str) -> Outcome {
+fn cat(out: &mut dyn Write, o: &Options, site: &Site, arg: &str) -> Outcome {
     let Some(p) = position(arg) else {
         return usage("cat takes <position>");
     };
-    let r = Release::resolve(store, &p.rev)?;
-    let e = file(&r, &p)?;
+    let r = site.release(&p.rev)?;
+    let f = file(&r, &p)?;
     let whole = p.lines.is_none();
     if whole && o.context != 0 {
         return usage("-C needs a line range: <rev>:<path>:L<first>[-L<last>]");
     }
     if whole && !o.json {
-        return Ok(out.write_all(&r.bytes(&e)?)?);
+        return Ok(out.write_all(&r.bytes(&f)?)?);
     }
-    let (start, end) = p.lines.unwrap_or((1, e.lines));
-    if start == 0 || start > end || end > e.lines {
+    let (start, end) = match p.lines {
+        Some((start, end)) => (start as u64, end as u64),
+        None => (1, f.lines),
+    };
+    if !checked::line_range_ok(start, end, f.lines) {
         return Err(Error::NotFound(format!(
             "{}:{}:L{start}-L{end} ({} lines)",
-            r.name, e.path, e.lines
+            r.name, f.path, f.lines
         ))
         .into());
     }
-    let text = r.text(&e)?;
-    let first = start.saturating_sub(o.context).max(1);
-    let last = end.saturating_add(o.context).min(text.len());
-    for n in first..=last {
+    let text = r.text(&f)?;
+    let window = checked::context_window(start, end, o.context as u64, f.lines);
+    for n in window.first..=window.last {
         let selected = whole || (start..=end).contains(&n);
+        let line = text.line(n as usize);
         if o.json {
             writeln!(
                 out,
                 "{{\"v\":{SCHEMA},\"commit\":{},\"path\":{},\"line\":{n},\"selected\":{selected},\"text\":{}}}",
                 json(r.commit()),
-                json(e.path),
-                json(text.line(n))
+                json(&f.path),
+                json(line)
             )?;
         } else {
-            writeln!(
-                out,
-                "{n}{}{}",
-                if selected { ':' } else { '-' },
-                text.line(n)
-            )?;
+            writeln!(out, "{n}{}{line}", if selected { ':' } else { '-' })?;
         }
     }
     Ok(())
 }
 
-fn verify(out: &mut dyn Write, o: &Options, store: &dyn Store, rev: Option<&str>) -> Outcome {
-    let names = match rev {
-        Some(rev) => vec![Release::resolve(store, rev)?.name],
-        None => store.releases()?,
+fn verify(out: &mut dyn Write, o: &Options, site: &Site, rev: Option<&str>) -> Outcome {
+    let commits: Vec<String> = match rev {
+        Some(rev) => vec![site.release(rev)?.commit().into()],
+        None => site.releases().iter().map(|r| r.commit.clone()).collect(),
     };
-    if names.is_empty() {
+    if commits.is_empty() {
         return Err(Error::NotFound(format!("releases in {}", o.data)).into());
     }
-    let mut bad = 0usize;
-    for name in names {
-        let r = Release::open(store, &name)?;
-        let entries = r.index().entries;
-        let (mut files, mut bytes, mut lines) = (0usize, 0usize, 0usize);
-        for e in &entries {
-            match r.text(e) {
+    let mut bad = 0u64;
+    for commit in commits {
+        let r = site.release(&commit)?;
+        let all = r.walk("")?;
+        let (mut files, mut bytes, mut lines) = (0u64, 0u64, 0u64);
+        for f in &all {
+            match r.text(f) {
                 Ok(_) => {
                     files += 1;
-                    bytes += e.size;
-                    lines += e.lines;
+                    bytes += f.at.size;
+                    lines += f.lines;
                 }
                 Err(error) => {
                     bad += 1;
@@ -316,11 +318,11 @@ fn verify(out: &mut dyn Write, o: &Options, store: &dyn Store, rev: Option<&str>
                             out,
                             "{{\"v\":{SCHEMA},\"commit\":{},\"path\":{},\"error\":{}}}",
                             json(r.commit()),
-                            json(e.path),
+                            json(&f.path),
                             json(&error.to_string())
                         )?;
                     } else {
-                        writeln!(out, "FAIL\t{}\t{error}", e.path)?;
+                        writeln!(out, "FAIL\t{}\t{error}", f.path)?;
                     }
                 }
             }
@@ -329,16 +331,17 @@ fn verify(out: &mut dyn Write, o: &Options, store: &dyn Store, rev: Option<&str>
             writeln!(
                 out,
                 "{{\"v\":{SCHEMA},\"release\":{},\"commit\":{},\"files\":{files},\"bytes\":{bytes},\"lines\":{lines},\"failed\":{}}}",
-                json(&name),
+                json(&r.name),
                 json(r.commit()),
-                entries.len() - files
+                all.len() as u64 - files
             )?;
         } else {
             writeln!(
                 out,
-                "{name}\t{}\t{files}/{} files\t{bytes} bytes\t{lines} lines",
+                "{}\t{}\t{files}/{} files\t{bytes} bytes\t{lines} lines",
+                r.name,
                 r.commit(),
-                entries.len()
+                all.len()
             )?;
         }
     }
@@ -348,25 +351,44 @@ fn verify(out: &mut dyn Write, o: &Options, store: &dyn Store, rev: Option<&str>
     Ok(())
 }
 
+/// The store that `--data` names: a URL or a directory.
+fn open(data: &str) -> Box<dyn Store> {
+    if data.starts_with("http://") || data.starts_with("https://") {
+        Box::new(http::Http::new(data))
+    } else {
+        Box::new(Directory(data.into()))
+    }
+}
+
 fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(out.write_all(USAGE.as_bytes())?);
     }
     let o = options(args, env)?;
-    let store = Directory(o.data.clone().into());
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
-    match words[..] {
-        ["revs"] => revs(out, &o, &store),
-        ["ls", arg] => ls(out, &o, &store, arg),
-        ["cat", arg] => cat(out, &o, &store, arg),
-        ["stat", arg] => stat(out, &o, &store, arg),
-        ["verify"] => verify(out, &o, &store, None),
-        ["verify", rev] => verify(out, &o, &store, Some(rev)),
-        [] => usage("a command is required"),
-        _ => usage(format!(
+    if words.is_empty() {
+        return usage("a command is required");
+    }
+    let known = matches!(
+        words[..],
+        ["revs"] | ["ls", _] | ["cat", _] | ["stat", _] | ["verify"] | ["verify", _]
+    );
+    if !known {
+        return usage(format!(
             "unknown command or wrong arguments: {}",
             words.join(" ")
-        )),
+        ));
+    }
+    let store = open(&o.data);
+    let site = &Site::open(store.as_ref())?;
+    match words[..] {
+        ["revs"] => revs(out, &o, site),
+        ["ls", arg] => ls(out, &o, site, arg),
+        ["cat", arg] => cat(out, &o, site, arg),
+        ["stat", arg] => stat(out, &o, site, arg),
+        ["verify"] => verify(out, &o, site, None),
+        ["verify", rev] => verify(out, &o, site, Some(rev)),
+        _ => unreachable!("checked above"),
     }
 }
 

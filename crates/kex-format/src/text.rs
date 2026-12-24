@@ -62,6 +62,26 @@ impl Text {
     }
 }
 
+/// How a file with these bytes is shown, and how many lines it has then.
+/// `link` says the tree entry is a symbolic link. A file without bytes is
+/// `empty` either way.
+pub fn classify(bytes: &[u8], link: bool) -> (&'static str, u64) {
+    if bytes.contains(&0) {
+        return ("hex", bytes.len().div_ceil(16) as u64);
+    }
+    let kind = if bytes.is_empty() {
+        "empty"
+    } else if link {
+        "link"
+    } else if std::str::from_utf8(bytes).is_err() {
+        "bytes"
+    } else {
+        "text"
+    };
+    let lines = bytes.split_inclusive(|&b| b == b'\n').count().max(1);
+    (kind, lines as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,5 +114,24 @@ mod tests {
         );
         assert_eq!(Text::decode("text", vec![0xff]), None);
         assert_eq!(Text::decode("unknown", Vec::new()), None);
+    }
+
+    #[test]
+    fn classification_agrees_with_decoding() {
+        let cases: [(&[u8], bool, &str); 7] = [
+            (b"a\nb", false, "text"),
+            (b"a\nb\n", false, "text"),
+            (b"", false, "empty"),
+            (b"", true, "empty"),
+            (b"../x", true, "link"),
+            (&[b'a', 0xe9, b'\n', b'b'], false, "bytes"),
+            (&[0; 33], false, "hex"),
+        ];
+        for (bytes, link, kind) in cases {
+            let (got, lines) = classify(bytes, link);
+            assert_eq!(got, kind);
+            let shown = Text::decode(kind, bytes.to_vec()).unwrap();
+            assert_eq!(shown.len().max(1) as u64, lines, "{bytes:?}");
+        }
     }
 }
