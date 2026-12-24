@@ -634,3 +634,49 @@ fn reports_bad_arguments_and_bad_input() {
     );
     assert!(!work.0.join("o/mail.z").exists());
 }
+
+#[test]
+fn indexes_the_sample_mails_of_the_repository() {
+    let work = Work::new("sample");
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../samples/mail.txt");
+    let said = work.ok(&["index", "--records", sample, "--out", "out"]);
+    assert!(said.contains("threads: 4\n"), "{said}");
+
+    let data = work.data();
+    let index = Mail::open(&data).expect("opens");
+    assert_eq!(index.root.sources[0].list, "sample");
+    // The Message-IDs that the commits of samples/history-v6.12.txt name.
+    let named = [
+        ("20240813224016.051225657@infradead.org", 4),
+        ("20240809092240.6921-1-kprateek.nayak@amd.com", 2),
+        ("20230908162254.999499-4-bigeasy@linutronix.de", 3),
+    ];
+    for (id, mails) in named {
+        assert_eq!(index.thread(id).expect("found").len(), mails, "{id}");
+    }
+    let versions = index
+        .versions("20240809092240.6921-1-kprateek.nayak@amd.com")
+        .expect("found");
+    let seen: Vec<(u32, &str)> = versions
+        .iter()
+        .map(|v| (v.version, v.id.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (1, "sample-v1@example.org"),
+            (2, "20240809092240.6921-1-kprateek.nayak@amd.com")
+        ]
+    );
+
+    let out = work.build(&[
+        "index",
+        "--state",
+        "state",
+        "--records",
+        sample,
+        "--out",
+        "out",
+    ]);
+    assert_eq!(out.status.code(), Some(2));
+}

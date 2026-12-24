@@ -32,7 +32,8 @@ Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
                               --state <dir>
        kex-mail-build fetch --list <name> --state <dir> --work <dir>
                             [--since <YYYY-MM-DD>] [--archive <URL>]
-       kex-mail-build index --state <dir> (--out <dir> | --data <dir> [--rev <rev>])
+       kex-mail-build index (--state <dir> | --records <file>)
+                            (--out <dir> | --data <dir> [--rev <rev>])
                             [--since <YYYY-MM-DD>]
        kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
@@ -49,7 +50,9 @@ index    builds the index from every file in <state>. --out writes it to
          list on --rev (a series name or a full commit ID), or on the first
          commit of the list. When
          the data directory already holds the index of the same state, the
-         pack does not grow.
+         pack does not grow. --records takes the mails from a text file in
+         place of <state>: one mail a line in the form of the state files,
+         with lines that start with # left out
 covers   counts how many of the Message-IDs in <file>, one per line, each
          list's state files hold and how many each list adds to the lists
          before it, and writes the Message-IDs none holds to --missing
@@ -724,8 +727,22 @@ fn in_data(
 }
 
 fn index(words: &[String]) -> Result<io::Result<()>, String> {
-    let found = options(words, &["--state", "--out", "--since", "--data", "--rev"])?;
-    let dir = PathBuf::from(need(&found[0], "--state")?);
+    let found = options(
+        words,
+        &[
+            "--state",
+            "--out",
+            "--since",
+            "--data",
+            "--rev",
+            "--records",
+        ],
+    )?;
+    let (dir, sample) = match (&found[0], &found[5]) {
+        (Some(dir), None) => (PathBuf::from(dir), None),
+        (None, Some(file)) => (PathBuf::new(), Some(PathBuf::from(file))),
+        _ => return Err("give one of --state and --records".into()),
+    };
     let (out, data) = match (&found[1], &found[3]) {
         (Some(out), None) if found[4].is_none() => (PathBuf::from(out), None),
         (None, Some(data)) => (PathBuf::new(), Some(PathBuf::from(data))),
@@ -739,7 +756,10 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
     };
     Ok((|| {
         let started = Instant::now();
-        let states = states(&dir)?;
+        let states = match &sample {
+            Some(file) => vec![sample_state(file)?],
+            None => states(&dir)?,
+        };
 
         let mut records = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
@@ -884,6 +904,25 @@ fn states(dir: &Path) -> io::Result<Vec<State>> {
     }
     states.sort_by(|a, b| (&a.list, a.epoch).cmp(&(&b.list, b.epoch)));
     Ok(states)
+}
+
+/// The mails of a text file as the state of a list named `sample`.
+fn sample_state(file: &Path) -> io::Result<State> {
+    let text = fs::read_to_string(file)?;
+    let mut lines = String::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        lines.push_str(line);
+        lines.push('\n');
+    }
+    Ok(State {
+        list: "sample".into(),
+        epoch: 0,
+        head: "0".repeat(40),
+        lines,
+    })
 }
 
 fn covers(words: &[String]) -> Result<io::Result<()>, String> {

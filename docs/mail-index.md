@@ -77,6 +77,10 @@ v5.4 から v6.12 までのコミット（マージを除く）が `Link:` と `
 
 どのリストにもない 3,130 個のうち 2,665 個は、URL がリストを示さない形（`lore.kernel.org/r/<ID>`）だった。`devicetree`、`freedreno`、`linux-afs` という名前のリストは lore になかった。
 
+## 見本の索引
+
+`make build` は、`samples/mail.txt` の 11 通から小さな索引を作り、`target/site/data` の pack に入れてリリース一覧にタグ `mail` を付ける（`kex-mail-build index --records`）。画面とテストはアーカイブなしでこの索引を使える。example.org でない 3 つの Message-ID だけが本物で、`samples/history-v6.12.txt` のコミットの `Link:` が指すものである。差出人、返信、前の版は作り物で、アドレスは example.org にしてある。
+
 ## 取り込みの中での更新
 
 [毎日の取り込み](ingest.md) は `kex-ingest update --mail-build <kex-mail-build>` で次の 2 つを呼ぶ。対象は LKML の v5.4 のリリース（2019-11-24）以降である。

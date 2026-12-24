@@ -59,3 +59,9 @@ kernel/sched/deadline.c and kernel/sched/fair.c:
  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
+
+mail.txt
+Sample mails for the mail index. Each Message-ID outside example.org is
+the one a Link: trailer of a commit above names, and its title is that commit's.
+The senders, replies and earlier versions are made up; no text of any mail
+is included.
