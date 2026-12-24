@@ -11,8 +11,9 @@ uses `Range` when the server supports it.
 | Key | Changes | Content |
 | --- | --- | --- |
 | `releases` | on every build | The list of published commits. Serve it with `Cache-Control: no-cache`. |
-| `pack/<n>` | never | Chunk `n` of the pack, `n` counted from 0 in decimal. May be cached forever. |
-| `build/blobs` | on every build | The builder's record. Readers do not use it. |
+| `pack/<n>` | never | Chunk `n` of the pack, `n` counted from 0 in decimal. May be cached forever. A chunk that holds only indexes is deleted when no kept index needs it (see [retention.md](retention.md)); its number is not used again. |
+| `build/blobs`, `build/blobs.<hex digit>` | on every build | The builder's record. Readers do not use it. |
+| `build/index` | when index chunks are added or deleted | The numbers of the chunks that hold only indexes (see [retention.md](retention.md)). Readers do not use it. |
 | `ingest/files` | on every build | The Git blob ID, size and path of every published file (see [ingest.md](ingest.md)). Readers do not use it. |
 | `_headers` | rarely | Cloudflare Pages headers: CORS, `Range`, and caching of `pack/<n>`. |
 
@@ -32,6 +33,14 @@ last, shorter chunk when it ends, and the next build starts at the next
 multiple of the chunk size. So a chunk file never changes once published,
 and the bytes between the end of one build and the start of the next do not
 exist.
+
+A chunk file holds either source (files, listings and directory tables) or
+indexes (the objects that tags of `releases` lead to), never both: the
+builder ends the chunk file in progress whenever it changes from one to
+the other. Source chunks stay published for good. An index chunk is
+deleted once no kept index needs it, so a location that a reader got from
+an older `releases` may name a file that is gone; the file never comes
+back with other bytes.
 
 A file with the same Git blob ID is stored once and shared by every commit
 that contains it.
@@ -53,7 +62,14 @@ After the directory table a row may name further objects of the commit,
 such as search indexes, each as a tag (1 to 32 of `a-z 0-9 . -`, distinct
 within the row) and a location. A reader skips tags it does not know. An
 index in several parts uses one tag per part, such as `paths.0` and
-`paths.1`. `Writer::release` takes them in its `extra` argument.
+`paths.1`; the part of a tag before its first `.` names the index, and the
+tags of one index are kept or removed together. `Writer::release` takes
+them in its `extra` argument.
+
+Only the latest commit of a series is sure to have indexes. When a commit
+stops being the latest, its row stays, with the same directory table, and
+loses the tags of the indexes whose chunks are deleted. A reader treats a
+missing tag as "this commit has no such index" and still shows the code.
 
 ## Directory table
 
@@ -256,12 +272,18 @@ the pack.
 ## `build/blobs`
 
 ```text
-end <offset where the next build appends>
-<blob ID> <1 for a symbolic link, else 0> <offset> <packed> <size> <lines> <kind>
+build/blobs               end <offset where the next build appends>
+build/blobs.<hex digit>   <blob ID> <1 for a symbolic link, else 0> <offset> <packed> <size> <lines> <kind>
 ```
 
-With `releases` and this file `kex-build` adds a commit to an existing
+`build/blobs` is one line. The rows that say where each Git blob is stored
+are spread over 16 files by the first hex digit of the blob ID, sorted
+within each file, so that no file comes near the 25 MiB that Cloudflare
+Pages accepts: for Linux a row is about 71 bytes, 145,000 blobs of two
+series make 10 MB in all, and a year of updates adds about 400,000 rows.
+
+With `releases` and these files `kex-build` adds a commit to an existing
 data directory without the chunk files: it reuses stored blobs and writes
-only new chunks. Upload the new `pack/<n>` files first, then `build/blobs`,
-then `releases`, so that readers never see a list that points at bytes
-which are not there yet.
+only new chunks. Upload the new `pack/<n>` files first, then the files
+under `build/`, then `releases`, so that readers never see a list that
+points at bytes which are not there yet.

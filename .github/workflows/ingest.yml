@@ -60,9 +60,13 @@ jobs:
           get() { curl --fail --silent --show-error --retry 3 --create-dirs -o "$DATA/$1" "${DATA_URL%/}/$1"; }
           export -f get
           get ingest/files
-          # `missing` checks the list before it prints any path.
-          target/release/kex-ingest missing --out "$DATA" $ALL > "$RUNNER_TEMP/missing"
-          xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
+          # `missing` checks the list before it prints any path. The second
+          # round fetches the chunks with the tables of the indexes, which
+          # `missing` can name once the release list is there.
+          for round in 1 2; do
+            target/release/kex-ingest missing --out "$DATA" $ALL > "$RUNNER_TEMP/missing"
+            xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
+          done
           target/release/kex-ingest verify --out "$DATA" $ALL
       # Commits and trees of the whole history, about 1.8 GB. With the cache
       # a run fetches only what is new. The history comes from the GitHub
@@ -90,6 +94,7 @@ jobs:
             --history-stable https://github.com/gregkh/linux.git \
             --kex-build-arg --text \
             --upload-list "$RUNNER_TEMP/upload" \
+            --delete-list "$RUNNER_TEMP/delete" \
             ${{ inputs.with_stable && '--with-stable' || '' }} | tee "$RUNNER_TEMP/report"
       - name: Report
         run: |
@@ -99,10 +104,12 @@ jobs:
             echo '### Series'
             echo '| series | commit | ref | state |'
             echo '|---|---|---|---|'
-            grep -v '^upload' "$RUNNER_TEMP/report" | sed 's/\t/ | /g; s/^/| /; s/$/ |/'
+            grep -Ev '^(upload|delete)' "$RUNNER_TEMP/report" | sed 's/\t/ | /g; s/^/| /; s/$/ |/'
             echo
             echo "Files to upload: $(wc -l < "$RUNNER_TEMP/upload") ($bytes bytes)."
+            echo "Files to delete, the indexes of commits that are no longer the latest: $(wc -l < "$RUNNER_TEMP/delete")."
             echo "Files on the site after this run: $(wc -l < "$DATA/ingest/files") of 20000."
           } >> "$GITHUB_STEP_SUMMARY"
       # The upload to the data site goes here. It sends the files named in
-      # $RUNNER_TEMP/upload in that order, so `releases` arrives last.
+      # $RUNNER_TEMP/upload in that order, so `releases` arrives last, and
+      # then removes the files named in $RUNNER_TEMP/delete.

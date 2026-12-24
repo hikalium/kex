@@ -55,6 +55,14 @@ fn order(series: &str) -> (u32, u32) {
     (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
 }
 
+/// True for the name a base release is published under: `v6.12`, the tag of
+/// a mainline release. `master` and `6.12` are series people follow.
+pub fn is_base(series: &str) -> bool {
+    series
+        .strip_prefix('v')
+        .is_some_and(|version| series_of(version) == Some(version))
+}
+
 /// Adds the base releases and links every target to its base.
 ///
 /// The bases are `vX.Y` for each series `X.Y` in `targets` and for the
@@ -224,6 +232,18 @@ mod tests {
             names(&select(text, false, false).unwrap())[1],
             ("7.4", "refs/tags/v7.4")
         );
+    }
+
+    #[test]
+    fn tells_base_releases_from_series_by_name() {
+        for base in ["v6.12", "v7.4", "v5.10"] {
+            assert!(is_base(base), "{base}");
+        }
+        for series in [
+            "master", "6.12", "v6.12.1", "v6", "v", "vmaster", "v6.x", "v6..1",
+        ] {
+            assert!(!is_base(series), "{series}");
+        }
     }
 
     #[test]

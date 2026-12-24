@@ -187,7 +187,7 @@ impl<S: Sink> Writer<S> {
         files: &[Entry],
         built: &Built,
     ) -> Result<Vec<(&'static str, Location)>> {
-        Ok(vec![(TAG, self.text_layer(commit, files, built)?)])
+        self.index(|w| Ok(vec![(TAG, w.text_layer(commit, files, built)?)]))
     }
 
     /// Appends a text index that is the full index of the published commit
@@ -212,11 +212,13 @@ impl<S: Sink> Writer<S> {
         if Delta::parse(&text).as_ref() != Some(delta) || delta.ranks.len() != changed.len() {
             return Err(Error::Data("the text index cannot be published".into()));
         }
-        let mut tags = vec![(TAG, root), (DELTA_FILES_TAG, self.append(&text)?)];
-        if !changed.is_empty() {
-            tags.push((DELTA_TAG, self.text_layer(commit, changed, built)?));
-        }
-        Ok(tags)
+        self.index(|w| {
+            let mut tags = vec![(TAG, root), (DELTA_FILES_TAG, w.append(&text)?)];
+            if !changed.is_empty() {
+                tags.push((DELTA_TAG, w.text_layer(commit, changed, built)?));
+            }
+            Ok(tags)
+        })
     }
 }
 
@@ -355,6 +357,12 @@ struct Layer {
     docs: RefCell<BTreeMap<usize, Vec<Doc>>>,
 }
 
+/// Where the index whose root is at `at` starts in the pack: every byte a
+/// reader of it may ask for lies from there to the end of the root.
+pub(crate) fn start(site: &Site, at: Location, name: &str) -> Result<u64> {
+    Ok(Layer::open(site, at, name)?.start(at.offset))
+}
+
 /// What finding candidates fetched: requests and bytes of leaves, then of
 /// posting lists.
 type Fetched = [(usize, u64); 2];
@@ -390,6 +398,17 @@ impl Layer {
             parts,
             docs: RefCell::default(),
         })
+    }
+
+    /// Where the index starts in the pack: its lists, leaves and parts lie
+    /// from there up to the root, which is at `root`.
+    fn start(&self, root: u64) -> u64 {
+        let parts = self.parts.first().map(|at| at.offset);
+        [self.root.start(), parts, Some(root)]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(root)
     }
 
     /// The documents that may contain `needle`.

@@ -61,7 +61,7 @@ pub struct FileLog {
     pub commits: Vec<Commit>,
 }
 
-fn parse_root(bytes: Vec<u8>, name: &str) -> Result<Root> {
+pub(crate) fn parse_root(bytes: Vec<u8>, name: &str) -> Result<Root> {
     let text = String::from_utf8(bytes)
         .map_err(|_| Error::Data(format!("{name}: history index is not UTF-8")))?;
     Root::parse(&text).ok_or_else(|| Error::Data(format!("{name}: malformed history index")))
@@ -346,6 +346,10 @@ impl<S: Sink> Writer<S> {
     /// to be stored under the tag [`TAG`]. The spans of `root` are
     /// replaced by where the shards went.
     pub fn history(&mut self, root: &Root, texts: &[&str]) -> Result<Location> {
+        self.index(|writer| writer.history_in_index(root, texts))
+    }
+
+    fn history_in_index(&mut self, root: &Root, texts: &[&str]) -> Result<Location> {
         if texts.len() != root.spans().count() {
             return Err(Error::Data(format!(
                 "a history index of {} shards got {} texts",

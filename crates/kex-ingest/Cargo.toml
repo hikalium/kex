@@ -6,4 +6,5 @@ license = "GPL-2.0-only"
 description = "Chooses the kernel series to publish, fetches them and stages the new data files"
 
 [dependencies]
+kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }

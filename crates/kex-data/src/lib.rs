@@ -9,6 +9,7 @@
 pub mod history;
 pub mod lines;
 pub mod mail;
+pub mod retain;
 pub mod text;
 pub mod uses;
 
@@ -487,6 +488,11 @@ pub struct Entry {
 /// The pack only grows. Chunks that are full are written at once; the last,
 /// shorter chunk is written by [`Writer::finish`], and a later build starts
 /// in a new chunk, so a chunk file never changes after it is published.
+///
+/// A chunk file holds either source (files, listings and directory tables,
+/// which stay published for good) or indexes (see [`Writer::index`]), never
+/// both, so that the chunks of an index nothing names any more can be
+/// deleted without touching source. See [`retain`].
 pub struct Writer<S: Sink> {
     sink: S,
     list: Releases,
@@ -494,6 +500,12 @@ pub struct Writer<S: Sink> {
     end: u64,
     /// The bytes of the chunk that is not full yet.
     tail: Vec<u8>,
+    /// Whether the next object appended belongs to an index.
+    index: bool,
+    /// Whether the bytes in `tail` belong to an index.
+    tail_index: bool,
+    /// The index chunks written since [`Writer::resume`], in order.
+    index_chunks: Vec<u64>,
 }
 
 /// Compresses an object for the pack and checks that it reads back.
@@ -536,7 +548,44 @@ impl<S: Sink> Writer<S> {
             list,
             end,
             tail: Vec::new(),
+            index: false,
+            tail_index: false,
+            index_chunks: Vec::new(),
         })
+    }
+
+    /// Runs `write` and stores every object it appends as part of an
+    /// index: in chunk files that hold no source, which [`retain::plan`]
+    /// may delete once no kept commit reaches them. Everything a tag of the
+    /// release list leads to must be written this way, and nothing else.
+    pub fn index<T>(&mut self, write: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = std::mem::replace(&mut self.index, true);
+        // Now, not at the first object: a writer may note where it starts.
+        let result = self.part(true).and_then(|()| write(self));
+        // The chunk file ends when source follows, so that indexes written
+        // one after another share their chunk files.
+        self.index = before;
+        result
+    }
+
+    /// Ends the chunk file in progress unless it holds the kind of bytes
+    /// that come next: source and indexes do not share a chunk file.
+    fn part(&mut self, index: bool) -> Result<()> {
+        if self.tail_index != index {
+            self.flush()?;
+            self.tail_index = index;
+        }
+        Ok(())
+    }
+
+    /// Stores the first `len` bytes of the tail as the chunk they belong to.
+    fn put_chunk(&mut self, len: usize) -> Result<()> {
+        let number = (self.end - self.tail.len() as u64) / self.list.chunk;
+        self.sink.put(&site::chunk_key(number), &self.tail[..len])?;
+        if self.tail_index {
+            self.index_chunks.push(number);
+        }
+        Ok(())
     }
 
     /// The commits published so far.
@@ -547,6 +596,14 @@ impl<S: Sink> Writer<S> {
     /// Offset of the next byte to append.
     pub fn end(&self) -> u64 {
         self.end
+    }
+
+    /// Where the next object goes: [`Writer::end`], after ending the chunk
+    /// file in progress when it holds indexes and source comes next, or
+    /// the other way round. For measuring what a step appends.
+    pub fn next_offset(&mut self) -> Result<u64> {
+        self.part(self.index)?;
+        Ok(self.end)
     }
 
     /// Compresses `bytes`, appends them to the pack and says where they are.
@@ -598,6 +655,7 @@ impl<S: Sink> Writer<S> {
 
     /// Appends what [`pack`] made of an object of `size` bytes.
     fn append_packed(&mut self, packed: &[u8], size: u64) -> Result<Location> {
+        self.part(self.index)?;
         let at = Location {
             offset: self.end,
             packed: packed.len() as u64,
@@ -609,9 +667,7 @@ impl<S: Sink> Writer<S> {
         self.end = end;
         let chunk = self.list.chunk as usize;
         while self.tail.len() >= chunk {
-            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
-            self.sink
-                .put(&site::chunk_key(number), &self.tail[..chunk])?;
+            self.put_chunk(chunk)?;
             self.tail.drain(..chunk);
         }
         Ok(at)
@@ -621,6 +677,13 @@ impl<S: Sink> Writer<S> {
     /// handed to [`Writer::release`] under the tag [`kbuild::TAG`].
     /// `sorted` must be in the order of [`kbuild::Rule`] without repeats.
     pub fn build_rules<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = kbuild::Rule<'a>>,
+    ) -> Result<Location> {
+        self.index(|writer| writer.build_rules_in_index(sorted))
+    }
+
+    fn build_rules_in_index<'a>(
         &mut self,
         sorted: impl IntoIterator<Item = kbuild::Rule<'a>>,
     ) -> Result<Location> {
@@ -675,6 +738,13 @@ impl<S: Sink> Writer<S> {
     /// to be handed to [`Writer::release`] under the tag [`defs::TAG`].
     /// `sorted` must be in the order of [`defs::Def`] without repeats.
     pub fn definitions<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Location> {
+        self.index(|writer| writer.definitions_in_index(sorted))
+    }
+
+    fn definitions_in_index<'a>(
         &mut self,
         sorted: impl IntoIterator<Item = defs::Def<'a>>,
     ) -> Result<Location> {
@@ -744,7 +814,8 @@ impl<S: Sink> Writer<S> {
                     "the void paths of a definition index cannot be published".into(),
                 ));
             }
-            tags.push((defs::GONE_TAG, self.append(text.as_bytes())?));
+            let gone = self.index(|writer| writer.append(text.as_bytes()))?;
+            tags.push((defs::GONE_TAG, gone));
         }
         Ok(tags)
     }
@@ -845,8 +916,7 @@ impl<S: Sink> Writer<S> {
     /// chunk, so that everything appended so far is stored.
     pub fn flush(&mut self) -> Result<()> {
         if !self.tail.is_empty() {
-            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
-            self.sink.put(&site::chunk_key(number), &self.tail)?;
+            self.put_chunk(self.tail.len())?;
             self.tail.clear();
             self.end = checked::sealed_end(self.end, self.list.chunk)
                 .ok_or_else(|| Error::Data("the pack is full".into()))?;
@@ -858,11 +928,25 @@ impl<S: Sink> Writer<S> {
     pub fn sink(&mut self) -> &mut S {
         &mut self.sink
     }
+}
 
-    /// Stores everything appended and then writes the release list. Until
+impl<S: Sink + Store> Writer<S> {
+    /// Stores everything appended, adds the index chunks written to the
+    /// record [`retain::RECORD`], and then writes the release list. Until
     /// the list is written, readers see the previous state.
     pub fn finish(mut self) -> Result<S> {
         self.flush()?;
+        if !self.index_chunks.is_empty() {
+            // No record yet means that no chunk may be deleted so far.
+            let mut chunks = match self.sink.get(retain::RECORD) {
+                Ok(bytes) => retain::parse_record(&bytes)
+                    .ok_or_else(|| Error::Data(format!("malformed {}", retain::RECORD)))?,
+                Err(_) => Default::default(),
+            };
+            chunks.extend(self.index_chunks.iter().copied());
+            self.sink
+                .put(retain::RECORD, retain::format_record(&chunks).as_bytes())?;
+        }
         self.sink
             .put(site::RELEASES, site::format_releases(&self.list).as_bytes())?;
         Ok(self.sink)

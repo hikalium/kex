@@ -380,7 +380,12 @@ fn damaged_indexes_are_data_errors_and_never_invent_lines() {
             .objects
             .get_mut(&format!("pack/{}", at / 4096))
             .unwrap();
-        chunk[(at % 4096) as usize] ^= 0x55;
+        // The last chunk of the source is short: the index starts in a
+        // chunk of its own, and the offsets between the two hold nothing.
+        let Some(byte) = chunk.get_mut((at % 4096) as usize) else {
+            continue;
+        };
+        *byte ^= 0x55;
         if let Ok(page) = search(&damaged, "schedule", None, 20) {
             assert!(page.hits.len() <= expected);
             let has = |h: &Hit| h.text.to_ascii_lowercase().contains("schedule");

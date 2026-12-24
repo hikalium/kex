@@ -96,6 +96,13 @@ impl Root {
     pub fn docs(&self) -> u32 {
         self.docs
     }
+
+    /// The lowest offset the root names: where the posting lists start, as
+    /// the builder writes them before the leaves. `None` without leaves.
+    pub fn start(&self) -> Option<u64> {
+        let first = self.leaves.first()?;
+        Some(first.lists.offset.min(first.at.offset))
+    }
 }
 
 /// Documents that may contain the needle, ascending.

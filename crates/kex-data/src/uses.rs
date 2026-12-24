@@ -46,7 +46,7 @@ fn location(row: &str) -> Option<Location> {
 
 /// Reads the list of path chunks: the number of files, then the location
 /// of each chunk.
-fn parse_paths(text: &str) -> Option<(u32, Vec<Location>)> {
+pub(crate) fn parse_paths(text: &str) -> Option<(u32, Vec<Location>)> {
     let mut rows = text.lines();
     let first = rows.next()?;
     let files: u32 = first
@@ -246,7 +246,7 @@ impl<S: Sink> Writer<S> {
     /// Appends a full index of uses and returns the objects to hand to
     /// [`Writer::release`] with their tags.
     pub fn uses(&mut self, index: &kex_uses::Index) -> Result<Vec<(&'static str, Location)>> {
-        let (table, paths) = self.uses_layer(index)?;
+        let (table, paths) = self.index(|writer| writer.uses_layer(index))?;
         Ok(vec![(kex_uses::TAG, table), (kex_uses::PATHS_TAG, paths)])
     }
 
@@ -276,7 +276,7 @@ impl<S: Sink> Writer<S> {
         }
         let mut tags = vec![table, paths];
         if changed.files != 0 && !changed.shards.is_empty() {
-            let (table, paths) = self.uses_layer(changed)?;
+            let (table, paths) = self.index(|writer| writer.uses_layer(changed))?;
             tags.push((kex_uses::DELTA_TAG, table));
             tags.push((kex_uses::DELTA_PATHS_TAG, paths));
         } else if changed.files != 0 {
@@ -284,7 +284,8 @@ impl<S: Sink> Writer<S> {
                 "changed files without names cannot be published".into(),
             ));
         }
-        tags.push((kex_uses::DELTA_FILES_TAG, self.append(text.as_bytes())?));
+        let files = self.index(|writer| writer.append(text.as_bytes()))?;
+        tags.push((kex_uses::DELTA_FILES_TAG, files));
         Ok(tags)
     }
 }
