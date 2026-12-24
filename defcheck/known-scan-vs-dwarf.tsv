@@ -2,3 +2,5 @@
 # Columns: side, class, kind, path, name, reason. `*` stands for any text.
 # A difference no line covers is unclassified.
 missing	*	variable	*	__UNIQUE_ID_*	name with a counter, pasted by __UNIQUE_ID
+missing	pasted	*	*	*	name a macro pastes together, not in the scanner's table
+missing	macro-arg	*	*	*	defined through a macro that is not in the scanner's table

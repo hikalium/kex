@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run every comparison and write the reports.
 #
-#   defcheck/run-compare.sh <truth-dir> <out-dir> [<scanner-defs.tsv>]
+#   defcheck/run-compare.sh <truth-dir> <out-dir> [<scanner-defs.tsv> [<kernel-source>]]
 #
 # <truth-dir> holds ctags/defs.tsv and, for each architecture that was
 # built, dwarf-<arch>/defs.tsv and dwarf-<arch>/config. Without a scanner
@@ -12,6 +12,7 @@ set -eu
 truth=$1
 out=$2
 scan=${3:-}
+src=${4:-}
 here=$(dirname "$0")
 defcheck=${KEX_DEFCHECK:-kex-defcheck}
 mkdir -p "$out"
@@ -29,6 +30,7 @@ compare() {
 	shift
 	"$defcheck" compare --label "$label" --baseline "$here/baseline.tsv" \
 		--diff-out "$out/$label.diff.tsv" --summary-out "$out/$label.json" \
+		${src:+--source "$src"} \
 		"$@" >> "$out/report.md" || status=1
 	cat "$out/$label.json" >> "$out/summary.jsonl"
 	echo >> "$out/report.md"

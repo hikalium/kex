@@ -143,7 +143,7 @@ jobs:
         run: |
           ls -l truth/*
           status=0
-          defcheck/run-compare.sh truth target/defcheck $SCAN || status=$?
+          defcheck/run-compare.sh truth target/defcheck $SCAN ${SCAN:+"$RUNNER_TEMP/linux"} || status=$?
           cat target/defcheck/report.md >> "$GITHUB_STEP_SUMMARY"
           cat target/defcheck/summary.jsonl
           for arch in x86_64 arm64 riscv64 ppc64; do

@@ -20,5 +20,5 @@ ignore=$ignore,__cacheline_aligned_in_smp,____cacheline_internodealigned_in_smp
 ignore=$ignore,__used,__packed,__packed2__,__must_check,__must_hold
 ignore=$ignore,EXPORT_SYMBOL,EXPORT_SYMBOL_GPL,ACPI_EXPORT_SYMBOL
 ignore=$ignore,DEFINE_TRACE,EXPORT_TRACEPOINT_SYMBOL,EXPORT_TRACEPOINT_SYMBOL_GPL
-exec ctags -R -x --sort=no --languages=C,Asm --langmap=C:+.h -I "$ignore" \
+exec ctags -R --links=no -x --sort=no --languages=C,Asm --langmap=C:+.h -I "$ignore" \
 	--_xformat='%N	%K	%l	%F	%n' .

@@ -18,11 +18,14 @@ kex-defcheck: check extracted definitions against clang and universal-ctags
 
   kex-defcheck compare --truth FILE --candidate FILE --kinds A,B,...
                      [--partial-truth] [--config FILE] [--known FILE]
+                     [--source DIR]
                      [--baseline FILE] [--label NAME] [--examples N]
                      [--diff-out FILE] [--summary-out FILE]
       Print recall, precision and the differences by class as Markdown.
       --partial-truth says the truth holds one configuration only (DWARF).
       --config gives its .config, to evaluate the candidate's conditions.
+      --source gives the kernel tree, to tell the differences a macro
+      causes (classes `pasted` and `macro-arg`) from the rest.
       Exits with 1 when a limit set for NAME in the baseline is broken.
 
 Lists are tab separated: name, kind, path, line, condition.
@@ -140,6 +143,7 @@ fn run_compare(mut args: Args) -> Result<ExitCode, String> {
         .map(str::to_string)
         .collect();
     let partial_truth = args.flag("--partial-truth");
+    let source = args.value("--source")?;
     let config = match args.value("--config")? {
         Some(path) => {
             let config = cond::Config::read(open(&path)?).map_err(text)?;
@@ -174,6 +178,7 @@ fn run_compare(mut args: Args) -> Result<ExitCode, String> {
         partial_truth,
         config: config.as_ref(),
         rules: &rules,
+        source: source.as_deref().map(std::path::Path::new),
     };
     let outcome = compare::compare(&truth, &candidate, &options);
     if outcome.total.truth == 0 {

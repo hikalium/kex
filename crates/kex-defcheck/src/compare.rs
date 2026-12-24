@@ -9,6 +9,7 @@ use crate::defs::Def;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, BufRead};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Side {
@@ -113,6 +114,81 @@ pub struct Options<'a> {
     pub partial_truth: bool,
     pub config: Option<&'a Config>,
     pub rules: &'a [Rule],
+    /// The kernel tree. With it, a difference is first explained by the
+    /// source line: see [`Source::explain`].
+    pub source: Option<&'a Path>,
+}
+
+/// Reads source lines to tell differences a macro causes from the rest.
+struct Source<'a> {
+    root: &'a Path,
+    path: String,
+    text: Vec<u8>,
+}
+
+fn is_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_word(line: &[u8], word: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = line[from..]
+        .windows(word.len())
+        .position(|w| w == word)
+        .map(|i| i + from)
+    {
+        let before = at > 0 && is_word(line[at - 1]);
+        let after = line.get(at + word.len()).is_some_and(|b| is_word(*b));
+        if !before && !after {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
+
+/// The macro a line calls first, as in `static DEFINE_MUTEX(lock);`.
+fn leading_call(line: &[u8]) -> Option<&str> {
+    let mut rest = line;
+    loop {
+        rest = rest.trim_ascii_start();
+        let len = rest.iter().take_while(|b| is_word(**b)).count();
+        let (word, after) = rest.split_at(len);
+        if len == 0 || word[0].is_ascii_digit() {
+            return None;
+        }
+        if after.trim_ascii_start().starts_with(b"(") {
+            return std::str::from_utf8(word).ok();
+        }
+        if !matches!(word, b"static" | b"extern" | b"const") {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+impl Source<'_> {
+    fn line(&mut self, def: &Def) -> &[u8] {
+        if self.path != def.path {
+            self.path.clone_from(&def.path);
+            self.text = std::fs::read(self.root.join(&def.path)).unwrap_or_default();
+        }
+        let mut lines = self.text.split(|b| *b == b'\n');
+        lines.nth(def.line as usize - 1).unwrap_or(b"")
+    }
+
+    /// `pasted` when the name is not written on its line, so a macro must
+    /// have put it together; `macro-arg` when it is written there as an
+    /// argument of a macro call. The second value is that macro.
+    fn explain(&mut self, def: &Def) -> Option<(&'static str, Option<String>)> {
+        let line = self.line(def);
+        let call = leading_call(line).filter(|c| *c != def.name);
+        if !has_word(line, def.name.as_bytes()) {
+            Some(("pasted", call.map(str::to_string)))
+        } else {
+            call.map(|c| ("macro-arg", Some(c.to_string())))
+        }
+    }
 }
 
 pub struct Diff<'a> {
@@ -120,6 +196,8 @@ pub struct Diff<'a> {
     pub class: &'static str,
     pub reason: Option<&'a str>,
     pub def: &'a Def,
+    /// The macro called on the line, for the classes that come from one.
+    pub by_macro: Option<String>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -246,9 +324,22 @@ pub fn compare<'a>(truth: &'a [Def], candidate: &'a [Def], options: &Options<'a>
         conditions: BTreeMap::new(),
         violations: Vec::new(),
     };
-    let reason = |side, class, def: &Def| {
+    let mut source = options.source.map(|root| Source {
+        root,
+        path: String::new(),
+        text: Vec::new(),
+    });
+    let mut diff = |side, positional: &'static str, def: &'a Def| {
+        let explained = source.as_mut().and_then(|s| s.explain(def));
+        let (class, by_macro) = explained.unwrap_or((positional, None));
         let rule = options.rules.iter().find(|r| r.covers(side, class, def));
-        rule.map(|r| r.reason.as_str())
+        Diff {
+            side,
+            class,
+            reason: rule.map(|r| r.reason.as_str()),
+            def,
+            by_macro,
+        }
     };
 
     for t in truth.iter().filter(|t| options.kinds.contains(&t.kind)) {
@@ -256,13 +347,8 @@ pub fn compare<'a>(truth: &'a [Def], candidate: &'a [Def], options: &Options<'a>
         count.truth += 1;
         let partners = candidate_index.same_place(t);
         if partners.is_empty() {
-            let class = candidate_index.class(t);
-            out.diffs.push(Diff {
-                side: Side::Missing,
-                class,
-                reason: reason(Side::Missing, class, t),
-                def: t,
-            });
+            out.diffs
+                .push(diff(Side::Missing, candidate_index.class(t), t));
             continue;
         }
         count.found += 1;
@@ -301,13 +387,7 @@ pub fn compare<'a>(truth: &'a [Def], candidate: &'a [Def], options: &Options<'a>
         if matched {
             count.confirmed += 1;
         } else if !options.partial_truth {
-            let class = truth_index.class(c);
-            out.diffs.push(Diff {
-                side: Side::Extra,
-                class,
-                reason: reason(Side::Extra, class, c),
-                def: c,
-            });
+            out.diffs.push(diff(Side::Extra, truth_index.class(c), c));
         }
     }
 
@@ -484,6 +564,23 @@ pub fn report(label: &str, outcome: &Outcome, examples: usize) -> String {
     }
     let _ = writeln!(s, "\nUnclassified differences: {}.", outcome.unclassified());
 
+    let mut macros: BTreeMap<(Side, &str, &str), u64> = BTreeMap::new();
+    for d in &outcome.diffs {
+        if let Some(m) = &d.by_macro {
+            *macros.entry((d.side, d.class, m)).or_default() += 1;
+        }
+    }
+    let mut macros: Vec<_> = macros.into_iter().collect();
+    macros.sort_by_key(|(key, n)| (std::cmp::Reverse(*n), *key));
+    if !macros.is_empty() {
+        let _ = writeln!(s, "\nMacros behind the most differences:\n");
+        let _ = writeln!(s, "| side | class | macro | count |");
+        let _ = writeln!(s, "|---|---|---|---:|");
+        for ((side, class, name), n) in macros.iter().take(2 * examples) {
+            let _ = writeln!(s, "| {} | {class} | `{name}` | {n} |", side.text());
+        }
+    }
+
     if !outcome.violations.is_empty() {
         let _ = writeln!(
             s,
@@ -519,16 +616,17 @@ pub fn report(label: &str, outcome: &Outcome, examples: usize) -> String {
     s
 }
 
-/// All differences as tab separated text: side, class, reason, then the
+/// All differences as tab separated text: side, class, macro, reason, then the
 /// definition.
 pub fn diff_list(outcome: &Outcome) -> String {
     let mut s = String::new();
     for d in &outcome.diffs {
         let _ = writeln!(
             s,
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             d.side.text(),
             d.class,
+            d.by_macro.as_deref().unwrap_or(""),
             d.reason.unwrap_or(""),
             d.def.name,
             d.def.kind,
@@ -617,6 +715,7 @@ mod tests {
             partial_truth: false,
             config: None,
             rules: &rules,
+            source: None,
         };
         let out = compare(&truth, &candidate, &options);
         assert_eq!((out.total.truth, out.total.found), (7, 2));
@@ -701,6 +800,7 @@ mod tests {
             partial_truth: true,
             config: Some(&config),
             rules: &[],
+            source: None,
         };
         let out = compare(&truth, &candidate, &options);
         assert_eq!((out.total.truth, out.total.found), (4, 3));
@@ -723,6 +823,54 @@ mod tests {
             ["1 compiled definitions have a false condition, limit 0"]
         );
         assert!(report("p", &out, 3).contains("- `wrong` function f.c:2 `!defined(CONFIG_SMP)`"));
+    }
+
+    #[test]
+    fn source_lines_explain_macro_differences() {
+        let dir = std::env::temp_dir().join(format!("kex-defcheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("f.c"),
+            "SYSCALL_DEFINE1(open, int, x)\nstatic DEFINE_MUTEX(lock);\nint plain;\nint a_plain;\n",
+        )
+        .unwrap();
+        let truth = [
+            def("__se_sys_open", "function", "f.c", 1, ""),
+            def("lock", "variable", "f.c", 2, ""),
+            def("plain", "variable", "f.c", 3, ""),
+            def("plain", "variable", "f.c", 4, ""),
+            def("gone", "variable", "missing.c", 9, ""),
+        ];
+        let rules = read_rules("missing\tpasted\t*\t*\t*\tmade by a macro\n".as_bytes()).unwrap();
+        let options = Options {
+            kinds: kinds(&["function", "variable"]),
+            partial_truth: true,
+            config: None,
+            rules: &rules,
+            source: Some(&dir),
+        };
+        let out = compare(&truth, &[], &options);
+        let got: Vec<String> = out
+            .diffs
+            .iter()
+            .map(|d| format!("{} {} {:?} {:?}", d.def.name, d.class, d.by_macro, d.reason))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            got,
+            [
+                "__se_sys_open pasted Some(\"SYSCALL_DEFINE1\") Some(\"made by a macro\")",
+                "lock macro-arg Some(\"DEFINE_MUTEX\") None",
+                "plain file-absent None None",
+                "plain pasted None Some(\"made by a macro\")",
+                "gone pasted None Some(\"made by a macro\")",
+            ]
+        );
+        assert!(report("s", &out, 5).contains("| missing | macro-arg | `DEFINE_MUTEX` | 1 |"));
+        assert!(
+            diff_list(&out)
+                .contains("missing\tpasted\tSYSCALL_DEFINE1\tmade by a macro\t__se_sys_open")
+        );
     }
 
     #[test]

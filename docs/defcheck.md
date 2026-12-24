@@ -31,7 +31,7 @@ name<TAB>kind<TAB>path<TAB>line<TAB>cond
 ## 比較
 
 ```sh
-defcheck/run-compare.sh <truth-dir> <out-dir> [<scanner-defs.tsv>]
+defcheck/run-compare.sh <truth-dir> <out-dir> [<scanner-defs.tsv> [<kernel-source>]]
 ```
 
 `<out-dir>/report.md` に、比較ごとの再現率、適合率、種類別の表、差分の分類を書く。全差分は `<label>.diff.tsv`、数値は `<label>.json` と `summary.jsonl` に出る。スキャナの一覧を渡さないときは、ctags の一覧を DWARF と照合する。これは正解どうしの照合で、検証の道具自体が正しく動いていることを確かめる。
@@ -44,6 +44,10 @@ defcheck/run-compare.sh <truth-dir> <out-dir> [<scanner-defs.tsv>]
 | `other-file` | 同じ名前が別のファイルにだけある |
 | `file-absent` | 相手の一覧にそのファイルの定義が 1 件もない |
 | `absent` | その名前が相手の一覧にない |
+| `pasted` | その行に名前が書かれていない。マクロが貼り合わせて作った名前である |
+| `macro-arg` | 名前はその行にあるが、行頭のマクロ呼び出しの引数になっている |
+
+`pasted` と `macro-arg` は、カーネルのソースを渡したとき（`run-compare.sh` の 4 番目の引数、`kex-defcheck compare --source`）にだけ判定し、ほかの種類より優先する。報告には、差の多いマクロの一覧も出る。スキャナのマクロの表に足す候補は、この一覧から選ぶ。
 
 `defcheck/known-*.tsv` に、既知の差を「側、種類、kind、パス、名前、理由」の 6 列で書く。`*` は任意の文字列に一致する。どの行にも当たらない差分が「未分類」である。
 

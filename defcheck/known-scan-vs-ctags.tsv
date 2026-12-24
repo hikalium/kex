@@ -1,3 +1,18 @@
 # Known differences when the scanner is checked against universal-ctags.
 # Columns: side, class, kind, path, name, reason. `*` stands for any text.
 # A difference no line covers is unclassified.
+extra	pasted	*	*	*	name from the scanner's macro table, which ctags does not expand
+extra	macro-arg	*	*	*	defined through a macro in the scanner's table, which ctags does not expand
+missing	*	macro	*.S	*	assembler or linker script assignment (=, .set, .equ) that ctags lists as a define
+missing	*	function	*	SYSCALL_DEFINE*	ctags takes the macro call for a function definition
+missing	*	function	*	COMPAT_SYSCALL_DEFINE*	ctags takes the macro call for a function definition
+missing	*	function	*	BPF_CALL_*	ctags takes the macro call for a function definition
+missing	*	function	*	BPF_PROG	ctags takes the macro call for a function definition
+missing	*	function	*	TEST*	ctags takes the macro call for a function definition
+missing	*	function	*	FIXTURE*	ctags takes the macro call for a function definition
+missing	*	variable	*	_license	ctags takes an attribute macro for the variable name
+missing	*	variable	*	__license	ctags takes an attribute macro for the variable name
+missing	*	variable	*	LICENSE	ctags takes an attribute macro for the variable name
+missing	*	variable	*	__weak	ctags takes an attribute macro for the variable name
+missing	*	variable	*	__initmv	ctags takes an attribute macro for the variable name
+missing	*	variable	*	__randomize_layout	ctags takes an attribute macro for the variable name
