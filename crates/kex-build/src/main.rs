@@ -321,6 +321,7 @@ fn build(
         if text {
             extra.extend(text::add(
                 git_dir,
+                out,
                 name,
                 &commit,
                 &tree,

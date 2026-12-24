@@ -195,6 +195,10 @@ commit's full-text index: grams of 3 to 6 bytes, each with the list of the
 files that contain it. [text-index.md](text-index.md) describes its parts
 and how a reader searches with them.
 
+A commit whose files are nearly those of a commit published before shares
+that commit's index: `text` is the base's root, `text.d.files` lists the
+files that differ, and `text.d` is the root of an index of only those.
+
 Its posting lists are the one exception to "one zlib stream per object":
 they are stored in the pack as they are, one after another, and a reader
 fetches a list by the offset and length that the index gives. They are

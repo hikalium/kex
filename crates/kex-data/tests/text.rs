@@ -399,3 +399,203 @@ fn needles_are_one_line_of_bounded_length() {
     assert_eq!(fold(&"x".repeat(256)).map(|n| n.len()), Some(256));
     assert_eq!(fold(&"x".repeat(257)), None);
 }
+
+type Files = Vec<(String, bool, Vec<u8>)>;
+
+/// The corpus some commits later: files changed, removed and added,
+/// including before the first and after the last path of the base.
+fn later() -> Files {
+    let mut files = corpus();
+    files.retain(|f| !matches!(f.0.as_str(), "binary" | "dir2/file07.c" | "link"));
+    for (n, file) in files.iter_mut().enumerate() {
+        if n % 9 == 3 {
+            file.2
+                .extend_from_slice(b"added line: do_sys_open schedule\n");
+        }
+        if n % 13 == 5 {
+            file.2 = b"rewritten\nvoid __schedule_loop(void)\n".to_vec();
+        }
+    }
+    let new = |path: &str, text: &str| (path.to_string(), false, text.as_bytes().to_vec());
+    files.push(new("Aaa", "first of all: schedule\n"));
+    files.push(new(
+        "dir2/file07.c.rej",
+        "takes the place of a removed file */\n",
+    ));
+    files.push(new("dir2/new.c", "task_struct schedule\nrq\n"));
+    files.push(new("zzz", "last of all: SCHEDULE */"));
+    files.push(("link".into(), false, b"dir0/schedule".to_vec()));
+    files.sort();
+    files
+}
+
+fn ids(files: &Files) -> Vec<(String, String)> {
+    files.iter().map(|f| (id(f), f.0.clone())).collect()
+}
+
+fn borrow(rows: &[(String, String)]) -> Vec<(&str, &str)> {
+    rows.iter().map(|(i, p)| (i.as_str(), p.as_str())).collect()
+}
+
+fn id(file: &(String, bool, Vec<u8>)) -> String {
+    format!("{}{:?}", file.1, file.2)
+}
+
+/// A store with the corpus as `v1`, with a full index, and `later` as
+/// `v2`, indexed as its difference from `v1`.
+fn publish_pair(options: Options, later: &Files) -> Memory {
+    let base = corpus();
+    let mut writer = Writer::create(Memory::default(), 4096).unwrap();
+    let mut stored = std::collections::BTreeMap::new();
+    let mut entries = |writer: &mut Writer<Memory>, files: &Files| -> Vec<Entry> {
+        let entry = |f: &(String, bool, Vec<u8>)| {
+            let (kind, lines) = classify(&f.2, f.1);
+            let at = *stored
+                .entry(id(f))
+                .or_insert_with(|| writer.append(&f.2).unwrap());
+            Entry {
+                path: f.0.clone(),
+                at,
+                lines,
+                kind,
+            }
+        };
+        files.iter().map(entry).collect()
+    };
+    let build = |files: &[&(String, bool, Vec<u8>)]| {
+        kex_text::index(options, |add| {
+            for (_, link, bytes) in files {
+                let kind = classify(bytes, *link).0;
+                add(if kex_data::text::searched(kind) {
+                    bytes
+                } else {
+                    &[]
+                });
+            }
+            Ok::<(), ()>(())
+        })
+        .unwrap()
+    };
+    let old = entries(&mut writer, &base);
+    let extra = writer
+        .text(COMMIT, &old, &build(&base.iter().collect::<Vec<_>>()))
+        .unwrap();
+    writer.release("v1", COMMIT, &old, &extra).unwrap();
+
+    let (old_ids, new_ids) = (ids(&base), ids(later));
+    let (delta, changed) = kex_data::text::Delta::between(&borrow(&old_ids), &borrow(&new_ids));
+    let new = entries(&mut writer, later);
+    let changed_files: Vec<_> = changed.iter().map(|&f| &later[f]).collect();
+    let changed_entries: Vec<Entry> = changed.iter().map(|&f| new[f].clone()).collect();
+    let built = build(&changed_files);
+    let extra = writer
+        .text_delta(COMMIT, LATER, &delta, &changed_entries, &built)
+        .unwrap();
+    writer.release("v2", LATER, &new, &extra).unwrap();
+    writer.finish().unwrap()
+}
+
+const LATER: &str = "ffc253263a1375a65fa6c9f62a893e9767fbebfa";
+
+fn scan_in(files: &Files, needle: &str) -> Vec<(String, usize)> {
+    let needle = needle.to_ascii_lowercase();
+    let mut found = Vec::new();
+    for (path, _, bytes) in files {
+        if bytes.contains(&0) {
+            continue;
+        }
+        for (n, line) in bytes.split(|&b| b == b'\n').enumerate() {
+            let line = line.to_ascii_lowercase();
+            if line.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                found.push((path.clone(), n + 1));
+            }
+        }
+    }
+    found
+}
+
+fn all_pages_of(store: &Memory, rev: &str, needle: &str, limit: usize) -> Vec<(String, usize)> {
+    let site = Site::open(store).unwrap();
+    let release = site.release(rev).unwrap();
+    let index = release.text_index().unwrap();
+    let folded = fold(needle).unwrap();
+    let mut hits = Vec::new();
+    let mut after: Option<Cursor> = None;
+    loop {
+        // The cursor survives being printed and read back.
+        let resumed = after.map(|c| c.to_string().parse().unwrap());
+        let page = index.search(&folded, resumed, limit).unwrap();
+        assert!(page.hits.len() <= limit);
+        hits.extend(page.hits.into_iter().map(|h| (h.path, h.line)));
+        match page.next {
+            Some(next) => {
+                assert_ne!(Some(next), after, "{needle}: the cursor must advance");
+                after = Some(next);
+            }
+            None => return hits,
+        }
+    }
+}
+
+#[test]
+fn an_index_laid_over_a_base_finds_what_a_scan_of_the_later_commit_finds() {
+    let files = later();
+    for options in [
+        Options::default(),
+        Options {
+            common: 3,
+            leaf: 5,
+            longest: 6,
+        },
+    ] {
+        let store = publish_pair(options, &files);
+        for (n, needle) in needles()
+            .into_iter()
+            .chain([
+                "rewritten".into(),
+                "first of all".into(),
+                "added line".into(),
+                "takes the place".into(),
+            ])
+            .enumerate()
+        {
+            for limit in [1000, 5, 1].into_iter().take(if n < 28 { 3 } else { 2 }) {
+                let got = all_pages_of(&store, "v2", &needle, limit);
+                assert_eq!(
+                    got,
+                    scan_in(&files, &needle),
+                    "{needle:?}, {limit} per page"
+                );
+            }
+            // The base commit still reads as it was published.
+            let got = all_pages_of(&store, "v1", &needle, 1000);
+            assert_eq!(got, scan(&needle), "{needle:?} in the base");
+        }
+    }
+}
+
+#[test]
+fn a_commit_that_only_lost_files_shares_the_whole_base_index() {
+    let mut files = corpus();
+    files.retain(|f| !f.0.starts_with("dir3/") && f.0 != "latin1");
+    let store = publish_pair(Options::default(), &files);
+    let site = Site::open(&store).unwrap();
+    let row = &site.releases().iter().find(|r| r.name == "v2").unwrap();
+    assert!(row.extra.iter().all(|e| e.0 != kex_data::text::DELTA_TAG));
+    for needle in ["schedule", "caf", "rq", "absent_word"] {
+        let got = all_pages_of(&store, "v2", needle, 7);
+        assert_eq!(got, scan_in(&files, needle), "{needle}");
+    }
+}
+
+#[test]
+fn cursors_are_read_back_only_in_the_form_they_are_printed() {
+    for good in ["0:0", "12:345", "+7:0"] {
+        assert_eq!(good.parse::<Cursor>().unwrap().to_string(), good);
+    }
+    for bad in [
+        "", "1", ":", "1:", "+:1", "-1:2", "1:+2", "++1:2", "1:2:3", "a:1",
+    ] {
+        assert!(bad.parse::<Cursor>().is_err(), "{bad}");
+    }
+}

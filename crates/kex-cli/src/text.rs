@@ -19,13 +19,10 @@ pub(crate) fn search(
     let Some(needle) = fold(text) else {
         return usage("the text must be 1 to 256 bytes on one line");
     };
-    let after = match o.after.as_deref().map(|a| a.split_once(':')) {
+    let after = match o.after.as_deref().map(str::parse::<Cursor>) {
         None => None,
-        Some(Some((doc, line))) => match (doc.parse(), line.parse()) {
-            (Ok(doc), Ok(line)) => Some(Cursor { doc, line }),
-            _ => return usage("--after needs the position that the last page printed"),
-        },
-        Some(None) => return usage("--after needs the position that the last page printed"),
+        Some(Ok(cursor)) => Some(cursor),
+        Some(Err(())) => return usage("--after needs the position that the last page printed"),
     };
     let r = site.release(rev)?;
     let index = r.text_index()?;
@@ -47,9 +44,9 @@ pub(crate) fn search(
     }
     if let Some(next) = page.next {
         if o.json {
-            writeln!(out, "{head},\"after\":\"{}:{}\"}}", next.doc, next.line)?;
+            writeln!(out, "{head},\"after\":\"{next}\"}}")?;
         } else {
-            writeln!(out, "... --after {}:{}", next.doc, next.line)?;
+            writeln!(out, "... --after {next}")?;
         }
     }
     if o.cost {
