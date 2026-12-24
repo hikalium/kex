@@ -22,6 +22,16 @@
 - stable の系列には `--upstream` として `master` のコミットを渡します。
 - 公開済みで索引のないコミットは `plan` が `unindexed` と表示し、次の `update` が索引だけを作ります。途中で失敗した実行はこれで回復します。
 
+## 行の索引
+
+`--lines-build` を付けると、[行の索引](line-index.md)を作ります。`git blame` はファイルの内容を読むので、`--lines-git` には blob を含む全履歴（約 5.3 GB）を `--mainline` と `--stable` のリポジトリから取得します。ワークフローはこれを週ごとのキーで Actions のキャッシュに保存します。
+
+- 索引を持つのは、`master`、各 stable の最新、stable の系列がある元のリリース（`v6.12` など）です。`master` の索引は全体を持つので、その下の最新の mainline リリースには作りません。
+- stable の最新は、元のリリースへの差分（`--base`）で作ります。元のリリースの索引は、stable の索引が続きとして読む間だけ残る（[retention.md](retention.md)）ので、元のリリースとその stable は同じ実行で作ります。元のリリースの索引は 1 回作れば、stable が進んでも作り直しません。
+- `master` は、索引を持つ公開済みのコミットのうち、祖先で最も近いもの（ふつうは前回の `master`）から `--previous` で作ります。変わったファイルだけを計算し直すので、1 日分は 1 分ほどです。前回の `master` の索引は、その後の手順 4 で落ちます。
+- 何もないところから作る索引は 4 CPU で 1 個に約 70 分かかります。`--lines-limit <n>` は、1 回の実行でそれを作る数の上限です。残りは `plan` が `unindexed` と表示し、次の実行が作ります。上限に達しても、できた分は送るファイルに入ります。数えるのは元のリリースと、前の `master` に索引がないときの `master` で、`master` を先に作ります。ワークフローは 1 を渡すので、longterm が 4 系列あれば最初の 5 回の実行で揃います。
+- 取得の後、索引を作るコミットに `refs/kex/<系列>` を付け、`git commit-graph write --reachable --changed-paths` を実行します。これがないと `git blame` が数倍遅くなります。
+
 ## 1 回の実行
 
 ```sh
@@ -33,7 +43,7 @@ kex-ingest update --releases releases.json --git target/linux.git --out target/d
 
 1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
 2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
-3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。続けて、索引のない各コミットに `kex-history-build` を呼びます。
+3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。続けて、索引のない各コミットに `kex-history-build` を、行の索引のないコミットに `kex-lines-build` を呼びます。
 4. 各系列の最新ではなくなったコミットの索引を落とします（[retention.md](retention.md)）。`releases` からその索引のタグを除き、どの最新のコミットからも辿れない索引のチャンクを消します。ソース本文、一覧、ディレクトリ表は消しません。元のリリース（`v6.12` など）は、ほかの系列の履歴の索引が続きとして読む索引だけを残します。`--keep-indexes <n>` で系列ごとに索引を残すコミットの数を変えられ（既定は 1）、0 にすると何も消しません。
 5. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に、消すファイルを `--delete-list` のファイルに書きます。送る順序は新しいチャンク、`build/` の下のファイル、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。消すのは送り終えた後です。
 

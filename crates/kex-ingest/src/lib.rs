@@ -34,7 +34,8 @@ usage: kex-ingest plan    --releases <releases.json> --out <data dir> [options]
        kex-ingest missing --out <data dir> [--all]
 
 plan     prints one row per series: name, commit, ref, and `new`, `published`,
-         or `unindexed` (published, and --history-build would add its index)
+         or `unindexed` (published, and --history-build or --lines-build would
+         add an index)
 update   fetches the new commits, runs kex-build and stages the changed files
 verify   checks local files against ingest/files; --all also requires every file
 missing  prints the files of ingest/files that are absent locally (--all), or
@@ -57,6 +58,13 @@ options for update:
   --history-mainline <url>, --history-stable <url>
                         where --history-git fetches from, when not the repositories
                         above: mirrors that can leave file contents out of a fetch
+  --lines-build <path>  the kex-lines-build program; implies --with-bases and gives
+                        master, every stable release and the releases under
+                        those a line index
+  --lines-git <dir>     bare git dir with complete history and file contents
+                        (required with --lines-build)
+  --lines-limit <n>     build at most <n> line indexes from nothing in one run
+                        and leave the rest to the next run (default: no limit)
   --kex-build-arg <arg> an extra argument for kex-build, such as --text; repeatable
   --delete-list <file>  write the published paths to delete after the upload
   --keep-indexes <n>    commits per series that keep their indexes (default: 1);
@@ -74,6 +82,9 @@ struct Options {
     history_git: Option<PathBuf>,
     history_mainline: Option<String>,
     history_stable: Option<String>,
+    lines_build: Option<PathBuf>,
+    lines_git: Option<PathBuf>,
+    lines_limit: Option<usize>,
     kex_build_args: Vec<String>,
     with_bases: bool,
     delete_list: Option<PathBuf>,
@@ -124,6 +135,15 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             "--history-git" => options.history_git = Some(value()?.into()),
             "--history-mainline" => options.history_mainline = Some(value()?),
             "--history-stable" => options.history_stable = Some(value()?),
+            "--lines-build" => options.lines_build = Some(value()?.into()),
+            "--lines-git" => options.lines_git = Some(value()?.into()),
+            "--lines-limit" => {
+                let count = value()?;
+                let count = count
+                    .parse()
+                    .map_err(|_| Failure::Usage(format!("bad --lines-limit {count:?}")))?;
+                options.lines_limit = Some(count);
+            }
             "--kex-build-arg" => options.kex_build_args.push(value()?),
             "--with-stable" => options.with_stable = true,
             "--with-bases" => options.with_bases = true,
@@ -144,7 +164,7 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             return Err(Failure::Usage(format!("bad repository {url:?}")));
         }
     }
-    options.with_bases |= options.history_build.is_some();
+    options.with_bases |= options.history_build.is_some() || options.lines_build.is_some();
     Ok(options)
 }
 
@@ -216,6 +236,17 @@ fn published(out: &Path) -> Result<Vec<(String, bool)>, String> {
         .collect())
 }
 
+/// The tag of the line index in a row of the release list, as
+/// `kex-lines-build` writes it.
+const LINES: &str = "lines";
+
+/// The rows of the release list that have a line index.
+fn lined(out: &Path) -> Result<Vec<kex_format::site::Release>, String> {
+    let mut rows = release_list(out)?.map_or(Vec::new(), |list| list.rows);
+    rows.retain(|row| row.extra.iter().any(|(tag, _)| tag == LINES));
+    Ok(rows)
+}
+
 struct Planned {
     target: Target,
     url: String,
@@ -223,11 +254,35 @@ struct Planned {
     published: bool,
     /// Published with a history index.
     indexed: bool,
+    /// Published with a line index.
+    lined: bool,
+    /// A line index is kept for this target: for a series people follow,
+    /// and for a base release that a stable series continues into. The
+    /// index of `master` is complete, so the release under it has none.
+    wants_lines: bool,
+}
+
+/// Which indexes `update` builds.
+#[derive(Clone, Copy)]
+struct Indexes {
+    history: bool,
+    lines: bool,
+}
+
+impl Indexes {
+    fn of(options: &Options) -> Self {
+        Indexes {
+            history: options.history_build.is_some(),
+            lines: options.lines_build.is_some(),
+        }
+    }
 }
 
 impl Planned {
-    fn state(&self, history: bool) -> &'static str {
-        match (self.published, history && !self.indexed) {
+    fn state(&self, indexes: Indexes) -> &'static str {
+        let unindexed = (indexes.history && !self.indexed)
+            || (indexes.lines && self.wants_lines && !self.lined);
+        match (self.published, unindexed) {
             (false, _) => "new",
             (true, true) => "unindexed",
             (true, false) => "published",
@@ -248,6 +303,11 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         std::fs::read_to_string(releases).map_err(|e| format!("{}: {e}", releases.display()))?;
     let targets = series::select(&text, options.with_stable, options.with_bases)?;
     let done = published(out)?;
+    let lined = lined(out)?;
+    let stable_bases: Vec<String> = (targets.iter())
+        .filter(|t| t.remote == Remote::Stable)
+        .filter_map(|t| t.base.clone())
+        .collect();
     let mut planned = Vec::new();
     for target in targets {
         let url = match target.remote {
@@ -260,6 +320,8 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         // it in, and keeps the older commits of a series. So any row counts.
         let row = done.iter().find(|(id, _)| *id == commit);
         planned.push(Planned {
+            wants_lines: !series::is_base(&target.series) || stable_bases.contains(&target.series),
+            lined: lined.iter().any(|row| row.commit == commit),
             target,
             url,
             commit,
@@ -277,6 +339,8 @@ enum Without {
     History,
     /// File contents: commits and trees are all the history index reads.
     Blobs,
+    /// Nothing: `git blame` reads every version of every file.
+    Nothing,
 }
 
 /// Fetches one ref into the bare repository and returns the commit that
@@ -320,17 +384,13 @@ fn fetch_refs(git_dir: &Path, url: &str, refs: &[&str], without: Without) -> Res
     }
     output(
         git()
-            .args([
-                "fetch",
-                "-q",
-                match without {
-                    Without::History => "--depth=1",
-                    Without::Blobs => "--filter=blob:none",
-                },
-                "--no-tags",
-                "--",
-                url,
-            ])
+            .args(["fetch", "-q"])
+            .args(match without {
+                Without::History => Some("--depth=1"),
+                Without::Blobs => Some("--filter=blob:none"),
+                Without::Nothing => None,
+            })
+            .args(["--no-tags", "--", url])
             .args(refs),
         &format!("git fetch {url} {}", refs.join(" ")),
     )?;
@@ -495,7 +555,7 @@ fn prune(out: &Path, keep: usize, stderr: &mut dyn Write) -> Result<Vec<String>,
     Ok(gone)
 }
 
-fn print_plan(planned: &[Planned], history: bool, out: &mut dyn Write) -> Result<(), String> {
+fn print_plan(planned: &[Planned], indexes: Indexes, out: &mut dyn Write) -> Result<(), String> {
     for p in planned {
         writeln!(
             out,
@@ -503,7 +563,7 @@ fn print_plan(planned: &[Planned], history: bool, out: &mut dyn Write) -> Result
             p.target.series,
             p.commit,
             p.target.refname,
-            p.state(history)
+            p.state(indexes)
         )
         .map_err(|e| e.to_string())?;
     }
@@ -616,6 +676,192 @@ fn index_history(
     Ok(())
 }
 
+/// Whether a Git command that answers with its exit status said yes.
+fn holds(git_dir: &Path, args: &[&str]) -> Result<bool, String> {
+    let status = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    Ok(status.success())
+}
+
+/// The published commit with a complete line index that is the nearest
+/// ancestor of `commit`: `kex-lines-build --previous` copies from it the
+/// files that did not change. Complete indexes are those of `master` and
+/// of base releases.
+fn previous_lines(git_dir: &Path, out: &Path, commit: &str) -> Result<Option<String>, String> {
+    let mut nearest: Option<(u64, String)> = None;
+    for row in lined(out)? {
+        let complete = row.name == "master" || series::is_base(&row.name);
+        let exists = format!("{}^{{commit}}", row.commit);
+        if !complete
+            || row.commit == commit
+            || !holds(git_dir, &["cat-file", "-e", &exists])?
+            || !holds(
+                git_dir,
+                &["merge-base", "--is-ancestor", &row.commit, commit],
+            )?
+        {
+            continue;
+        }
+        let range = format!("{}..{commit}", row.commit);
+        let count = output(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(git_dir)
+                .args(["rev-list", "--count", &range]),
+            &format!("git rev-list --count {range}"),
+        )?;
+        let count: u64 = (count.trim().parse()).map_err(|_| format!("bad count {count:?}"))?;
+        if nearest.as_ref().is_none_or(|(least, _)| count < *least) {
+            nearest = Some((count, row.commit));
+        }
+    }
+    Ok(nearest.map(|(_, commit)| commit))
+}
+
+/// Gives `master`, every stable release and the base release under each
+/// stable release a line index, where one is missing.
+///
+/// A base release keeps its index only while a stable release continues
+/// into it (`docs/retention.md`), so the two are built in the same run.
+/// `--lines-limit` bounds the indexes built from nothing, which take about
+/// an hour each: a base release, and master when no earlier master has an
+/// index. What is left shows as `unindexed` in the next plan.
+fn index_lines(
+    options: &Options,
+    program: &Path,
+    planned: &[Planned],
+    commits: &[String],
+    stderr: &mut dyn Write,
+) -> Result<(), Failure> {
+    let git_dir = need(&options.lines_git, "--lines-git")?;
+    let out = need(&options.out, "--out")?;
+    let rows = lined(out)?;
+    // The index of an earlier master is near enough to copy most files.
+    let near = rows.iter().any(|row| row.name == "master");
+    let mut done: Vec<String> = rows.into_iter().map(|row| row.commit).collect();
+    let position = |series: &str| planned.iter().position(|p| p.target.series == series);
+    let master = planned
+        .iter()
+        .position(|p| p.target.refname.starts_with("refs/heads/"));
+
+    // Master comes first when the limit is short, then each stable
+    // release with its base. The builds run in the other order, so that
+    // master can copy from a base release when that is all there is.
+    let mut limit = options.lines_limit.unwrap_or(usize::MAX);
+    let mut later = Vec::new();
+    let mut master = master.filter(|&at| !done.contains(&commits[at]));
+    if master.is_some() && !near {
+        match limit {
+            0 => {
+                later.push("master");
+                master = None;
+            }
+            _ => limit -= 1,
+        }
+    }
+    // Target, and the target whose commit goes to --base.
+    let mut steps: Vec<(usize, Option<usize>)> = Vec::new();
+    for (at, p) in planned.iter().enumerate() {
+        if p.target.remote != Remote::Stable {
+            continue;
+        }
+        let base = p.target.base.as_deref().and_then(position);
+        let base = base.ok_or_else(|| format!("{} has no base release", p.target.series))?;
+        if !done.contains(&commits[base]) {
+            if limit == 0 {
+                later.push(p.target.series.as_str());
+                continue;
+            }
+            limit -= 1;
+            steps.push((base, None));
+        }
+        // A series before its first point release is its base release.
+        if commits[at] != commits[base] && !done.contains(&commits[at]) {
+            steps.push((at, Some(base)));
+        }
+    }
+    if !later.is_empty() {
+        writeln!(
+            stderr,
+            "kex-ingest: the line indexes of {} are left for the next run",
+            later.join(", ")
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    if steps.is_empty() && master.is_none() {
+        return Ok(());
+    }
+
+    // One request per repository, then a ref for each commit: the
+    // commit-graph is written for what the refs reach.
+    let wanted: Vec<usize> = steps.iter().map(|s| s.0).chain(master).collect();
+    for remote in [Remote::Mainline, Remote::Stable] {
+        let from: Vec<&Planned> = (wanted.iter())
+            .map(|&at| &planned[at])
+            .filter(|p| p.target.remote == remote)
+            .collect();
+        let Some(first) = from.first() else { continue };
+        let refs: Vec<&str> = from.iter().map(|p| p.target.refname.as_str()).collect();
+        fetch_refs(git_dir, &first.url, &refs, Without::Nothing)?;
+    }
+    let git = || {
+        let mut command = Command::new("git");
+        command.arg("--git-dir").arg(git_dir);
+        command
+    };
+    for &at in &wanted {
+        // A branch that moved since `plan` stops the run here.
+        let name = format!("refs/kex/{}", planned[at].target.series);
+        output(
+            git().args(["update-ref", &name, &commits[at]]),
+            &format!("git update-ref {name} {}", commits[at]),
+        )?;
+    }
+    // Without the changed paths of the new commits, git blame is several
+    // times slower.
+    output(
+        git().args(["commit-graph", "write", "--reachable", "--changed-paths"]),
+        "git commit-graph write",
+    )?;
+
+    let run = |at: usize, more: &[&str], done: &mut Vec<String>| -> Result<(), Failure> {
+        let mut command = Command::new(program);
+        command.arg("--repo").arg(git_dir);
+        command.args(["--rev", &commits[at]]).arg("--data").arg(out);
+        build(program, command.args(more))?;
+        *done = lined(out)?.into_iter().map(|row| row.commit).collect();
+        if !done.contains(&commits[at]) {
+            return Err(format!(
+                "{} did not index {} at {}",
+                program.display(),
+                planned[at].target.series,
+                commits[at]
+            )
+            .into());
+        }
+        Ok(())
+    };
+    for (at, base) in steps {
+        match base {
+            Some(base) => run(at, &["--base", &commits[base]], &mut done)?,
+            None => run(at, &[], &mut done)?,
+        }
+    }
+    if let Some(at) = master {
+        match previous_lines(git_dir, out, &commits[at])? {
+            Some(previous) => run(at, &["--previous", &previous], &mut done)?,
+            None => run(at, &[], &mut done)?,
+        }
+    }
+    Ok(())
+}
+
 fn update(
     options: &Options,
     stdout: &mut dyn Write,
@@ -626,8 +872,11 @@ fn update(
     if options.history_build.is_some() {
         need(&options.history_git, "--history-git")?;
     }
+    if options.lines_build.is_some() {
+        need(&options.lines_git, "--lines-git")?;
+    }
     let planned = plan(options)?;
-    print_plan(&planned, options.history_build.is_some(), stdout)?;
+    print_plan(&planned, Indexes::of(options), stdout)?;
     let mut commits: Vec<String> = planned.iter().map(|p| p.commit.clone()).collect();
     let mut builds = Vec::new();
     for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
@@ -658,6 +907,9 @@ fn update(
     }
     if let Some(program) = &options.history_build {
         index_history(options, program, &planned, &commits)?;
+    }
+    if let Some(program) = &options.lines_build {
+        index_lines(options, program, &planned, &commits, stderr)?;
     }
     let pruned = prune(out, options.keep_indexes.unwrap_or(1), stderr)?;
     let (upload, delete) = stage(out, &pruned)?;
@@ -709,8 +961,9 @@ fn check(options: &Options, print_missing: bool, stdout: &mut dyn Write) -> Resu
 pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let result = match args.split_first() {
         Some((command, rest)) => options(rest).and_then(|options| match command.as_str() {
-            "plan" => plan(&options)
-                .and_then(|p| Ok(print_plan(&p, options.history_build.is_some(), stdout)?)),
+            "plan" => {
+                plan(&options).and_then(|p| Ok(print_plan(&p, Indexes::of(&options), stdout)?))
+            }
             "update" => update(&options, stdout, stderr),
             "verify" => check(&options, false, stdout),
             "missing" => check(&options, true, stdout),

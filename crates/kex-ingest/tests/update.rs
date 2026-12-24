@@ -516,3 +516,125 @@ fn indexes_the_history_of_every_commit_and_of_its_base() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn indexes_the_lines_of_series_and_of_the_bases_under_stable_releases() {
+    let dir = std::env::temp_dir().join(format!("kex-ingest-lines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    wrapper(&dir, "kex-build");
+    wrapper(&dir, "kex-lines-build");
+
+    git(&source, &["init", "-q", "-b", "master"]);
+    let base = commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12", "v6.12"]);
+    let stable = commit(&source, "kernel/a.c", "int a;\nint fix;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12.1", "v6.12.1"]);
+    let latest = commit(&source, "include/b.h", "#define B 1\n");
+    git(&source, &["tag", "-a", "-m", "v7.4", "v7.4"]);
+    let master = commit(&source, "kernel/d.c", "int d;\n");
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    std::fs::write(
+        dir.join("releases.json"),
+        r#"{"latest_stable":{"version":"7.4"},"releases":[
+            {"moniker":"mainline","version":"7.4","iseol":false},
+            {"moniker":"longterm","version":"6.12.1","iseol":false}]}"#,
+    )
+    .unwrap();
+    let rows = |master: &str, state: [&str; 4]| {
+        format!(
+            "v6.12\t{base}\trefs/tags/v6.12\t{}\nv7.4\t{latest}\trefs/tags/v7.4\t{}\n\
+             master\t{master}\trefs/heads/master\t{}\n6.12\t{stable}\trefs/tags/v6.12.1\t{}\n",
+            state[0], state[1], state[2], state[3]
+        )
+    };
+    let lines = |world: &World, limit: &str| {
+        let path = |name: &str| world.dir.join(name).to_str().unwrap().to_string();
+        world.run(
+            "update",
+            &[
+                "--lines-build",
+                &path("kex-lines-build"),
+                "--lines-git",
+                &path("linux-lines.git"),
+                "--lines-limit",
+                limit,
+            ],
+        )
+    };
+    let lined = || -> Vec<bool> {
+        let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+        [&base, &stable, &latest, &master]
+            .iter()
+            .map(|id| {
+                let row = list.lines().find(|row| row.contains(id.as_str())).unwrap();
+                row.contains("\tlines:")
+            })
+            .collect()
+    };
+
+    // With no index to build from nothing, a run publishes the commits and
+    // leaves every line index for later.
+    let (code, out, err) = lines(&world, "0");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&rows(&master, ["new"; 4])), "{out}");
+    assert!(
+        err.contains("the line indexes of master, 6.12 are left for the next run"),
+        "{err}"
+    );
+    assert_eq!(lined(), [false; 4]);
+    world.deploy();
+
+    // The release under master alone needs no line index. Master comes
+    // first, then the base of the stable release with the stable release
+    // on it.
+    let (code, out, err) = lines(&world, "1");
+    assert_eq!(code, 0, "{err}");
+    let unindexed = ["unindexed", "published", "unindexed", "unindexed"];
+    assert!(out.starts_with(&rows(&master, unindexed)), "{out}");
+    assert!(
+        err.contains("the line indexes of 6.12 are left for the next run"),
+        "{err}"
+    );
+    assert_eq!(lined(), [false, false, false, true]);
+    world.deploy();
+    let (code, out, err) = lines(&world, "1");
+    assert_eq!(code, 0, "{err}");
+    let unindexed = ["unindexed", "published", "published", "unindexed"];
+    assert!(out.starts_with(&rows(&master, unindexed)), "{out}");
+    assert!(!err.contains("left for the next run"), "{err}");
+    assert_eq!(lined(), [true, true, false, true]);
+    assert_eq!(world.uploads().last().unwrap(), "releases");
+    world.deploy();
+    let (code, out, _) = lines(&world, "0");
+    assert_eq!(code, 0);
+    assert_eq!(out, rows(&master, ["published"; 4]));
+
+    // A new master is built from the index of the one before, which then
+    // loses its index; the base keeps the one the stable release reads.
+    let next = commit(&source, "kernel/d.c", "int d;\nint e;\n");
+    let (code, out, err) = lines(&world, "0");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with(&rows(&next, ["published", "published", "new", "published"])),
+        "{out}"
+    );
+    assert_eq!(lined(), [true, true, false, false]);
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    let row = list
+        .lines()
+        .find(|row| row.contains(next.as_str()))
+        .unwrap();
+    assert!(row.contains("\tlines:"), "{row}");
+
+    let (code, _, err) = world.run("update", &["--lines-build", "x"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--lines-git is required"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
