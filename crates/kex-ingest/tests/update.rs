@@ -245,3 +245,20 @@ fn reports_wrong_arguments_and_unreadable_input() {
     );
     assert_eq!(run(&["verify", "--out", "/nonexistent"]).0, 1);
 }
+
+#[test]
+fn lists_a_data_directory_inside_a_git_work_tree() {
+    // Cargo's target directory lies inside this repository's work tree.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("scan-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("pack")).unwrap();
+    std::fs::write(dir.join("pack/0"), "hello\n").unwrap();
+    let listing = kex_ingest::files::scan(&dir).unwrap();
+    assert_eq!(listing.len(), 1);
+    // `git hash-object` of "hello\n".
+    assert_eq!(
+        listing["pack/0"].id,
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+    assert_eq!(listing["pack/0"].size, 6);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

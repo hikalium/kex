@@ -136,15 +136,26 @@ pub fn scan(root: &Path) -> Result<Listing, String> {
     let mut found = Vec::new();
     walk(root, "", &mut found)?;
     found.sort();
+    // Absolute paths: inside a Git work tree, `git hash-object` reads
+    // relative ones from the top of that tree, not from its directory.
+    let root = &root
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let base = root.to_str().ok_or("the data directory is not UTF-8")?;
+    if base.contains('\n') {
+        return Err("the data directory has a line break in its name".into());
+    }
     let mut git = Command::new("git")
         .args(["hash-object", "--no-filters", "--stdin-paths"])
-        .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| format!("git hash-object: {e}"))?;
     let mut stdin = git.stdin.take().unwrap();
-    let paths: String = found.iter().map(|(path, _)| format!("{path}\n")).collect();
+    let paths: String = found
+        .iter()
+        .map(|(path, _)| format!("{base}/{path}\n"))
+        .collect();
     let writer = std::thread::spawn(move || stdin.write_all(paths.as_bytes()));
     let mut listing = Listing::new();
     let mut lines = BufReader::new(git.stdout.take().unwrap()).lines();
