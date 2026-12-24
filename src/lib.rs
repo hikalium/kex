@@ -35,11 +35,9 @@ impl Explorer {
         if hash.is_empty() {
             return self.trees[0].definition("schedule");
         }
-        let (sha, path) = hash.strip_prefix("#/linux/")?.split_once('/')?;
-        let tree = self.trees.iter().find(|t| t.sha == sha)?;
-        let (path, range) = path.rsplit_once(":L")?;
-        let (a, b) = range.split_once("-L").unwrap_or((range, range));
-        let (start, end) = (a.parse().ok()?, b.parse().ok()?);
+        let address = kex_format::address::parse(hash)?;
+        let (path, start, end) = (address.path, address.start, address.end);
+        let tree = self.trees.iter().find(|t| t.sha == address.commit)?;
         let loc = if let Some(index) = &tree.catalog {
             index.resolve(path, start, end)?
         } else {

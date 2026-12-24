@@ -1,4 +1,4 @@
-use crate::catalog::{Catalog, encode};
+use crate::catalog::Catalog;
 use std::collections::BTreeMap;
 
 pub type Text = &'static str;
@@ -12,11 +12,7 @@ pub struct Location {
 }
 impl Location {
     pub fn url(self) -> String {
-        let mut hash = format!("#/linux/{}/{}:L{}", self.sha, encode(self.path), self.start);
-        if self.end != self.start {
-            hash.push_str(&format!("-L{}", self.end));
-        }
-        hash
+        kex_format::address::format(self.sha, self.path, self.start, self.end)
     }
 }
 

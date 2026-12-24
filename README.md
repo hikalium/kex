@@ -28,6 +28,24 @@ make bundle
 
 `make check` では全ファイルの圧縮を解き、Git のパスと blob ID が一致すること、各ファイルの最終行を指す URL を Wasm が受け付け、本文を読み込めることを確認します。
 
+## コマンドラインから読む
+
+`kex` コマンドは、ブラウザと同じ `target/site/` のデータを、UI を介さずに読みます。`make build` の後に次のように実行します。
+
+```sh
+cargo build --release -p kex-cli
+target/release/kex revs
+target/release/kex ls v6.12:kernel/sched
+target/release/kex cat v6.12:kernel/sched/core.c:L6775-L6788 -C 3
+target/release/kex cat 'http://127.0.0.1:8080/#/linux/adc218676eef25575469234709c2d87185ca223a/kernel/sched/core.c:L6775'
+target/release/kex --json stat adc218676eef:Makefile
+target/release/kex verify
+```
+
+版にはリリース名、40 桁のコミット ID、7 桁以上の一意な接頭辞を指定できます。行を指定しない `cat` は Git が保存しているバイト列をそのまま出力し、行を指定すると選択した行を `行番号:`、前後の行を `行番号-` で始めて出力します。`--json` は 1 行に 1 件の JSON を出力します。データの場所は `--data` か環境変数 `KEX_DATA` で指定します。終了コードは、結果ありが 0、該当なしが 1、引数の誤りが 2、データの取得失敗または破損が 3 です。
+
+形式の読み取りは `crates/kex-format`、問い合わせは `crates/kex-data`、コマンドは `crates/kex-cli` にあります。ブラウザ用の Wasm も `kex-format` で固定 URL と索引を読みます。
+
 ## kex を試す手順
 
 1. `/` を押して `schedule` と入力し、Enter で定義を開きます。`__schedule_loop` の呼び出しをクリックし、戻る操作で元の行へ戻れます。

@@ -19,9 +19,10 @@ pages: build
 	node pages.mjs
 
 check: pages
-	cargo fmt --check
-	cargo clippy --all-targets -- -D warnings
-	cargo test
+	cargo fmt --all --check
+	cargo clippy --workspace --all-targets -- -D warnings
+	cargo test --workspace
+	cargo build --release --locked -p kex-cli
 	node --check web/app.js
 	node --test tests/*.mjs
 

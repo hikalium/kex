@@ -12,8 +12,29 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 name = "kex"
 version = "0.1.0"
 dependencies = [
+ "kex-format",
  "miniz_oxide",
 ]
+
+[[package]]
+name = "kex-cli"
+version = "0.1.0"
+dependencies = [
+ "kex-data",
+ "kex-format",
+]
+
+[[package]]
+name = "kex-data"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "kex-format"
+version = "0.1.0"
 
 [[package]]
 name = "miniz_oxide"
