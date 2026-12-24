@@ -1,4 +1,5 @@
 mod catalog;
+mod defs;
 use catalog::{Catalog, Document, SHA};
 mod lines;
 mod mail;
@@ -14,6 +15,8 @@ struct Explorer {
     /// The line index of each tree, as far as it has been fetched.
     line_indexes: [lines::Lines; 2],
     lookup: Option<mail::Lookup>,
+    /// The definition index, as far as it has been fetched.
+    defs: defs::Index,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -26,6 +29,7 @@ impl Explorer {
             histories: Default::default(),
             line_indexes: Default::default(),
             lookup: None,
+            defs: Default::default(),
             document: None,
             buffer: Vec::new(),
             trees: [
@@ -152,6 +156,11 @@ impl Explorer {
         if action == 12 {
             // An index object that an earlier answer asked for with `want`.
             let bytes = std::mem::take(&mut self.buffer);
+            if let Some(object) = input.strip_prefix("defs ") {
+                let taken = defs::parse_token(object)
+                    .is_some_and(|(role, at)| self.defs.take(role, at, bytes));
+                return String::from(if taken { "ok" } else { "" });
+            }
             let index = self.trees[0].catalog.as_mut();
             let taken = index.is_some_and(|index| index.deliver(&input, bytes));
             return String::from(if taken { "ok" } else { "" });
@@ -295,6 +304,28 @@ impl Explorer {
                 _ => "ready".into(),
             },
             1 => render::search(tree, input.trim(), doc),
+            // The definitions of the name in the input: `want` and the index
+            // objects to fetch, the candidates to choose from, nothing when
+            // there are none, or `unavailable` without an index.
+            50 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
+                Some((index, places)) => {
+                    match self.defs.step(loc.sha, places, input.trim(), loc.path) {
+                        defs::Step::Need(objects) => {
+                            objects.iter().fold("want".into(), |want, o| {
+                                format!("{want}\n{}\t{}", index.pieces(o.1), defs::token(o.0, o.1))
+                            })
+                        }
+                        defs::Step::Ready => self.defs.found.as_ref().unwrap().choices(),
+                    }
+                }
+                None => "unavailable".into(),
+            },
+            51 => self
+                .defs
+                .found
+                .as_ref()
+                .map(|found| found.section(loc))
+                .unwrap_or_default(),
             2 => self
                 .trees
                 .iter()
@@ -326,6 +357,13 @@ impl Explorer {
             _ => String::new(),
         }
     }
+}
+fn places(index: &Catalog) -> Option<defs::Places> {
+    Some(defs::Places {
+        base: index.object("defs")?,
+        delta: index.object("defs.d"),
+        gone: index.object("defs.d.gone"),
+    })
 }
 thread_local! {static APP: RefCell<Explorer> = RefCell::new(Explorer::new());}
 

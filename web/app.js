@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const main = $('main'), query = $('#query'), results = $('#results'), saved = $('#saved');
+const main = $('main'), query = $('#query'), results = $('#results'), saved = $('#saved'), choices = $('#choices');
 const narrow = matchMedia('(max-width: 940px)');
 const compact = matchMedia('(max-width: 1150px)');
 let wasm, timer, index, wrap = false;
@@ -15,7 +15,7 @@ function notify(text) {
   timer = setTimeout(() => $('#toast').textContent = '', 2400);
 }
 function dismiss() {
-  results.hidden = saved.hidden = true;
+  results.hidden = saved.hidden = choices.hidden = true;
   query.blur();
 }
 function bookmarks() {
@@ -269,6 +269,7 @@ function showWorkspace(html, lines) {
 let navigation;
 async function draw() {
   dismiss();
+  defining?.abort();
   query.value = '';
   const hash = location.hash;
   navigation?.abort();
@@ -302,6 +303,7 @@ async function draw() {
   const tree = $('nav') && hash && hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2];
   const kept = slice === 'ready' && shown(hash);
   showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
+  $('.context').insertAdjacentHTML("afterbegin", run(51));
   const {version, path, range, hash: canonical} = $('#source').dataset;
   if (kept) select(kept, range);
   if (!hash) history.replaceState(null, '', canonical);
@@ -374,6 +376,68 @@ function complete(lines, signal) {
     });
   }));
 }
+// The name under a point of the code, unless it is a link already.
+function wordAt(x, y) {
+  const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
+  const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
+  if (!inside || !inside.closest('#code code') || inside.closest('a,.kw,.type')) return null;
+  const text = node.data, part = /[\w$]/;
+  let start = at.offset, end = at.offset;
+  while (start > 0 && part.test(text[start - 1])) start--;
+  while (end < text.length && part.test(text[end])) end++;
+  if (start === end || /\d/.test(text[start])) return null;
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  // The nearest caret position can be beside the pointer, such as past the end of a line.
+  const box = range.getBoundingClientRect();
+  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+  return {name:text.slice(start, end), range};
+}
+// Underline the name under the pointer, to show that a click looks it up.
+let pointing;
+main.addEventListener('mousemove', e => {
+  if (!window.Highlight || pointing) return;
+  pointing = requestAnimationFrame(() => {
+    pointing = 0;
+    const word = e.target.isConnected && e.target.closest('#code code') && wordAt(e.clientX, e.clientY);
+    main.classList.toggle('pointing', !!word);
+    if (word) CSS.highlights.set('name', new Highlight(word.range));
+    else CSS.highlights.delete('name');
+  });
+});
+// The definition candidates of `name` for the commit on screen, as the list Wasm draws:
+// empty when there are none, `unavailable` when the commit has no definition index.
+function definitions(name, signal) {
+  return settle(50, name, signal);
+}
+// A click on a name opens its definition, or lists the candidates near the pointer when
+// none of them is the obvious one.
+let defining;
+async function define(name, x, y) {
+  defining?.abort();
+  defining = new AbortController();
+  const {signal} = defining;
+  let html;
+  try {
+    html = await definitions(name, signal);
+  } catch (error) {
+    if (!signal.aborted) {
+      notify('Could not load definitions');
+      console.error(error);
+    }
+    return;
+  }
+  if (signal.aborted || html === 'unavailable') return;
+  if (!html) return notify(`No definition of ${name} in the index`);
+  choices.innerHTML = html;
+  if (choices.firstElementChild.hasAttribute('data-direct')) return choices.querySelector('a').click();
+  choices.hidden = false;
+  choices.style.left = Math.max(6, Math.min(x, innerWidth - choices.offsetWidth - 6)) + 'px';
+  const below = y + 14 + choices.offsetHeight <= innerHeight;
+  choices.style.top = Math.max(6, below ? y + 14 : y - 10 - choices.offsetHeight) + 'px';
+  choices.scrollTop = 0;
+}
 let lookups = 0, pause;
 // The path index arrives with the first search. Until then the list holds the other matches and is busy.
 let paths, submit;
@@ -398,10 +462,30 @@ function search() {
   results.querySelector('a')?.classList.add('chosen');
   // Wait for a pause in typing: every prefix of a Message-ID is one too.
   const turn = ++lookups, text = query.value;
+  named(text.trim(), turn);
   clearTimeout(pause);
   pause = setTimeout(() => lookup(text, turn), 150);
   results.ariaBusy = pending ? 'true' : null;
   if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
+}
+// A name in the search box: list its definition candidates above the other matches.
+async function named(name, turn) {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
+  let html;
+  try {
+    html = await definitions(name);
+  } catch (error) {
+    return console.error(error);
+  }
+  if (turn !== lookups || results.hidden || !html || html === 'unavailable') return;
+  const block = document.createElement('template');
+  block.innerHTML = html;
+  const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
+  for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
+  results.querySelector('.chosen')?.classList.remove('chosen');
+  results.prepend(...block.content.firstElementChild.childNodes);
+  results.querySelector('a').classList.add('chosen');
+  results.scrollTop = index = 0;
 }
 // A commit ID, Message-ID or lore URL in the search box: show the commits
 // and the files they changed above the ordinary matches.
@@ -474,8 +558,13 @@ main.onchange = e => {
 };
 document.addEventListener('click', async e => {
   const target = e.target.closest('a,button');
-  if (!e.target.closest('#search,#saved,#bookmarks') || target?.matches('.popup a')) dismiss();
-  if (!target) return;
+  if (!e.target.closest('#search,#saved,#bookmarks,#choices') || target?.matches('.popup a')) dismiss();
+  if (!target) {
+    const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
+    const word = plain && wordAt(e.clientX, e.clientY);
+    if (word) define(word.name, e.clientX, e.clientY);
+    return;
+  }
   if (target.matches('a.num') && e.shiftKey) {
     e.preventDefault();
     if (target.parentNode.dataset.part !== $('.selected').dataset.part) return notify('Choose lines in the same excerpt');

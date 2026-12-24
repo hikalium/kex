@@ -277,3 +277,67 @@ test('the selected lines name the commits that last changed them', async t => {
   await p.waitForSelector('#mails article');
   assert.equal(await p.isHidden('#changes'), true);
 });
+
+test('a name in the code or the search box leads to its definitions from the index', async t => {
+  const p = await launch(t, 1440);
+  // The middle of the first occurrence of `word` as a whole name on line `n`.
+  const at = (n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const found = new RegExp(`\\b${word}\\b`).exec(node.data);
+      if (!found) continue;
+      const range = document.createRange();
+      range.setStart(node, found.index);
+      range.setEnd(node, found.index + word.length);
+      const box = range.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    }
+  }, word);
+  // Two candidates under opposite conditions: the reader chooses.
+  const [x, y] = await at(6780, 'lockdep_assert');
+  await p.mouse.move(x, y);
+  await p.waitForSelector('main.pointing');
+  await p.mouse.click(x, y);
+  await p.waitForSelector('#choices:not([hidden]) a');
+  assert.equal(await p.textContent('#choices h3'), '2 definitions of lockdep_assert');
+  assert.deepEqual(await p.locator('#choices small').allTextContents(),
+    ['macro · if defined(CONFIG_LOCKDEP)', 'macro · if !defined(CONFIG_LOCKDEP)']);
+  const box = await p.locator('#choices').boundingBox();
+  assert.ok(box.y > y && box.x + box.width <= 1440 && box.y + box.height <= 860);
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('#choices', {state:'hidden'});
+  await p.mouse.click(x, y);
+  await p.click('#choices a >> nth=1');
+  await p.waitForSelector('[data-path="include/linux/lockdep.h"][data-range=L389] .selected');
+  assert.ok(await p.isHidden('#choices'));
+  // The Context panel keeps the other candidate within reach.
+  assert.equal(await p.getAttribute('#candidates a >> nth=1', 'aria-current'), 'true');
+  await p.click('#candidates a >> nth=0');
+  await p.waitForSelector('[data-range=L278] .selected');
+  assert.equal(await p.getAttribute('#candidates a >> nth=0', 'aria-current'), 'true');
+  await p.goBack();
+  await p.goBack();
+  await p.waitForSelector('[data-path="kernel/sched/core.c"][data-range=L6775] .selected');
+  assert.equal(await p.locator('#candidates').count(), 0);
+  // A name without a definition, a keyword and a click past the end of a line.
+  await p.mouse.click(...await at(6780, 'tsk'));
+  await p.waitForSelector('#toast:text("No definition of tsk")');
+  const end = await p.locator('.line:has(.num[href$=":L6780"]) code').boundingBox();
+  await p.mouse.click(end.x + end.width + 200, end.y + 5);
+  await p.mouse.click(...await at(6783, 'if'));
+  assert.ok(await p.isHidden('#choices'));
+  assert.match(p.url(), /core\.c:L6775$/);
+  // One unconditional candidate in generic kernel code, beside copies under tools/: open it.
+  await p.evaluate(() => { location.hash = location.hash.replace('kernel/sched/core.c:L6775', 'fs/open.c:L1438'); });
+  await p.waitForSelector('[data-path="fs/open.c"] .selected code');
+  await p.mouse.click(...await at(1438, 'AT_FDCWD'));
+  await p.waitForSelector('[data-path="include/uapi/linux/fcntl.h"][data-range=L93] .selected');
+  assert.match(await p.textContent('.selected code'), /#define AT_FDCWD/);
+  assert.equal(await p.textContent('#candidates summary'), '4 definitions of AT_FDCWD');
+  // The search box lists the candidates first.
+  await p.fill('#query', 'MAX_NUMNODES');
+  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
+  assert.ok(await p.locator('#results a').first().evaluate(a => a.classList.contains('chosen')));
+  await p.press('#query', 'Enter');
+  await p.waitForSelector('[data-path="include/linux/numa.h"][data-range=L13] .selected');
+});
