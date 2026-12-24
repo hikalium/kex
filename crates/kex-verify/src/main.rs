@@ -11,6 +11,9 @@
 //! Without the tools the check is skipped, unless `KEX_REQUIRE_LEAN=1` (set
 //! in the verification image), where a missing tool is a failure.
 //!
+//! Everything is printed to standard output, so that a log keeps the order
+//! in which it was written.
+//!
 //! Exit codes: 0 pass or skip, 1 the check failed, 2 the check could not run.
 
 use std::fs;
@@ -317,11 +320,11 @@ fn main() {
     match check(Path::new(&repo)) {
         Ok(()) => println!("kex-verify: PASS"),
         Err(Failure::Red(why)) => {
-            eprintln!("kex-verify: {why}");
+            println!("kex-verify: {why}");
             std::process::exit(1);
         }
         Err(Failure::NotRun(why)) => {
-            eprintln!("kex-verify: the check could not run: {why}");
+            println!("kex-verify: the check could not run: {why}");
             std::process::exit(2);
         }
     }
