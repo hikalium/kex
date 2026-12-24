@@ -149,8 +149,9 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
       },
       mark: () => loaded.length,
       // Lets work that the page deferred past its last paint finish, so that it is not charged to the next operation.
+      // The idle callbacks carry a timeout: without one, a page with nothing to draw sometimes never calls them.
       settle: () => page.evaluate(() => new Promise(done =>
-        setTimeout(() => requestIdleCallback(() => requestIdleCallback(done)), 100))),
+        setTimeout(() => requestIdleCallback(() => requestIdleCallback(done, {timeout:500}), {timeout:500}), 100))),
     };
   }
 
