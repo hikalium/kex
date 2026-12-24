@@ -30,12 +30,19 @@ kex-mail-build - index the mails of public-inbox archives
 
 Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
                               --state <dir>
+       kex-mail-build fetch --list <name> --state <dir> --work <dir>
+                            [--since <YYYY-MM-DD>] [--archive <URL>]
        kex-mail-build index --state <dir> (--out <dir> | --data <dir> [--rev <rev>])
                             [--since <YYYY-MM-DD>]
        kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
 extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
+fetch    clones the epochs of a list from the archive into <work>, one at
+         a time, runs extract on each and removes the clone. It starts
+         with the newest epoch and stops after the first one that holds a
+         mail from before --since. An epoch that was read before and has a
+         later epoch after it is not cloned again
 index    builds the index from every file in <state>. --out writes it to
          <out>/mail.z and <out>/mail.pack. --data appends it to the pack of
          a data directory that kex-build wrote and names it in the release
@@ -46,7 +53,8 @@ covers   counts how many of the Message-IDs in <file>, one per line, each
          list's state files hold and how many each list adds to the lists
          before it, and writes the Message-IDs none holds to --missing
 
---since  leave out mails sent before this day (UTC)
+--since    leave out mails sent before this day (UTC)
+--archive  where the lists are (default: https://lore.kernel.org)
 ";
 
 /// The first line of a state file starts with this.
@@ -257,108 +265,196 @@ fn extract(words: &[String]) -> Result<io::Result<()>, String> {
             "--list {list}: use letters, digits, '.', '_' and '-'"
         ));
     }
-    Ok((|| {
-        let started = Instant::now();
-        fs::create_dir_all(&dir)?;
-        let path = State::path(&dir, &list, epoch);
-        let mut state = if path.exists() {
-            State::read(&path)?
-        } else {
-            State {
-                list: list.clone(),
-                epoch,
-                head: String::new(),
-                lines: String::new(),
-            }
-        };
+    Ok(extract_epoch(&repo, &list, epoch, &dir).map(|said| println!("{said}")))
+}
 
-        let mut cmd = git(&repo);
-        cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-        let head = output(cmd)
-            .map_err(|_| other(format!("{}: HEAD is not a commit", repo.display())))?
-            .trim()
-            .to_string();
-        let mut cmd = git(&repo);
-        cmd.args(["log", "--reverse", "--format=%H %at %ct"]);
-        if state.head.is_empty() {
-            cmd.arg(&head);
-        } else {
-            // A fetch that is too shallow lacks the commit read last time.
-            let mut check = git(&repo);
-            check.args(["merge-base", "--is-ancestor", &state.head, &head]);
-            if !check.stderr(Stdio::null()).status()?.success() {
-                return Err(other(format!(
-                    "{}: {head} does not continue {}, which was read last time; \
-                     fetch more history or remove {}",
-                    repo.display(),
-                    state.head,
-                    path.display()
-                )));
-            }
-            cmd.arg(format!("{}..{head}", state.head));
+/// Adds the mails that the epoch in `repo` gained since the last run to
+/// its state file in `dir`. Returns what to tell the caller.
+fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<String> {
+    let started = Instant::now();
+    fs::create_dir_all(&dir)?;
+    let path = State::path(&dir, &list, epoch);
+    let mut state = if path.exists() {
+        State::read(&path)?
+    } else {
+        State {
+            list: list.to_string(),
+            epoch,
+            head: String::new(),
+            lines: String::new(),
         }
-        let commits: Vec<(String, i64)> = output(cmd)?
-            .lines()
-            .map(|line| {
-                let mut words = line.split(' ');
-                let id = words.next()?;
-                let sent: i64 = words.next()?.parse().ok()?;
-                let received: i64 = words.next()?.parse().ok()?;
-                let time = if (sent - received).abs() <= MAX_SKEW {
-                    sent
-                } else {
-                    received
-                };
-                Some((id.to_string(), time))
-            })
-            .collect::<Option<_>>()
-            .ok_or_else(|| other("git log: unexpected output"))?;
+    };
 
-        let mut input = String::with_capacity(commits.len() * 88);
-        for (id, _) in &commits {
-            input.push_str(&format!("{id}:m\n{id}:d\n"));
+    let mut cmd = git(&repo);
+    cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    let head = output(cmd)
+        .map_err(|_| other(format!("{}: HEAD is not a commit", repo.display())))?
+        .trim()
+        .to_string();
+    let mut cmd = git(&repo);
+    cmd.args(["log", "--reverse", "--format=%H %at %ct"]);
+    if state.head.is_empty() {
+        cmd.arg(&head);
+    } else {
+        // A fetch that is too shallow lacks the commit read last time.
+        let mut check = git(&repo);
+        check.args(["merge-base", "--is-ancestor", &state.head, &head]);
+        if !check.stderr(Stdio::null()).status()?.success() {
+            return Err(other(format!(
+                "{}: {head} does not continue {}, which was read last time; \
+                 fetch more history or remove {}",
+                repo.display(),
+                state.head,
+                path.display()
+            )));
         }
-        let mut cmd = git(&repo);
-        cmd.args(["cat-file", "--batch"]);
-        let (mut added, mut removed, mut skipped) = (0usize, 0usize, 0usize);
-        let lines = &mut state.lines;
-        pipe(cmd, input.into_bytes(), |out| {
-            let mut mail = Vec::new();
-            let mut gone = Vec::new();
-            for (_, time) in &commits {
-                let has_mail = object(out, &mut mail)?.is_some();
-                let has_gone = object(out, &mut gone)?.is_some();
-                let record = has_mail.then(|| header::parse(&mail)).and_then(|h| {
-                    Record {
-                        time: *time,
-                        id: h.id?,
-                        parent: h.parent,
-                        from: h.from,
-                        subject: h.subject,
-                    }
-                    .write()
-                });
-                if let Some(line) = record {
-                    lines.push_str(&line);
-                    lines.push('\n');
-                    added += 1;
-                } else if let Some(id) = has_gone.then(|| header::parse(&gone).id).flatten() {
-                    lines.push_str(&format!("D {id}\n"));
-                    removed += 1;
-                } else {
-                    skipped += 1;
+        cmd.arg(format!("{}..{head}", state.head));
+    }
+    let commits: Vec<(String, i64)> = output(cmd)?
+        .lines()
+        .map(|line| {
+            let mut words = line.split(' ');
+            let id = words.next()?;
+            let sent: i64 = words.next()?.parse().ok()?;
+            let received: i64 = words.next()?.parse().ok()?;
+            let time = if (sent - received).abs() <= MAX_SKEW {
+                sent
+            } else {
+                received
+            };
+            Some((id.to_string(), time))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| other("git log: unexpected output"))?;
+
+    let mut input = String::with_capacity(commits.len() * 88);
+    for (id, _) in &commits {
+        input.push_str(&format!("{id}:m\n{id}:d\n"));
+    }
+    let mut cmd = git(&repo);
+    cmd.args(["cat-file", "--batch"]);
+    let (mut added, mut removed, mut skipped) = (0usize, 0usize, 0usize);
+    let lines = &mut state.lines;
+    pipe(cmd, input.into_bytes(), |out| {
+        let mut mail = Vec::new();
+        let mut gone = Vec::new();
+        for (_, time) in &commits {
+            let has_mail = object(out, &mut mail)?.is_some();
+            let has_gone = object(out, &mut gone)?.is_some();
+            let record = has_mail.then(|| header::parse(&mail)).and_then(|h| {
+                Record {
+                    time: *time,
+                    id: h.id?,
+                    parent: h.parent,
+                    from: h.from,
+                    subject: h.subject,
                 }
+                .write()
+            });
+            if let Some(line) = record {
+                lines.push_str(&line);
+                lines.push('\n');
+                added += 1;
+            } else if let Some(id) = has_gone.then(|| header::parse(&gone).id).flatten() {
+                lines.push_str(&format!("D {id}\n"));
+                removed += 1;
+            } else {
+                skipped += 1;
             }
-            Ok(())
-        })?;
-        state.head = head.clone();
-        state.write(&dir)?;
-        println!(
-            "{list} {epoch} {head}: {} commits, {added} mails, {removed} removals, \
-             {skipped} skipped, {:.1} s",
-            commits.len(),
-            started.elapsed().as_secs_f64()
-        );
+        }
+        Ok(())
+    })?;
+    state.head = head.clone();
+    state.write(&dir)?;
+    Ok(format!(
+        "{list} {epoch} {head}: {} commits, {added} mails, {removed} removals, \
+         {skipped} skipped, {:.1} s",
+        commits.len(),
+        started.elapsed().as_secs_f64()
+    ))
+}
+
+/// The earliest time of a mail in a state file; `None` without mails.
+fn earliest(state: &State) -> Option<i64> {
+    (state.lines.lines())
+        .filter_map(|line| Record::parse(line).map(|r| r.time))
+        .min()
+}
+
+fn fetch(words: &[String]) -> Result<io::Result<()>, String> {
+    let found = options(
+        words,
+        &["--list", "--state", "--work", "--since", "--archive"],
+    )?;
+    let list = need(&found[0], "--list")?;
+    let dir = PathBuf::from(need(&found[1], "--state")?);
+    let work = PathBuf::from(need(&found[2], "--work")?);
+    let since = match &found[3] {
+        Some(day) => day_start(day).ok_or("--since needs a day as YYYY-MM-DD")?,
+        None => 0,
+    };
+    let archive = found[4].clone().unwrap_or("https://lore.kernel.org".into());
+    if !list_name(&list) {
+        return Err(format!(
+            "--list {list}: use letters, digits, '.', '_' and '-'"
+        ));
+    }
+    if archive.is_empty() || archive.starts_with('-') {
+        return Err(format!("bad --archive {archive:?}"));
+    }
+    Ok((|| {
+        fs::create_dir_all(&work)?;
+        let url = |epoch: u32| format!("{}/{list}/{epoch}", archive.trim_end_matches('/'));
+        let exists = |epoch: u32| -> io::Result<bool> {
+            let mut cmd = Command::new("git");
+            cmd.args(["ls-remote", "--exit-code", "--quiet"])
+                .arg(url(epoch))
+                .arg("HEAD");
+            Ok(cmd
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?
+                .success())
+        };
+        let read = |epoch: u32| State::path(&dir, &list, epoch).exists();
+        // The newest epoch read before exists; later ones may have come.
+        let mut last = match (0..4096).rev().find(|&epoch| read(epoch)) {
+            Some(known) => known,
+            None if exists(0)? => 0,
+            None => return Err(other(format!("{} is not a public-inbox epoch", url(0)))),
+        };
+        while exists(last + 1)? {
+            last += 1;
+        }
+        // An epoch gains no mail once a later one exists. It is closed for
+        // us when an earlier run read it after it saw the later one.
+        let closed: Vec<bool> = (0..=last)
+            .map(|epoch| read(epoch) && read(epoch + 1))
+            .collect();
+        for epoch in (0..=last).rev() {
+            if !closed[epoch as usize] {
+                let repo = work.join(format!("{list}.{epoch}.git"));
+                if repo.exists() {
+                    fs::remove_dir_all(&repo)?;
+                }
+                let started = Instant::now();
+                let mut cmd = Command::new("git");
+                cmd.args(["clone", "--quiet", "--mirror"])
+                    .arg(url(epoch))
+                    .arg(&repo);
+                if !cmd.stdout(Stdio::null()).status()?.success() {
+                    return Err(other(format!("cannot clone {}", url(epoch))));
+                }
+                let clone = started.elapsed().as_secs_f64();
+                let said = extract_epoch(&repo, &list, epoch, &dir);
+                fs::remove_dir_all(&repo)?;
+                println!("{}, clone {clone:.1} s", said?);
+            }
+            let state = State::read(&State::path(&dir, &list, epoch))?;
+            if since != 0 && earliest(&state).is_some_and(|time| time < since) {
+                break;
+            }
+        }
         Ok(())
     })())
 }
@@ -842,6 +938,7 @@ fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let run = match words.first().map(String::as_str) {
         Some("extract") => extract(&words[1..]),
+        Some("fetch") => fetch(&words[1..]),
         Some("index") => index(&words[1..]),
         Some("covers") => covers(&words[1..]),
         Some("--help" | "-h") => {

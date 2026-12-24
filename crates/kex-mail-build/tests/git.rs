@@ -50,6 +50,7 @@ impl Work {
     /// Appends commits to the bare repository `repo`, creating it first.
     fn commits(&self, repo: &str, steps: &[Step]) {
         if !self.0.join(repo).exists() {
+            std::fs::create_dir_all(self.0.join(repo)).unwrap();
             let made = self
                 .git(repo)
                 .args(["init", "-q", "--bare", "-b", "master"])
@@ -449,6 +450,109 @@ fn appends_the_index_to_a_data_directory_and_carries_it_to_new_commits() {
 }
 
 #[test]
+fn fetches_the_epochs_a_period_needs_and_then_only_the_open_ones() {
+    let work = Work::new("fetch");
+    let ada = "Ada <ada@example.org>";
+    let at = |id: &str, parent: Option<&str>, time: i64| (mail(id, parent, ada, id), time);
+    let steps = |mails: &[(String, i64)]| -> Vec<(String, i64)> { mails.to_vec() };
+    let commit = |repo: &str, mails: Vec<(String, i64)>| {
+        let steps: Vec<Step> = mails
+            .iter()
+            .map(|(raw, time)| Step::Mail(*time, *time, raw))
+            .collect();
+        work.commits(repo, &steps);
+    };
+    commit(
+        "arch/lkml/0",
+        steps(&[at("ancient@x", None, T0 - 900 * DAY)]),
+    );
+    commit(
+        "arch/lkml/1",
+        steps(&[at("old@x", None, T0 - 400 * DAY), at("a@x", None, T0)]),
+    );
+    commit("arch/lkml/2", steps(&[at("b@x", Some("a@x"), T0 + DAY)]));
+    let archive = work.0.join("arch");
+    let fetch = || {
+        work.ok(&[
+            "fetch",
+            "--list",
+            "lkml",
+            "--state",
+            "state",
+            "--work",
+            "clones",
+            "--since",
+            "2024-03-01",
+            "--archive",
+            archive.to_str().unwrap(),
+        ])
+    };
+    let epochs = |said: &str| -> Vec<String> {
+        said.lines()
+            .map(|l| l.split(' ').nth(1).unwrap().to_string())
+            .collect()
+    };
+    // Epoch 1 reaches back before the day, so epoch 0 is not needed.
+    let said = fetch();
+    assert_eq!(epochs(&said), ["2", "1"], "{said}");
+    assert!(!work.0.join("state/lkml.0.z").exists());
+    assert_eq!(std::fs::read_dir(work.0.join("clones")).unwrap().count(), 0);
+    // Only the newest epoch can have grown.
+    let said = fetch();
+    assert_eq!(epochs(&said), ["2"], "{said}");
+    assert!(said.contains("0 commits, 0 mails"), "{said}");
+
+    // A new epoch starts after epoch 2 got one more mail.
+    commit(
+        "arch/lkml/2",
+        steps(&[at("c@x", Some("b@x"), T0 + 2 * DAY)]),
+    );
+    commit(
+        "arch/lkml/3",
+        steps(&[at("d@x", Some("c@x"), T0 + 3 * DAY)]),
+    );
+    let said = fetch();
+    assert_eq!(epochs(&said), ["3", "2"], "{said}");
+    assert!(
+        said.contains("lkml 2") && said.contains("1 commits, 1 mails"),
+        "{said}"
+    );
+    assert_eq!(epochs(&fetch()), ["3"]);
+
+    work.ok(&[
+        "index",
+        "--state",
+        "state",
+        "--out",
+        "out",
+        "--since",
+        "2024-03-01",
+    ]);
+    let data = work.data();
+    let index = Mail::open(&data).expect("opens");
+    assert_eq!(
+        shape(&index, "d@x"),
+        pairs(&[("a@x", 0), ("b@x", 1), ("c@x", 2), ("d@x", 3)])
+    );
+    assert!(matches!(index.thread("old@x"), Err(Error::NotFound(_))));
+
+    // A list the archive lacks.
+    let out = work.build(&[
+        "fetch",
+        "--list",
+        "nolist",
+        "--state",
+        "state",
+        "--work",
+        "clones",
+        "--archive",
+        archive.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a public-inbox epoch"));
+}
+
+#[test]
 fn refuses_a_repository_that_does_not_continue_the_state() {
     let work = Work::new("gap");
     let one = mail("one@x", None, "A <a@x>", "one");
@@ -491,6 +595,19 @@ fn reports_bad_arguments_and_bad_input() {
             "yesterday",
         ],
         &["index", "--state", "s", "--out", "o", "--more"],
+        &["fetch", "--list", "lkml", "--state", "s"],
+        &["fetch", "--list", "a/b", "--state", "s", "--work", "w"],
+        &[
+            "fetch",
+            "--list",
+            "lkml",
+            "--state",
+            "s",
+            "--work",
+            "w",
+            "--archive",
+            "-x",
+        ],
         &["index", "--state", "s", "--out", "o", "--data", "d"],
         &["index", "--state", "s", "--out", "o", "--rev", "master"],
     ] {
