@@ -378,6 +378,9 @@ test('a click on a name counts its references, and the list leads to each line',
 
 test('the Maintainers section reads MAINTAINERS when it is opened and follows the file', async t => {
   const p = await launch(t, 1440);
+  // Without a mail index in the release list, no commit offers its thread.
+  await p.waitForSelector('#mails article .thread-open', {state:'attached'});
+  assert.equal(await p.locator('#mails .thread-open').first().isVisible(), false);
   // Closed until the reader asks: the file is not fetched for every visitor.
   assert.equal(await p.locator('#maintainers[open]').count(), 0);
   await p.click('#maintainers summary');

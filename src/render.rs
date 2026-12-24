@@ -8,6 +8,10 @@ pub(crate) fn escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
+/// Text for a quoted attribute value.
+pub(crate) fn attr(s: &str) -> String {
+    escape(s).replace('\'', "&#39;").replace('"', "&quot;")
+}
 pub(crate) fn icon(id: &str) -> String {
     format!("<svg aria-hidden='true'><use href='#{id}'/></svg>")
 }

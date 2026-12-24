@@ -460,6 +460,31 @@ function definitions(name, signal) {
 // A click on a name opens its definition, or lists the candidates near the pointer when
 // none of them is the obvious one.
 let defining;
+// Shows the thread of the mail that a commit links, or another version of
+// the same patch series, below the commit. A second click hides it.
+async function discussion(button) {
+  const article = button.closest('article');
+  const id = button.dataset.thread;
+  let box = article.querySelector('.thread');
+  if (box?.dataset.id === id) return box.remove();
+  box?.remove();
+  box = document.createElement('div');
+  box.className = 'thread';
+  box.dataset.id = id;
+  box.innerHTML = '<p class="status" aria-busy="true">Reading the thread…</p>';
+  article.append(box);
+  try {
+    const answer = await settle(59, id);
+    // Another thread may have been looked up while this one was fetched.
+    if (!box.isConnected) return;
+    if (answer !== 'ready' || run(59, id) !== 'ready') throw new Error('Mail index unavailable');
+    box.innerHTML = run(60);
+  } catch (error) {
+    if (!box.isConnected) return;
+    box.innerHTML = '<p class="status" role="alert">Could not read the thread.</p>';
+    console.error(error);
+  }
+}
 // Fills the Maintainers section: fetches the MAINTAINERS file of the commit
 // when Wasm does not hold it yet.
 let maintained = false;
@@ -699,6 +724,7 @@ main.onchange = e => {
 };
 document.addEventListener('click', async e => {
   if (e.target.dataset?.switch) return switchTo(e.target.dataset.switch);
+  if (e.target.dataset?.thread) return discussion(e.target);
   if (e.target.id === 'more-uses') {
     e.target.disabled = true;
     e.target.textContent = 'Reading files…';
@@ -778,6 +804,8 @@ try {
   wasm = instance.exports;
   upload(new Uint8Array(releases));
   if (run(11) !== 'ok') throw new Error('Invalid release list');
+  // Threads are offered when the release list names a mail index.
+  document.body.classList.toggle('threads', run(59) === 'ready');
   history.scrollRestoration = 'manual';
   window.onhashchange = draw;
   await draw();

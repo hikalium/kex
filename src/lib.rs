@@ -7,6 +7,7 @@ mod maintainers;
 mod render;
 mod source;
 mod text;
+mod threads;
 mod uses;
 use source::{Location, Tree};
 use std::cell::RefCell;
@@ -28,6 +29,12 @@ struct Explorer {
     uses: uses::Index,
     /// The MAINTAINERS files that were fetched.
     maintainers: maintainers::Index,
+    /// The mail index, as far as it has been fetched.
+    threads: threads::Index,
+    /// The tree whose row of the release list names the mail index, and
+    /// where its root is. Mails belong to no commit: the first row that
+    /// names an index serves every commit.
+    mails: Option<(usize, kex_format::site::Location)>,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -56,6 +63,8 @@ impl Explorer {
             text: Default::default(),
             uses: Default::default(),
             maintainers: Default::default(),
+            threads: Default::default(),
+            mails: None,
             document: None,
             buffer: Vec::new(),
             trees: vec![
@@ -168,6 +177,9 @@ impl Explorer {
                 self.line_indexes.push(Default::default());
                 self.trees.len() - 1
             });
+            if self.mails.is_none() {
+                self.mails = catalog.object("mail").map(|root| (at, root));
+            }
             self.trees[at].catalog = Some(catalog);
         }
     }
@@ -371,6 +383,13 @@ impl Explorer {
                     .is_some_and(|(role, at)| self.defs.take(role, at, bytes));
                 return String::from(if taken { "ok" } else { "" });
             }
+            if let Some(token) = input.strip_prefix("mail ") {
+                return String::from(if self.threads.deliver(token, bytes) {
+                    "ok"
+                } else {
+                    ""
+                });
+            }
             if let Some(sha) = input.strip_prefix("maintainers ") {
                 // The MAINTAINERS file of the commit, as the listing of
                 // its root directory describes it.
@@ -449,6 +468,32 @@ impl Explorer {
             }
             let ok = self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
             return if ok { "ready".into() } else { String::new() };
+        }
+        if action == 59 || action == 60 {
+            // The thread of the mail whose Message-ID is in the input, from
+            // the mail index, which is the same for every commit. 59
+            // answers `want` and what to fetch, `ready`, or `unavailable`
+            // without an index; with no input it only says whether there
+            // is an index. 60 renders the thread that was looked up.
+            let index = self
+                .mails
+                .and_then(|(at, root)| Some((self.trees[at].catalog.as_ref()?, root)));
+            let Some((index, root)) = index else {
+                return String::from(if action == 59 { "unavailable" } else { "" });
+            };
+            if action == 60 {
+                return self.threads.thread();
+            }
+            if input.is_empty() {
+                return "ready".into();
+            }
+            return match self.threads.step(root, &input) {
+                threads::Step::Need(objects) => objects.iter().fold("want".into(), |want, o| {
+                    format!("{want}\n{}\tmail {}", index.pieces(o.0), o.1)
+                }),
+                threads::Step::Ready => "ready".into(),
+                threads::Step::Invalid => "invalid".into(),
+            };
         }
         if action == 29 {
             // The commit whose history index continues the index of the
