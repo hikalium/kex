@@ -8,3 +8,7 @@ import KexCore.Spec
 #print axioms kex_core.context_window_spec
 #print axioms kex_core.entry_end_sound
 #print axioms kex_core.entry_end_complete
+#print axioms kex_core.location_end_sound
+#print axioms kex_core.first_piece_spec
+#print axioms kex_core.first_piece_none
+#print axioms kex_core.sealed_end_spec

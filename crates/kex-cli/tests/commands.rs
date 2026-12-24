@@ -5,16 +5,21 @@ use std::path::{Path, PathBuf};
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
+/// Chunk size of the test site: small, so that files span chunk files.
+const CHUNK: u64 = 64;
+
 fn site(name: &str) -> PathBuf {
-    let mut memory = Memory::default();
-    memory.publish(
-        "v1",
-        SHA,
-        &[
-            ("Makefile", "text", b"all:\n\ttrue\n"),
-            ("src/a b.c", "text", b"one\ntwo\n\"three\"\nfour\nfive"),
-            ("src/raw", "hex", &[0, 255]),
-        ],
+    let memory = Memory::publish(
+        CHUNK,
+        &[(
+            "v1",
+            SHA,
+            &[
+                ("Makefile", false, b"all:\n\ttrue\n"),
+                ("src/a b.c", false, b"one\ntwo\n\"three\"\nfour\nfive"),
+                ("src/raw", false, &[0, 255]),
+            ],
+        )],
     );
     let dir = std::env::temp_dir().join(format!("kex-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -40,7 +45,7 @@ fn kex(dir: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn lists_releases_directories_and_files() {
     let dir = site("ls");
-    assert_eq!(kex(&dir, &["revs"]).1, format!("v1\t{SHA}\t3\n"));
+    assert_eq!(kex(&dir, &["revs"]).1, format!("v1\t{SHA}\tlatest\n"));
     assert_eq!(
         kex(&dir, &["ls", "v1"]).1,
         "dir\t-\t-\tsrc/\ntext\t2\t11\tMakefile\n"
@@ -123,10 +128,15 @@ fn separates_no_match_usage_and_data_errors() {
         kex(&dir, &["verify"]).1,
         format!("v1\t{SHA}\t3/3 files\t38 bytes\t8 lines\n")
     );
-    let pack = dir.join("v1/source.pack");
+    let stat = kex(&dir, &["--json", "stat", "v1:src/raw"]).1;
+    let field = |name: &str| -> u64 {
+        let rest = stat.split_once(&format!("\"{name}\":")).unwrap().1;
+        rest[..rest.find([',', '}']).unwrap()].parse().unwrap()
+    };
+    let last = field("pack_offset") + field("pack_length") - 1;
+    let pack = dir.join(format!("pack/{}", last / CHUNK));
     let mut bytes = std::fs::read(&pack).unwrap();
-    let last = bytes.len() - 1;
-    bytes[last] ^= 0xff;
+    bytes[(last % CHUNK) as usize] ^= 0xff;
     std::fs::write(&pack, bytes).unwrap();
     let (code, out, _) = kex(&dir, &["verify", "v1"]);
     assert_eq!(code, 3);

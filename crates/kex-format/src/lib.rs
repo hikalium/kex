@@ -8,4 +8,5 @@ pub mod address;
 #[path = "../../kex-core/src/lib.rs"]
 pub mod checked;
 pub mod index;
+pub mod site;
 pub mod text;

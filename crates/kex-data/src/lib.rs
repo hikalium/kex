@@ -1,15 +1,20 @@
 //! The kex data layer: the same questions the browser asks, answered from
 //! the same published files, without any user interface.
 //!
-//! A [`Store`] hands out bytes by key and range. A [`Release`] is one pinned
-//! commit read through a store.
+//! A [`Store`] hands out bytes by key and range. A [`Site`] is the list of
+//! published commits read through a store, and a [`Release`] is one of
+//! them. [`Writer`] produces the files that the readers consume.
+//! `docs/format.md` describes the layout.
 
-use kex_format::index::{self, Entry, Index};
+use kex_format::checked;
+use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;
 use std::fmt;
-use std::fs::File;
+use std::fs::File as OsFile;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
+
+pub use kex_format::site::{Child, File};
 
 /// Why a query produced no data. Callers must keep "nothing matches" apart
 /// from "the data could not be read".
@@ -17,7 +22,7 @@ use std::path::PathBuf;
 pub enum Error {
     /// The release, path or line does not exist in the published data.
     NotFound(String),
-    /// The store failed or returned bytes that contradict the index.
+    /// The store failed or returned bytes that contradict the tables.
     Data(String),
 }
 
@@ -36,38 +41,34 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Where published files come from: a directory, an HTTP origin, a test.
 pub trait Store {
-    /// Names of the releases the store publishes, such as `v6.12`.
-    fn releases(&self) -> Result<Vec<String>>;
     /// The whole object stored under `key`.
     fn get(&self, key: &str) -> Result<Vec<u8>>;
     /// `len` bytes of the object stored under `key`, starting at `offset`.
-    fn range(&self, key: &str, offset: usize, len: usize) -> Result<Vec<u8>>;
+    fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
 }
 
-/// A site directory on disk, laid out as `make build` writes `target/site`.
+/// Where a [`Writer`] puts the files it produces.
+pub trait Sink {
+    /// Stores `bytes` under `key`, replacing what was there.
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<()>;
+}
+
+/// A data directory on disk, as `kex-build` writes it.
 pub struct Directory(pub PathBuf);
 
 impl Directory {
-    fn open(&self, key: &str) -> Result<File> {
+    fn path(&self, key: &str) -> Result<PathBuf> {
         if key.split('/').any(|c| matches!(c, "" | "." | "..")) {
             return Err(Error::Data(format!("unsafe key {key}")));
         }
-        File::open(self.0.join(key)).map_err(|e| Error::Data(format!("{key}: {e}")))
+        Ok(self.0.join(key))
+    }
+    fn open(&self, key: &str) -> Result<OsFile> {
+        OsFile::open(self.path(key)?).map_err(|e| Error::Data(format!("{key}: {e}")))
     }
 }
 
 impl Store for Directory {
-    fn releases(&self) -> Result<Vec<String>> {
-        let dir = std::fs::read_dir(&self.0)
-            .map_err(|e| Error::Data(format!("{}: {e}", self.0.display())))?;
-        let mut names: Vec<String> = dir
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.path().join("index.z").is_file())
-            .filter_map(|entry| entry.file_name().into_string().ok())
-            .collect();
-        names.sort();
-        Ok(names)
-    }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.open(key)?
@@ -75,182 +76,424 @@ impl Store for Directory {
             .map_err(|e| Error::Data(format!("{key}: {e}")))?;
         Ok(bytes)
     }
-    fn range(&self, key: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+    fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let mut file = self.open(key)?;
-        let mut bytes = vec![0; len];
-        file.seek(SeekFrom::Start(offset as u64))
+        let size = usize::try_from(len).map_err(|_| Error::Data(format!("{key}: {len} bytes")))?;
+        let mut bytes = vec![0; size];
+        file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut bytes))
             .map_err(|e| Error::Data(format!("{key} at {offset}+{len}: {e}")))?;
         Ok(bytes)
     }
 }
 
-fn inflate(bytes: &[u8], limit: usize, what: &str) -> Result<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)
-        .map_err(|e| Error::Data(format!("{what}: {e}")))
+impl Sink for Directory {
+    /// Writes to a temporary name first, so that a reader never sees half
+    /// of a file.
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        let path = self.path(key)?;
+        let fail = |e: std::io::Error| Error::Data(format!("{key}: {e}"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(fail)?;
+        }
+        let partial = path.with_extension("partial");
+        std::fs::write(&partial, bytes).map_err(fail)?;
+        std::fs::rename(&partial, &path).map_err(fail)
+    }
 }
 
-/// Largest decompressed index the reader accepts, in bytes.
-const MAX_INDEX: usize = 256 * 1024 * 1024;
+fn inflate(bytes: &[u8], size: u64, what: &str) -> Result<Vec<u8>> {
+    let limit = usize::try_from(size).map_err(|_| Error::Data(format!("{what}: {size} bytes")))?;
+    let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)
+        .map_err(|e| Error::Data(format!("{what}: {e}")))?;
+    if out.len() != limit {
+        return Err(Error::Data(format!(
+            "{what}: {} bytes, expected {size}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+/// The published commits of one data root.
+pub struct Site<'s> {
+    store: &'s dyn Store,
+    list: Releases,
+}
+
+impl<'s> Site<'s> {
+    /// Reads and checks the release list.
+    pub fn open(store: &'s dyn Store) -> Result<Self> {
+        let text = String::from_utf8(store.get(site::RELEASES)?)
+            .map_err(|_| Error::Data("release list is not UTF-8".into()))?;
+        let list = site::parse_releases(&text)
+            .ok_or_else(|| Error::Data("malformed release list".into()))?;
+        Ok(Self { store, list })
+    }
+
+    /// Every published commit, the latest of each name first.
+    pub fn releases(&self) -> &[site::Release] {
+        &self.list.rows
+    }
+
+    /// Bytes per chunk file.
+    pub fn chunk(&self) -> u64 {
+        self.list.chunk
+    }
+
+    /// The decompressed object at `at`, read chunk by chunk.
+    pub fn read(&self, at: Location, what: &str) -> Result<Vec<u8>> {
+        let mut packed = Vec::new();
+        let (mut offset, mut left) = (at.offset, at.packed);
+        while let Some(piece) = checked::first_piece(offset, left, self.list.chunk) {
+            let key = site::chunk_key(piece.chunk);
+            packed.extend(self.store.range(&key, piece.skip, piece.take)?);
+            offset += piece.take;
+            left -= piece.take;
+        }
+        inflate(&packed, at.size, what)
+    }
+
+    fn text(&self, at: Location, what: &str) -> Result<String> {
+        String::from_utf8(self.read(at, what)?)
+            .map_err(|_| Error::Data(format!("{what}: not UTF-8")))
+    }
+
+    /// Finds the commit that `rev` names: a release name (its latest
+    /// commit), a full commit ID, or a prefix of at least 7 hex digits that
+    /// matches one published commit.
+    pub fn release(&self, rev: &str) -> Result<Release<'_>> {
+        let rows = &self.list.rows;
+        let hex = rev.len() >= 7 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let row = match rows.iter().find(|r| r.name == rev) {
+            Some(row) => row,
+            None if hex => {
+                let mut found = rows.iter().filter(|r| r.commit.starts_with(rev));
+                match (found.next(), found.next()) {
+                    (Some(row), None) => row,
+                    (None, _) => return Err(Error::NotFound(format!("release {rev}"))),
+                    _ => return Err(Error::NotFound(format!("release {rev} is ambiguous"))),
+                }
+            }
+            None => return Err(Error::NotFound(format!("release {rev}"))),
+        };
+        let dirs = self.text(row.dirs, &format!("{}: directory table", row.name))?;
+        if site::parse_dirs(&dirs).is_none() {
+            return Err(Error::Data(format!(
+                "{}: malformed directory table",
+                row.name
+            )));
+        }
+        Ok(Release {
+            site: self,
+            name: row.name.clone(),
+            commit: row.commit.clone(),
+            dirs,
+        })
+    }
+}
 
 /// One published commit.
 pub struct Release<'s> {
-    store: &'s dyn Store,
-    /// The name the store publishes the release under, such as `v6.12`.
+    site: &'s Site<'s>,
+    /// The name the commit is published under, such as `v6.12`.
     pub name: String,
-    text: String,
+    commit: String,
+    dirs: String,
 }
 
-/// One row of a directory listing.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Child<'a> {
-    /// A directory, with its path ending in `/`.
-    Dir(&'a str),
-    File(Entry<'a>),
-}
-
-impl<'s> Release<'s> {
-    /// Opens the release called `name` and checks its index.
-    pub fn open(store: &'s dyn Store, name: &str) -> Result<Self> {
-        let packed = store.get(&format!("{name}/index.z"))?;
-        let text = String::from_utf8(inflate(&packed, MAX_INDEX, "index")?)
-            .map_err(|_| Error::Data(format!("{name}: index is not UTF-8")))?;
-        if index::parse(&text).is_none() {
-            return Err(Error::Data(format!("{name}: malformed index")));
-        }
-        Ok(Self {
-            store,
-            name: name.into(),
-            text,
-        })
-    }
-
-    /// Finds the release that `rev` names: a published name, the full commit
-    /// ID, or a prefix of at least 7 hex digits that matches one release.
-    pub fn resolve(store: &'s dyn Store, rev: &str) -> Result<Self> {
-        let names = store.releases()?;
-        if names.iter().any(|n| n == rev) {
-            return Self::open(store, rev);
-        }
-        let hex = rev.len() >= 7 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        let mut found = Vec::new();
-        if hex {
-            for name in &names {
-                let release = Self::open(store, name)?;
-                if release.commit().starts_with(rev) {
-                    found.push(release);
-                }
-            }
-        }
-        match found.len() {
-            1 => Ok(found.pop().unwrap()),
-            0 => Err(Error::NotFound(format!("release {rev}"))),
-            _ => Err(Error::NotFound(format!("release {rev} is ambiguous"))),
-        }
-    }
-
-    /// The parsed index. Cheap enough to call per query: one pass over text.
-    pub fn index(&self) -> Index<'_> {
-        index::parse(&self.text).expect("validated in open")
-    }
-
+impl Release<'_> {
     /// The 40-digit commit ID.
     pub fn commit(&self) -> &str {
-        self.text.lines().next().expect("validated in open")
+        &self.commit
     }
 
-    /// The index row for an exact path.
-    pub fn stat(&self, path: &str) -> Result<Entry<'_>> {
-        self.index()
-            .entries
+    fn dirs(&self) -> Vec<(&str, Location)> {
+        site::parse_dirs(&self.dirs).expect("validated in Site::release")
+    }
+
+    fn listing(&self, dir: &str, at: Location) -> Result<Vec<Child>> {
+        let what = format!("{}:{dir}/", self.name);
+        let text = self.site.text(at, &what)?;
+        site::parse_listing(dir, &text)
+            .ok_or_else(|| Error::Data(format!("{what}: malformed listing")))
+    }
+
+    /// The immediate children of `dir` (`""` for the root; a trailing slash
+    /// is ignored), directories first, each group sorted by name.
+    pub fn list(&self, dir: &str) -> Result<Vec<Child>> {
+        let dir = dir.trim_end_matches('/');
+        let dirs = self.dirs();
+        let at = dirs
+            .binary_search_by(|row| row.0.cmp(dir))
+            .map(|i| dirs[i].1)
+            .map_err(|_| Error::NotFound(format!("{}:{dir}", self.name)))?;
+        let mut children = self.listing(dir, at)?;
+        children.sort_by_key(|c| matches!(c, Child::File(_)));
+        Ok(children)
+    }
+
+    /// The listing row for an exact file path.
+    pub fn stat(&self, path: &str) -> Result<File> {
+        let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
+        let missing = || Error::NotFound(format!("{}:{path}", self.name));
+        let dirs = self.dirs();
+        let at = dirs
+            .binary_search_by(|row| row.0.cmp(dir))
+            .map(|i| dirs[i].1)
+            .map_err(|_| missing())?;
+        self.listing(dir, at)?
             .into_iter()
-            .find(|e| e.path == path)
-            .ok_or_else(|| Error::NotFound(format!("{}:{path}", self.name)))
+            .find_map(|c| match c {
+                Child::File(f) if f.path == path => Some(f),
+                _ => None,
+            })
+            .ok_or_else(missing)
     }
 
-    /// The immediate children of `dir` (`""` for the root, otherwise a path
-    /// without a trailing slash), directories first, each group in index order.
-    pub fn list(&self, dir: &str) -> Result<Vec<Child<'_>>> {
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", dir.trim_end_matches('/'))
+    /// Every file at or below `dir`, directory by directory in path order.
+    pub fn walk(&self, dir: &str) -> Result<Vec<File>> {
+        let dir = dir.trim_end_matches('/');
+        let below = |path: &str| {
+            dir.is_empty()
+                || path == dir
+                || path
+                    .strip_prefix(dir)
+                    .is_some_and(|rest| rest.starts_with('/'))
         };
-        let text = &self.text;
-        let mut dirs: Vec<&str> = Vec::new();
         let mut files = Vec::new();
-        for e in index::parse(text).expect("validated in open").entries {
-            let Some(rest) = e.path.strip_prefix(prefix.as_str()) else {
-                continue;
-            };
-            match rest.find('/') {
-                Some(slash) => {
-                    let sub = &e.path[..prefix.len() + slash + 1];
-                    if dirs.last() != Some(&sub) && !dirs.contains(&sub) {
-                        dirs.push(sub);
+        let mut found = false;
+        for (path, at) in self.dirs() {
+            if below(path) {
+                found = true;
+                for child in self.listing(path, at)? {
+                    if let Child::File(f) = child {
+                        files.push(f);
                     }
                 }
-                None => files.push(Child::File(e)),
             }
         }
-        if dirs.is_empty() && files.is_empty() {
+        if !found {
             return Err(Error::NotFound(format!("{}:{dir}", self.name)));
         }
-        let mut out: Vec<Child> = dirs.into_iter().map(Child::Dir).collect();
-        out.append(&mut files);
-        Ok(out)
-    }
-
-    /// Every file at or below `dir`, in index order.
-    pub fn walk(&self, dir: &str) -> Result<Vec<Entry<'_>>> {
-        let prefix = if dir.is_empty() {
-            String::new()
-        } else {
-            format!("{}/", dir.trim_end_matches('/'))
-        };
-        let found: Vec<_> = self
-            .index()
-            .entries
-            .into_iter()
-            .filter(|e| e.path.starts_with(prefix.as_str()))
-            .collect();
-        if found.is_empty() {
-            return Err(Error::NotFound(format!("{}:{dir}", self.name)));
-        }
-        Ok(found)
+        Ok(files)
     }
 
     /// The file's bytes exactly as Git stores them.
-    pub fn bytes(&self, entry: &Entry<'_>) -> Result<Vec<u8>> {
-        let key = format!("{}/source.pack", self.name);
-        let packed = self.store.range(&key, entry.offset, entry.packed)?;
-        let bytes = inflate(&packed, entry.size, entry.path)?;
-        if bytes.len() != entry.size {
-            return Err(Error::Data(format!(
-                "{}: {} bytes, index says {}",
-                entry.path,
-                bytes.len(),
-                entry.size
-            )));
-        }
-        Ok(bytes)
+    pub fn bytes(&self, file: &File) -> Result<Vec<u8>> {
+        self.site.read(file.at, &file.path)
     }
 
     /// The file as lines, decoded the way the browser shows it.
-    pub fn text(&self, entry: &Entry<'_>) -> Result<Text> {
-        let text = Text::decode(entry.kind, self.bytes(entry)?)
-            .ok_or_else(|| Error::Data(format!("{}: not valid {}", entry.path, entry.kind)))?;
-        if text.len() != entry.lines {
+    pub fn text(&self, file: &File) -> Result<Text> {
+        let text = Text::decode(file.kind, self.bytes(file)?)
+            .ok_or_else(|| Error::Data(format!("{}: not valid {}", file.path, file.kind)))?;
+        if text.len() as u64 != file.lines {
             return Err(Error::Data(format!(
-                "{}: {} lines, index says {}",
-                entry.path,
+                "{}: {} lines, listing says {}",
+                file.path,
                 text.len(),
-                entry.lines
+                file.lines
             )));
         }
         Ok(text)
     }
 }
+
+/// One file of a tree handed to [`Writer::release`].
+#[derive(Clone, Debug)]
+pub struct Entry {
+    /// Path from the root of the tree.
+    pub path: String,
+    /// Where [`Writer::append`] put the file's bytes.
+    pub at: Location,
+    pub lines: u64,
+    pub kind: &'static str,
+}
+
+/// Appends objects to the pack and publishes trees that refer to them.
+///
+/// The pack only grows. Chunks that are full are written at once; the last,
+/// shorter chunk is written by [`Writer::finish`], and a later build starts
+/// in a new chunk, so a chunk file never changes after it is published.
+pub struct Writer<S: Sink> {
+    sink: S,
+    list: Releases,
+    /// Offset of the next byte to append.
+    end: u64,
+    /// The bytes of the chunk that is not full yet.
+    tail: Vec<u8>,
+}
+
+impl<S: Sink> Writer<S> {
+    /// Starts an empty pack cut into chunks of `chunk` bytes.
+    pub fn create(sink: S, chunk: u64) -> Result<Self> {
+        Self::resume(
+            sink,
+            Releases {
+                chunk,
+                rows: Vec::new(),
+            },
+            0,
+        )
+    }
+
+    /// Continues a pack whose last byte is just before `end`.
+    pub fn resume(sink: S, list: Releases, end: u64) -> Result<Self> {
+        let end = checked::sealed_end(end, list.chunk)
+            .filter(|_| usize::try_from(list.chunk).is_ok())
+            .ok_or_else(|| {
+                Error::Data(format!(
+                    "cannot continue at {end} with chunks of {}",
+                    list.chunk
+                ))
+            })?;
+        Ok(Self {
+            sink,
+            list,
+            end,
+            tail: Vec::new(),
+        })
+    }
+
+    /// The commits published so far.
+    pub fn releases(&self) -> &[site::Release] {
+        &self.list.rows
+    }
+
+    /// Offset of the next byte to append.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Compresses `bytes`, appends them to the pack and says where they are.
+    pub fn append(&mut self, bytes: &[u8]) -> Result<Location> {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
+        let at = Location {
+            offset: self.end,
+            packed: packed.len() as u64,
+            size: bytes.len() as u64,
+        };
+        let end = checked::location_end(at.offset, at.packed, at.size, 1).ok_or_else(|| {
+            Error::Data(format!("cannot store an object of {} bytes", bytes.len()))
+        })?;
+        if inflate(&packed, at.size, "compressed object")? != bytes {
+            return Err(Error::Data("compression did not round-trip".into()));
+        }
+        self.tail.extend(packed);
+        self.end = end;
+        let chunk = self.list.chunk as usize;
+        while self.tail.len() >= chunk {
+            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
+            self.sink
+                .put(&site::chunk_key(number), &self.tail[..chunk])?;
+            self.tail.drain(..chunk);
+        }
+        Ok(at)
+    }
+
+    /// Publishes a tree as the latest commit of `name`: writes its listings
+    /// and directory table, and puts it first in the release list. `extra`
+    /// names further objects of the commit that were appended before, such
+    /// as search indexes, by tag.
+    pub fn release(
+        &mut self,
+        name: &str,
+        commit: &str,
+        files: &[Entry],
+        extra: &[(&str, Location)],
+    ) -> Result<()> {
+        if self.list.rows.iter().any(|r| r.commit == commit) {
+            return Err(Error::Data(format!("{commit} is already published")));
+        }
+        let mut listings =
+            std::collections::BTreeMap::<&str, std::collections::BTreeMap<&str, String>>::new();
+        listings.entry("").or_default();
+        for file in files {
+            let (dir, base) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+            let row = site::format_file(base, file.at, file.lines, file.kind);
+            if listings.entry(dir).or_default().insert(base, row).is_some() {
+                return Err(Error::Data(format!("{} appears twice", file.path)));
+            }
+            let mut child = dir;
+            while !child.is_empty() {
+                let (parent, base) = child.rsplit_once('/').unwrap_or(("", child));
+                let row = site::format_subdir(base);
+                if listings
+                    .entry(parent)
+                    .or_default()
+                    .insert(base, row)
+                    .is_some()
+                {
+                    break;
+                }
+                child = parent;
+            }
+        }
+        let mut table = String::new();
+        for (dir, rows) in &listings {
+            let text: String = rows.values().map(String::as_str).collect();
+            if site::parse_listing(dir, &text).is_none() {
+                return Err(Error::Data(format!("{name}:{dir}/ cannot be published")));
+            }
+            let at = self.append(text.as_bytes())?;
+            table.push_str(&site::format_dir(dir, at));
+        }
+        if site::parse_dirs(&table).is_none() {
+            return Err(Error::Data(format!(
+                "{name}: directory table cannot be published"
+            )));
+        }
+        let dirs = self.append(table.as_bytes())?;
+        let row = site::Release {
+            name: name.into(),
+            commit: commit.into(),
+            dirs,
+            extra: extra
+                .iter()
+                .map(|(tag, at)| (tag.to_string(), *at))
+                .collect(),
+        };
+        self.list.rows.insert(0, row);
+        if site::parse_releases(&site::format_releases(&self.list)).is_none() {
+            return Err(Error::Data(format!(
+                "{name} at {commit} cannot be published"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Writes the chunk that is not full yet and moves on to the next
+    /// chunk, so that everything appended so far is stored.
+    pub fn flush(&mut self) -> Result<()> {
+        if !self.tail.is_empty() {
+            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
+            self.sink.put(&site::chunk_key(number), &self.tail)?;
+            self.tail.clear();
+            self.end = checked::sealed_end(self.end, self.list.chunk)
+                .ok_or_else(|| Error::Data("the pack is full".into()))?;
+        }
+        Ok(())
+    }
+
+    /// The sink, for files that belong beside the pack.
+    pub fn sink(&mut self) -> &mut S {
+        &mut self.sink
+    }
+
+    /// Stores everything appended and then writes the release list. Until
+    /// the list is written, readers see the previous state.
+    pub fn finish(mut self) -> Result<S> {
+        self.flush()?;
+        self.sink
+            .put(site::RELEASES, site::format_releases(&self.list).as_bytes())?;
+        Ok(self.sink)
+    }
+}
+
+/// A file for [`Memory::publish`]: path, whether it is a symbolic link, and
+/// its bytes.
+pub type Sample<'a> = (&'a str, bool, &'a [u8]);
 
 /// An in-memory store for tests and examples.
 #[derive(Default)]
@@ -259,47 +502,59 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Publishes `files` (path, kind, bytes) as release `name` at `commit`.
-    pub fn publish(&mut self, name: &str, commit: &str, files: &[(&str, &str, &[u8])]) {
-        let mut index = format!("{commit}\n");
-        let mut pack = Vec::new();
-        for (path, kind, bytes) in files {
-            let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
-            let lines = Text::decode(kind, bytes.to_vec()).map_or(1, |t| t.len());
-            index.push_str(&format!(
-                "{path}\t{} {} {} {lines} {kind}\n",
-                pack.len(),
-                packed.len(),
-                bytes.len()
-            ));
-            pack.extend(packed);
+    /// A store holding `releases` (name, commit, files as path, link flag
+    /// and bytes), written with chunks of `chunk` bytes. Equal bytes are
+    /// stored once.
+    pub fn publish(chunk: u64, releases: &[(&str, &str, &[Sample])]) -> Self {
+        let mut writer = Writer::create(Memory::default(), chunk).expect("valid chunk size");
+        let mut stored = std::collections::BTreeMap::<&[u8], Location>::new();
+        for (name, commit, files) in releases {
+            let mut entries = Vec::new();
+            for (path, link, bytes) in *files {
+                let at = match stored.get(bytes) {
+                    Some(at) => *at,
+                    None => {
+                        let at = writer.append(bytes).expect("append");
+                        stored.insert(bytes, at);
+                        at
+                    }
+                };
+                let (kind, lines) = kex_format::text::classify(bytes, *link);
+                entries.push(Entry {
+                    path: path.to_string(),
+                    at,
+                    lines,
+                    kind,
+                });
+            }
+            writer
+                .release(name, commit, &entries, &[])
+                .expect("release");
         }
-        let packed_index = miniz_oxide::deflate::compress_to_vec_zlib(index.as_bytes(), 6);
-        self.objects.insert(format!("{name}/index.z"), packed_index);
-        self.objects.insert(format!("{name}/source.pack"), pack);
+        writer.finish().expect("finish")
+    }
+}
+
+impl Sink for Memory {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.objects.insert(key.into(), bytes.to_vec());
+        Ok(())
     }
 }
 
 impl Store for Memory {
-    fn releases(&self) -> Result<Vec<String>> {
-        Ok(self
-            .objects
-            .keys()
-            .filter_map(|k| k.strip_suffix("/index.z"))
-            .map(String::from)
-            .collect())
-    }
     fn get(&self, key: &str) -> Result<Vec<u8>> {
         self.objects
             .get(key)
             .cloned()
             .ok_or_else(|| Error::Data(format!("{key}: missing")))
     }
-    fn range(&self, key: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+    fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let object = self.get(key)?;
-        offset
-            .checked_add(len)
-            .and_then(|end| object.get(offset..end))
+        usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(len).ok())
+            .and_then(|(offset, len)| object.get(offset..offset.checked_add(len)?))
             .map(<[u8]>::to_vec)
             .ok_or_else(|| Error::Data(format!("{key} at {offset}+{len}: out of range")))
     }
@@ -311,33 +566,47 @@ mod tests {
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "aaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+    type Files = &'static [(&'static str, bool, &'static [u8])];
+    const V1: Files = &[
+        ("Makefile", false, b"all:\n\ttrue\n"),
+        ("a/b/c.c", false, b"int x;\nint y;"),
+        ("a/d.bin", false, &[0, 1, 2]),
+        ("a/empty", false, b""),
+        ("a-b", false, b"sorts between a and a/b\n"),
+        ("z", true, b"a/d.bin"),
+    ];
+
+    /// Chunks of 16 bytes, so that most objects span several chunk files.
     fn store() -> Memory {
-        let mut m = Memory::default();
-        m.publish(
-            "v1",
-            A,
+        Memory::publish(
+            16,
             &[
-                ("Makefile", "text", b"all:\n\ttrue\n"),
-                ("a/b/c.c", "text", b"int x;\nint y;"),
-                ("a/d.bin", "hex", &[0, 1, 2]),
-                ("a/empty", "empty", b""),
-                ("z", "link", b"a/d.bin"),
+                ("v1", A, V1),
+                ("v2", B, &[("only", false, b"1\n")]),
+                ("v1", C, &V1[..2]),
             ],
-        );
-        m.publish("v2", B, &[("only", "text", b"1\n")]);
-        m
+        )
     }
 
     #[test]
     fn resolves_names_and_unique_commit_prefixes() {
         let m = store();
-        assert_eq!(Release::resolve(&m, "v1").unwrap().commit(), A);
-        assert_eq!(Release::resolve(&m, B).unwrap().name, "v2");
-        assert_eq!(Release::resolve(&m, "aaaaaaab").unwrap().name, "v2");
-        for rev in ["aaaaaaa", "aaaaaa", "v3", "cccccccc", ""] {
+        let site = Site::open(&m).unwrap();
+        let names: Vec<_> = site
+            .releases()
+            .iter()
+            .map(|r| (r.name.as_str(), r.commit.as_str()))
+            .collect();
+        assert_eq!(names, [("v1", C), ("v2", B), ("v1", A)]);
+        assert_eq!(site.release("v1").unwrap().commit(), C);
+        assert_eq!(site.release(A).unwrap().name, "v1");
+        assert_eq!(site.release(B).unwrap().name, "v2");
+        assert_eq!(site.release("aaaaaaab").unwrap().name, "v2");
+        for rev in ["aaaaaaa", "aaaaaa", "v3", "dddddddd", ""] {
             assert!(
-                matches!(Release::resolve(&m, rev), Err(Error::NotFound(_))),
+                matches!(site.release(rev), Err(Error::NotFound(_))),
                 "{rev}"
             );
         }
@@ -346,26 +615,49 @@ mod tests {
     #[test]
     fn lists_directories_before_files_and_walks_subtrees() {
         let m = store();
-        let r = Release::resolve(&m, "v1").unwrap();
-        let root = r.list("").unwrap();
-        assert_eq!(root[0], Child::Dir("a/"));
-        assert!(matches!(root[1], Child::File(e) if e.path == "Makefile"));
-        assert!(matches!(root[2], Child::File(e) if e.path == "z"));
-        let a = r.list("a/").unwrap();
-        assert_eq!(a[0], Child::Dir("a/b/"));
-        assert_eq!(a.len(), 3);
-        assert_eq!(r.walk("a").unwrap().len(), 3);
-        assert_eq!(r.walk("").unwrap().len(), 5);
-        assert!(matches!(r.list("a/b/c.c"), Err(Error::NotFound(_))));
-        assert!(matches!(r.list("missing"), Err(Error::NotFound(_))));
+        let site = Site::open(&m).unwrap();
+        let r = site.release(A).unwrap();
+        let names = |children: Vec<Child>| -> Vec<String> {
+            children
+                .into_iter()
+                .map(|c| match c {
+                    Child::Dir(path) => format!("{path}/"),
+                    Child::File(f) => f.path,
+                })
+                .collect()
+        };
+        assert_eq!(names(r.list("").unwrap()), ["a/", "Makefile", "a-b", "z"]);
+        assert_eq!(names(r.list("a/").unwrap()), ["a/b/", "a/d.bin", "a/empty"]);
+        assert_eq!(names(r.list("a/b").unwrap()), ["a/b/c.c"]);
+        let paths = |files: Vec<File>| files.into_iter().map(|f| f.path).collect::<Vec<_>>();
+        assert_eq!(
+            paths(r.walk("a").unwrap()),
+            ["a/d.bin", "a/empty", "a/b/c.c"]
+        );
+        assert_eq!(r.walk("").unwrap().len(), 6);
+        assert_eq!(site.release("v1").unwrap().walk("").unwrap().len(), 2);
+        for missing in ["a/b/c.c", "missing", "a-", "a/b/c"] {
+            assert!(
+                matches!(r.list(missing), Err(Error::NotFound(_))),
+                "{missing}"
+            );
+            assert!(
+                matches!(r.walk(missing), Err(Error::NotFound(_))),
+                "{missing}"
+            );
+        }
     }
 
     #[test]
     fn reads_bytes_and_lines_for_every_kind() {
         let m = store();
-        let r = Release::resolve(&m, "v1").unwrap();
+        let site = Site::open(&m).unwrap();
+        let r = site.release(A).unwrap();
+        for (path, _, bytes) in V1 {
+            assert_eq!(r.bytes(&r.stat(path).unwrap()).unwrap(), *bytes, "{path}");
+        }
         let c = r.stat("a/b/c.c").unwrap();
-        assert_eq!(r.bytes(&c).unwrap(), b"int x;\nint y;");
+        assert_eq!((c.kind, c.lines, c.at.size), ("text", 2, 13));
         assert_eq!(r.text(&c).unwrap().line(2), "int y;");
         assert_eq!(
             r.text(&r.stat("a/d.bin").unwrap()).unwrap().line(1),
@@ -375,28 +667,88 @@ mod tests {
             r.text(&r.stat("a/empty").unwrap()).unwrap().line(1),
             "Empty file"
         );
+        assert_eq!(r.stat("z").unwrap().kind, "link");
+        for missing in ["a/b", "a", "nope", "a/b/c.c/d", ""] {
+            assert!(
+                matches!(r.stat(missing), Err(Error::NotFound(_))),
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn stores_equal_files_once_and_never_rewrites_a_chunk() {
+        let m = store();
+        let site = Site::open(&m).unwrap();
+        let (old, new) = (site.release(A).unwrap(), site.release(C).unwrap());
+        assert_eq!(
+            old.stat("Makefile").unwrap().at,
+            new.stat("Makefile").unwrap().at
+        );
+
+        let first = Memory::publish(16, &[("v1", A, V1)]);
+        let list =
+            site::parse_releases(std::str::from_utf8(&first.objects["releases"]).unwrap()).unwrap();
+        let end = list.rows[0].dirs.offset + list.rows[0].dirs.packed;
+        let before = first.objects.clone();
+        let mut writer = Writer::resume(first, list, end).unwrap();
+        assert_eq!(writer.end() % 16, 0);
+        let at = writer.append(b"new file\n").unwrap();
+        let entry = Entry {
+            path: "new".into(),
+            at,
+            lines: 1,
+            kind: "text",
+        };
+        let index = writer.append(b"new\n").unwrap();
+        writer
+            .release("v1", B, &[entry], &[("paths.0", index)])
+            .unwrap();
+        let second = writer.finish().unwrap();
+        for (key, bytes) in before.iter().filter(|(key, _)| *key != "releases") {
+            assert_eq!(&second.objects[key], bytes, "{key}");
+        }
+        let site = Site::open(&second).unwrap();
+        let r = site.release("v1").unwrap();
+        assert_eq!(r.bytes(&r.stat("new").unwrap()).unwrap(), b"new file\n");
+        let (tag, at) = &site.releases()[0].extra[0];
+        assert_eq!(
+            (tag.as_str(), site.read(*at, tag).unwrap()),
+            ("paths.0", b"new\n".to_vec())
+        );
+        assert!(site.releases()[1].extra.is_empty());
+        let r = site.release(A).unwrap();
         assert_eq!(r.bytes(&r.stat("z").unwrap()).unwrap(), b"a/d.bin");
-        assert!(matches!(r.stat("a/b"), Err(Error::NotFound(_))));
     }
 
     #[test]
     fn reports_damaged_data_as_data_errors() {
         let mut m = store();
-        let pack = m.objects.get_mut("v1/source.pack").unwrap();
-        pack.truncate(pack.len() - 4);
-        let r = Release::resolve(&m, "v1").unwrap();
+        assert!(Site::open(&Memory::default()).is_err());
+        let last = m
+            .objects
+            .keys()
+            .filter(|k| k.starts_with("pack/"))
+            .max_by_key(|k| k[5..].parse::<u64>().unwrap())
+            .unwrap()
+            .clone();
+        let saved = m.objects.remove(&last).unwrap();
         assert!(matches!(
-            r.bytes(&r.stat("z").unwrap()),
+            Site::open(&m).unwrap().release("v1"),
             Err(Error::Data(_))
         ));
-        m.objects.insert("v2/index.z".into(), vec![1, 2, 3]);
-        assert!(matches!(Release::open(&m, "v2"), Err(Error::Data(_))));
-        let mut wrong = Memory::default();
-        wrong.publish("v1", A, &[("f", "text", b"one\ntwo\n")]);
-        let index = format!("{A}\nf\t0 16 8 5 text\n");
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(index.as_bytes(), 6);
-        wrong.objects.insert("v1/index.z".into(), packed);
-        let r = Release::open(&wrong, "v1").unwrap();
-        assert!(matches!(r.text(&r.stat("f").unwrap()), Err(Error::Data(_))));
+        m.objects.insert(last, saved);
+        {
+            let site = Site::open(&m).unwrap();
+            let r = site.release(A).unwrap();
+            let mut z = r.stat("z").unwrap();
+            z.at.size += 1;
+            assert!(matches!(r.bytes(&z), Err(Error::Data(_))));
+            let mut c = r.stat("a/b/c.c").unwrap();
+            c.lines = 5;
+            assert!(matches!(r.text(&c), Err(Error::Data(_))));
+        }
+        m.objects.insert("releases".into(), b"kex 3 16\n".to_vec());
+        assert!(matches!(Site::open(&m), Err(Error::Data(_))));
     }
 }

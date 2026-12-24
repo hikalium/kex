@@ -12,3 +12,4 @@ path = "src/main.rs"
 [dependencies]
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
