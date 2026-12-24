@@ -45,6 +45,61 @@ pub enum View<'a> {
     /// No indexed commit changed the file.
     Empty,
     Log(&'a Shard, &'a PathLog),
+    /// The commits of a stable series and then those of the releases it
+    /// continues, newest index first. The number is how many are listed.
+    Joined(Vec<(&'a Shard, &'a PathLog)>, usize),
+}
+
+impl<'a> View<'a> {
+    /// One view of a file from the views of the indexes that continue each
+    /// other, newest first. An index that has nothing for the file is
+    /// passed over. While an older index is still to be fetched, the
+    /// commits of the newer ones are shown. `limit` is how many commits a
+    /// file lists.
+    pub fn join(views: Vec<View<'a>>, limit: usize) -> View<'a> {
+        if matches!(views.first(), None | Some(View::Unindexed)) {
+            return View::Unindexed;
+        }
+        let mut logs = Vec::new();
+        for view in views {
+            match view {
+                View::Log(shard, log) => logs.push((shard, log)),
+                View::Joined(more, _) => logs.extend(more),
+                View::Loading if logs.is_empty() => return View::Loading,
+                View::Loading => break,
+                View::Unindexed | View::Empty => {}
+            }
+        }
+        match logs.len() {
+            0 => View::Empty,
+            1 => View::Log(logs[0].0, logs[0].1),
+            _ => View::Joined(logs, limit),
+        }
+    }
+
+    /// The commits to list, newest first, and how many changed the file.
+    fn commits(&self) -> Option<(Vec<&'a Commit>, usize)> {
+        let (logs, limit) = match self {
+            View::Log(shard, log) => (vec![(*shard, *log)], usize::MAX),
+            View::Joined(logs, limit) => (logs.clone(), *limit),
+            _ => return None,
+        };
+        let total = logs.iter().map(|(_, log)| log.total).sum();
+        let listed = logs
+            .iter()
+            .flat_map(|(shard, log)| log.commits.iter().map(|&at| &shard.commits[at]));
+        Some((listed.take(limit).collect(), total))
+    }
+
+    /// The commit `id` when a fetched shard of the file holds it.
+    pub fn commit(&self, id: &str) -> Option<&'a Commit> {
+        let find = |shard: &'a Shard| shard.commits.iter().find(|c| c.id == id);
+        match self {
+            View::Log(shard, _) => find(shard),
+            View::Joined(logs, _) => logs.iter().find_map(|(shard, _)| find(shard)),
+            _ => None,
+        }
+    }
 }
 
 impl History {
@@ -69,6 +124,17 @@ impl History {
             self.root = None;
         }
         self.root.is_some()
+    }
+
+    /// The commit whose index continues this one: the release a stable
+    /// series was branched from.
+    pub fn base(&self) -> Option<&str> {
+        self.root.as_ref()?.base.as_deref()
+    }
+
+    /// How many commits the index lists for a file.
+    pub fn per_path(&self) -> usize {
+        self.root.as_ref().map_or(0, |r| r.per_path)
     }
 
     /// The offset in the pack of the published data that the byte ranges
@@ -172,9 +238,10 @@ pub(crate) fn entry(html: &mut String, c: &Commit, tail: &str) {
 
 /// The Mailing list panel for the file at `loc`.
 pub fn section(t: &Tree, loc: Location, view: &View) -> String {
-    let count = match view {
-        View::Log(_, log) => format!("<span class='count'>{}</span>", log.total),
-        View::Empty => "<span class='count'>0</span>".into(),
+    let listed = view.commits();
+    let count = match (&listed, view) {
+        (Some((_, total)), _) => format!("<span class='count'>{total}</span>"),
+        (None, View::Empty) => "<span class='count'>0</span>".into(),
         _ => String::new(),
     };
     let mut html = format!(
@@ -186,26 +253,27 @@ pub fn section(t: &Tree, loc: Location, view: &View) -> String {
         View::Unindexed => {}
         View::Loading => html.push_str("<p class='status' aria-busy='true'>Loading commits…</p>"),
         View::Empty => html.push_str("<p class='status'>No indexed commit changed this file.</p>"),
-        View::Log(shard, log) => {
-            for (n, &at) in log.commits.iter().enumerate() {
+        View::Log(..) | View::Joined(..) => {
+            let (commits, total) = listed.unwrap();
+            for (n, c) in commits.iter().enumerate() {
                 if n == SHOWN {
                     write!(
                         html,
                         "<details class='more'><summary>{} more commits</summary>",
-                        log.commits.len() - SHOWN
+                        commits.len() - SHOWN
                     )
                     .unwrap();
                 }
-                entry(&mut html, &shard.commits[at], "");
+                entry(&mut html, c, "");
             }
-            if log.commits.len() > SHOWN {
+            if commits.len() > SHOWN {
                 html.push_str("</details>");
             }
-            if log.total > log.commits.len() {
+            if total > commits.len() {
                 write!(
                     html,
                     "<p class='status'>{} older commits are not listed.</p>",
-                    log.total - log.commits.len()
+                    total - commits.len()
                 )
                 .unwrap();
             }
@@ -234,6 +302,14 @@ pub enum Step {
     /// These bytes of the pack.
     Fetch(Span),
     Done,
+}
+
+impl Lookup {
+    /// Adds what the same lookup found in the index that this one
+    /// continues, after the commits found here.
+    pub fn then(&mut self, newer: Lookup) {
+        self.found.extend(newer.found);
+    }
 }
 
 impl History {
@@ -393,18 +469,18 @@ pub fn results(t: &Tree, lookup: &Lookup) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kex_history::build::{Options, build};
     use kex_history::index::{Kind, Ref, Touch};
 
     const SHA: &str = "id";
 
-    fn id(n: u8) -> String {
+    pub(crate) fn id(n: u8) -> String {
         format!("{n:02x}").repeat(20)
     }
 
-    fn commit(n: u8, mails: &[&str], paths: &[&str]) -> Commit {
+    pub(crate) fn commit(n: u8, mails: &[&str], paths: &[&str]) -> Commit {
         Commit {
             id: id(n),
             time: 1_694_190_170,
@@ -430,10 +506,19 @@ mod tests {
 
     /// An uncompressed index: the pack is the shard texts end to end.
     fn index(commits: Vec<Commit>) -> (Vec<u8>, String) {
-        let release = "ab".repeat(20);
+        index_of(&"ab".repeat(20), None, commits)
+    }
+
+    /// The same for the release `release`, whose index continues in the
+    /// index of `base`.
+    pub(crate) fn index_of(
+        release: &str,
+        base: Option<&str>,
+        commits: Vec<Commit>,
+    ) -> (Vec<u8>, String) {
         let built = build(commits, &|_| true, Options::default()).unwrap();
         let lens: Vec<usize> = built.texts().iter().map(|t| t.len()).collect();
-        let root = built.root(&release, None, 200, &lens).unwrap();
+        let root = built.root(release, base, 200, &lens).unwrap();
         (root.write().unwrap().into_bytes(), built.texts().concat())
     }
 

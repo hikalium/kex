@@ -16,7 +16,7 @@ struct Explorer {
     histories: Vec<mail::History>,
     /// The line index of each tree, as far as it has been fetched.
     line_indexes: Vec<lines::Lines>,
-    lookup: Option<mail::Lookup>,
+    lookup: Option<Search>,
     /// The definition index, as far as it has been fetched.
     defs: defs::Index,
     document: Option<Document>,
@@ -24,6 +24,18 @@ struct Explorer {
     input: String,
     output: String,
     current: Option<Location>,
+}
+/// A commit or mail lookup from the search box, through the history index
+/// of the shown commit and the indexes that continue it.
+struct Search {
+    query: String,
+    /// The trees whose indexes are searched, in order.
+    chain: Vec<usize>,
+    /// The tree of `chain` that is searched now.
+    stage: usize,
+    lookup: mail::Lookup,
+    /// The finished lookups of the earlier stages.
+    newer: Vec<mail::Lookup>,
 }
 impl Explorer {
     fn new() -> Self {
@@ -46,6 +58,62 @@ impl Explorer {
             output: String::new(),
             current: None,
         }
+    }
+    /// The tree whose history index continues the one of tree `at`: the
+    /// release a stable series was branched from, when it is published with
+    /// an index of its own.
+    fn base(&self, at: usize) -> Option<usize> {
+        let base = self.at(self.histories[at].base()?)?;
+        let catalog = self.trees[base].catalog.as_ref()?;
+        catalog.object("history").map(|_| base)
+    }
+    /// Tree `at` and the trees whose history indexes continue its index,
+    /// newest first.
+    fn chain(&self, at: usize) -> Vec<usize> {
+        let mut chain = vec![at];
+        while let Some(base) = self.base(chain[chain.len() - 1])
+            && chain.len() < CHAIN
+            && !chain.contains(&base)
+        {
+            chain.push(base);
+        }
+        chain
+    }
+    /// What the history indexes hold for `path` in tree `at`.
+    fn view(&self, at: usize, path: &str) -> mail::View<'_> {
+        let views = self
+            .chain(at)
+            .into_iter()
+            .map(|i| self.histories[i].view(path));
+        mail::View::join(views.collect(), self.histories[at].per_path())
+    }
+    /// Moves the lookup from the search box forward: the bytes to fetch
+    /// next, `html` when every index has been searched, or nothing.
+    fn pump(&mut self) -> String {
+        let Some(mut search) = self.lookup.take() else {
+            return String::new();
+        };
+        let answer = loop {
+            let at = search.chain[search.stage];
+            if let mail::Step::Fetch(span) = self.histories[at].step(&mut search.lookup) {
+                break self.place(at, mail::step_text(mail::Step::Fetch(span)));
+            }
+            // This index is done: go on in the one that continues it.
+            let next = search.chain.get(search.stage + 1);
+            let Some(lookup) = next.and_then(|&at| self.histories[at].lookup(&search.query)) else {
+                // The oldest index comes first in the result.
+                while let Some(newer) = search.newer.pop() {
+                    search.lookup.then(newer);
+                }
+                break "html".into();
+            };
+            search
+                .newer
+                .push(std::mem::replace(&mut search.lookup, lookup));
+            search.stage += 1;
+        };
+        self.lookup = Some(search);
+        answer
     }
     /// A byte range of the history index of tree `at`, as the browser is
     /// to fetch it: unchanged for an index with a pack of its own, and
@@ -303,6 +371,12 @@ impl Explorer {
             let ok = self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
             return if ok { "ready".into() } else { String::new() };
         }
+        if action == 29 {
+            // The commit whose history index continues the index of the
+            // version in the input, for the browser to install as well.
+            let base = self.named(&input).and_then(|at| self.base(at));
+            return base.map(|at| self.trees[at].sha.into()).unwrap_or_default();
+        }
         if (21..=23).contains(&action) {
             // The Mailing list panel of the selection in the input: 21 says
             // which bytes of the history pack it still needs, 22 takes
@@ -311,13 +385,21 @@ impl Explorer {
                 return String::new();
             };
             let at = self.at(loc.sha).unwrap();
-            if action == 21 {
-                return self.place(at, self.histories[at].need(loc.path));
-            }
-            let history = &mut self.histories[at];
-            return match action {
-                22 if history.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
-                23 => mail::section(&self.trees[at], loc, &history.view(loc.path)),
+            // The index of the commit comes first, then the indexes that
+            // continue it, one shard each.
+            let chain = self.chain(at);
+            let missing = chain.iter().find_map(|&i| {
+                let need = self.histories[i].need(loc.path);
+                (!need.is_empty()).then_some((i, need))
+            });
+            return match (action, missing) {
+                (21, Some((i, need))) => self.place(i, need),
+                (22, Some((i, _)))
+                    if self.histories[i].feed(loc.path, std::mem::take(&mut self.buffer)) =>
+                {
+                    "ready".into()
+                }
+                (23, _) => mail::section(&self.trees[at], loc, &self.view(at, loc.path)),
                 _ => String::new(),
             };
         }
@@ -336,11 +418,12 @@ impl Explorer {
                 return String::new();
             };
             let at = self.at(loc.sha).unwrap();
-            let index = &mut self.line_indexes[at];
             return match action {
-                41 => index.need(loc.path),
-                42 if index.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
-                43 => lines::section(loc, index, &self.histories[at].view(loc.path)),
+                41 => self.line_indexes[at].need(loc.path),
+                42 if self.line_indexes[at].feed(loc.path, std::mem::take(&mut self.buffer)) => {
+                    "ready".into()
+                }
+                43 => lines::section(loc, &self.line_indexes[at], &self.view(at, loc.path)),
                 _ => String::new(),
             };
         }
@@ -357,35 +440,43 @@ impl Explorer {
             // lookup, 25 takes the bytes it asked for, 26 renders the result.
             // 24 and 25 answer with a byte range of the history pack, with
             // `html` when the result is ready, or with nothing.
-            let history = &self.histories[at];
             if action == 24 {
-                self.lookup = history.lookup(&input);
+                let chain = self.chain(at);
+                self.lookup = self.histories[at].lookup(&input).map(|lookup| Search {
+                    query: input.clone(),
+                    chain,
+                    stage: 0,
+                    lookup,
+                    newer: Vec::new(),
+                });
             }
-            let Some(lookup) = &mut self.lookup else {
+            let Some(search) = &mut self.lookup else {
                 return String::new();
             };
             if action == 26 {
-                return mail::results(tree, lookup);
+                return mail::results(tree, &search.lookup);
             }
-            if action == 25 && !history.advance(lookup, std::mem::take(&mut self.buffer)) {
+            let history = &self.histories[search.chain[search.stage]];
+            if action == 25
+                && !history.advance(&mut search.lookup, std::mem::take(&mut self.buffer))
+            {
                 self.lookup = None;
                 return String::new();
             }
-            let step = mail::step_text(history.step(lookup));
-            return self.place(at, step);
+            return self.pump();
         }
         let doc = self
             .document
             .as_ref()
             .filter(|d| tree.catalog.is_some() && d.sha == loc.sha && d.path == loc.path);
         match action {
-            0 => render::workspace_with(tree, loc, doc, &self.histories[at].view(loc.path)),
+            0 => render::workspace_with(tree, loc, doc, &self.view(at, loc.path)),
             7 if doc.is_some() => render::code(tree, loc, doc),
             8 => doc
                 .map(|doc| render::rest(tree, loc, doc))
                 .unwrap_or_default(),
-            9 => render::shell(tree, loc, &self.histories[at].view(loc.path)),
-            10 => render::panels(tree, loc, doc, &self.histories[at].view(loc.path)),
+            9 => render::shell(tree, loc, &self.view(at, loc.path)),
+            10 => render::panels(tree, loc, doc, &self.view(at, loc.path)),
             6 => match tree
                 .catalog
                 .as_ref()
@@ -442,6 +533,10 @@ impl Explorer {
         }
     }
 }
+/// The most history indexes that are read as one: a stable series and the
+/// releases that it continues.
+const CHAIN: usize = 8;
+
 /// The file a published commit opens with when nothing better is known.
 const START: &str = "README";
 
@@ -599,6 +694,114 @@ mod tests {
         app.input = format!("{} dirs", "3".repeat(40));
         app.buffer = dirs.into();
         assert_eq!(app.run(12), "");
+    }
+
+    #[test]
+    fn the_history_of_a_stable_commit_continues_in_the_release_it_was_branched_from() {
+        use mail::tests::{commit, id, index_of};
+        let (release, stable) = ("a".repeat(40), "b".repeat(40));
+        let dirs = "\t100 10 20\n";
+        let root = "README\t0 5 4 2 text\n";
+        // Commits 1 to 3 are in the release, 4 and 5 only in the stable
+        // series. Mail m@x is linked from one commit on each side.
+        let old = (1..4)
+            .rev()
+            .map(|n| commit(n, &["m@x"][..(n == 2) as usize], &["README"]));
+        let new = (4..6)
+            .rev()
+            .map(|n| commit(n, &["m@x"][..(n == 5) as usize], &["README"]));
+        let (old_root, old_pack) = index_of(&release, None, old.collect());
+        let (new_root, new_pack) = index_of(&stable, Some(&release), new.collect());
+        // The pack: the shards of each index and then its root.
+        let mut pack = vec![0; 1000];
+        let mut put = |shards: &str, root: &[u8]| {
+            pack.extend(shards.bytes());
+            pack.extend(root);
+            format!("{} {} {}", pack.len() - root.len(), root.len(), root.len())
+        };
+        let (old_at, new_at) = (put(&old_pack, &old_root), put(&new_pack, &new_root));
+        let fetch = |pieces: &str| -> Vec<u8> {
+            let numbers: Vec<usize> = pieces.split(':').map(|n| n.parse().unwrap()).collect();
+            assert_eq!(numbers[0], 0, "{pieces}");
+            pack[numbers[1]..numbers[1] + numbers[2]].to_vec()
+        };
+        let mut app = Explorer::new();
+        app.buffer = format!(
+            "kex 2 1048576\nlinux-9.9.y\t{stable}\t130 10 {0}\thistory:{new_at}\nv9.9\t{release}\t130 10 {0}\thistory:{old_at}\n",
+            dirs.len()
+        )
+        .into();
+        assert_eq!(app.run(11), "ok");
+        let hash = format!("#/linux/{stable}/README:L1");
+        let objects = [
+            (format!("{stable} dirs"), dirs),
+            (format!("{stable} list "), root),
+        ];
+        let objects: Vec<_> = objects.iter().map(|o| (o.0.as_str(), o.1)).collect();
+        assert_eq!(settle(&mut app, 4, &hash, &objects), "source 0:0:5");
+        let run = |app: &mut Explorer, action: u32, text: &str, bytes: Vec<u8>| {
+            app.input = text.into();
+            app.buffer = bytes;
+            app.run(action)
+        };
+        // The browser installs the root of the commit and then the root
+        // that continues it.
+        for (commit, base) in [(&stable, release.as_str()), (&release, "")] {
+            let pieces = run(&mut app, 27, commit, Vec::new());
+            assert_eq!(run(&mut app, 28, commit, fetch(&pieces)), "ready");
+            assert_eq!(run(&mut app, 29, commit, Vec::new()), base);
+        }
+        // The panel reads one shard of each index, the stable one first.
+        let mut fetched = 0;
+        loop {
+            let need = run(&mut app, 21, &hash, Vec::new());
+            let Some(pieces) = need.strip_prefix("pack ") else {
+                assert_eq!(need, "");
+                break;
+            };
+            if fetched == 1 {
+                let partial = run(&mut app, 23, &hash, Vec::new());
+                assert!(partial.contains("subject 5") && !partial.contains("subject 3"));
+            }
+            assert_eq!(run(&mut app, 22, &hash, fetch(pieces)), "ready");
+            fetched += 1;
+        }
+        assert_eq!(fetched, 2);
+        let panel = run(&mut app, 23, &hash, Vec::new());
+        assert!(panel.contains("<span class='count'>5</span>"));
+        let order: Vec<usize> = (1..6)
+            .rev()
+            .map(|n| panel.find(&format!("subject {n} ")).unwrap())
+            .collect();
+        assert!(order.is_sorted());
+        // A lookup searches both indexes; the older index comes first.
+        app.input = hash.clone();
+        app.run(0);
+        let lookup = |app: &mut Explorer, query: &str| {
+            let mut step = run(app, 24, query, Vec::new());
+            while let Some(pieces) = step.strip_prefix("pack ") {
+                step = run(app, 25, "", fetch(pieces));
+            }
+            assert_eq!(step, "html");
+            run(app, 26, "", Vec::new())
+        };
+        let by_mail = lookup(&mut app, "m@x");
+        assert!(by_mail.starts_with("<h3>2 commits for mail m@x"));
+        assert!(by_mail.find("subject 2 ").unwrap() < by_mail.find("subject 5 ").unwrap());
+        let in_base = lookup(&mut app, &id(1));
+        assert!(in_base.starts_with("<h3>1 commits") && in_base.contains("subject 1 "));
+        let in_stable = lookup(&mut app, &id(4)[..12]);
+        assert!(in_stable.starts_with("<h3>1 commits") && in_stable.contains("subject 4 "));
+        // The release itself shows only its own commits.
+        let hash = format!("#/linux/{release}/README:L1");
+        let objects = [
+            (format!("{release} dirs"), dirs),
+            (format!("{release} list "), root),
+        ];
+        let objects: Vec<_> = objects.iter().map(|o| (o.0.as_str(), o.1)).collect();
+        assert_eq!(settle(&mut app, 4, &hash, &objects), "source 0:0:5");
+        assert_eq!(run(&mut app, 21, &hash, Vec::new()), "");
+        assert!(run(&mut app, 23, &hash, Vec::new()).contains("<span class='count'>3</span>"));
     }
 
     #[test]

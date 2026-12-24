@@ -141,6 +141,10 @@ function historyRoot(commit, index = 'history', install = 20) {
       if (pieces) {
         upload(await object(pieces));
         if (run(28, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+        // The index of a stable series continues in the index of the
+        // release it was branched from.
+        const base = run(29, commit);
+        if (base) await historyRoot(base).catch(console.error);
         return true;
       }
       const response = await fetch(`${series.get(commit)}/${index}.z`);
@@ -173,13 +177,13 @@ async function showChanges(hash, version, signal) {
   }
 }
 // Fills the Mailing list panel of the selection `hash` once its commits arrive.
-async function showMail(hash, version, signal) {
+async function showMail(hash, commit, signal) {
   try {
-    if (!await historyRoot(version) || signal.aborted) return;
-    const slice = run(21, hash);
-    if (slice) {
+    if (!await historyRoot(commit) || signal.aborted) return;
+    // One shard of each index that holds commits of the file.
+    for (let slice; (slice = run(21, hash));) {
       $('#mails').outerHTML = run(23, hash);
-      const bytes = await historyBytes(version, slice);
+      const bytes = await historyBytes(commit, slice);
       if (signal.aborted) return;
       upload(bytes);
       if (run(22, hash) !== 'ready') throw new Error('Invalid history data');

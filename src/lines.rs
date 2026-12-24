@@ -120,12 +120,7 @@ pub fn section(loc: Location, lines: &Lines, mail: &View) -> String {
         // No lines, as for an empty file, or not the lines the page shows.
         return hidden;
     };
-    let known = |id: &str| -> Option<&Commit> {
-        match mail {
-            View::Log(history, _) => history.commits.iter().find(|c| c.id == id),
-            _ => None,
-        }
-    };
+    let known = |id: &str| -> Option<&Commit> { mail.commit(id) };
     let mut rows: Vec<_> = (found.changes.iter())
         .map(|change| (known(change.commit), change))
         .collect();
