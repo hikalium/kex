@@ -28,6 +28,10 @@ const STATE: &str = "build/blobs";
 
 type Failure = Box<dyn std::error::Error>;
 
+/// Blobs are compressed together once this many bytes or blobs are read.
+const BATCH_BYTES: usize = 16 << 20;
+const BATCH_BLOBS: usize = 1024;
+
 /// A stored blob, as one tree entry shows it.
 #[derive(Clone, Copy)]
 struct Stored {
@@ -210,12 +214,46 @@ fn build(
         }
         let before = writer.end();
         let mut added = HashMap::new();
-        read_blobs(git_dir, &wanted, |key, raw| {
-            let (kind, lines) = classify(raw, key.1);
-            let at = writer.append(raw)?;
-            added.insert(key.clone(), Stored { at, lines, kind });
-            Ok(())
-        })?;
+        // The sources are scanned on other threads while this one stores
+        // the files.
+        let started = Instant::now();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let (stored, definitions, rules) = std::thread::scope(|scope| {
+            let definitions =
+                scope.spawn(|| defs::scan(git_dir, &tree, threads.saturating_sub(1).max(1)));
+            let rules = scope.spawn(|| defs::build_rules(git_dir, &commit));
+            // Blobs are compressed a batch at a time, on every processor.
+            let mut batch: Vec<(&BlobKey, Vec<u8>)> = Vec::new();
+            let mut held = 0;
+            let mut store = |batch: &mut Vec<(&BlobKey, Vec<u8>)>| -> Result<(), Failure> {
+                let raws: Vec<&[u8]> = batch.iter().map(|(_, raw)| raw.as_slice()).collect();
+                let at = writer.append_all(&raws)?;
+                for ((key, raw), at) in batch.drain(..).zip(at) {
+                    let (kind, lines) = classify(&raw, key.1);
+                    added.insert(key.clone(), Stored { at, lines, kind });
+                }
+                Ok(())
+            };
+            let mut next = wanted.iter();
+            let stored = read_blobs(git_dir, &wanted, |_, raw| {
+                let key = next.next().expect("one answer per blob");
+                held += raw.len();
+                batch.push((key, raw.to_vec()));
+                if held >= BATCH_BYTES || batch.len() >= BATCH_BLOBS {
+                    held = 0;
+                    store(&mut batch)?;
+                }
+                Ok(())
+            })
+            .and_then(|()| store(&mut batch));
+            (
+                stored,
+                definitions.join().expect("the scan does not panic"),
+                rules.join().expect("the scan does not panic"),
+            )
+        });
+        stored?;
+        let (definitions, rules) = (definitions?, rules?);
         let new = added.len();
         blobs.extend(added);
         let entries: Vec<Entry> = tree
@@ -233,17 +271,29 @@ fn build(
         let files_end = writer.end();
         // Indexes of the commit, by their tag in the release list.
         let mut extra: Vec<(&str, Location)> = Vec::new();
-        let scanned = Instant::now();
-        if let Some(built) = defs::index(git_dir, &tree, &mut writer)? {
+        let scanned = started.elapsed().as_secs_f64();
+        if let Some(built) = definitions.write(&mut writer)? {
             extra.push((kex_format::defs::TAG, built.table));
             println!(
-                "{name}: {} definitions in {} bytes ({} left out), {:.1}s",
+                "{name}: {} definitions in {} bytes ({} left out)",
                 built.definitions,
                 writer.end() - files_end,
-                built.skipped,
-                scanned.elapsed().as_secs_f64()
+                built.skipped
             );
         }
+        let defs_end = writer.end();
+        if let Some(table) = defs::write_build_rules(&rules, &mut writer)? {
+            extra.push((kex_format::kbuild::TAG, table));
+            println!(
+                "{name}: {} Kbuild rules in {} bytes",
+                rules.len(),
+                writer.end() - defs_end
+            );
+        }
+        println!(
+            "{name}: files stored and sources scanned in {scanned:.1}s, indexes written in {:.1}s",
+            started.elapsed().as_secs_f64() - scanned
+        );
         extra.extend(uses::add(
             git_dir,
             out,

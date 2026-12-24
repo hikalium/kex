@@ -50,17 +50,19 @@ test('kex cat accepts the permalink the browser copies and separates failures', 
 test('kex def finds definitions of Linux v6.12 by name and ranks them by architecture', () => {
   const def = (...args) => kex('def', 'v6.12', ...args).toString().split('\n');
   assert.deepEqual(def('handle_mm_fault'), [
-    'v6.12:include/linux/mm.h:L2442\tfunction\thandle_mm_fault\t!defined(CONFIG_MMU)',
-    'v6.12:mm/memory.c:L6042\tfunction\thandle_mm_fault\t',
+    'v6.12:include/linux/mm.h:L2442\tfunction\thandle_mm_fault\t!defined(CONFIG_MMU)\t',
+    'v6.12:mm/memory.c:L6042\tfunction\thandle_mm_fault\t\tCONFIG_MMU',
     '',
   ]);
-  assert.equal(def('task_struct')[0], 'v6.12:include/linux/sched.h:L778\tstruct\ttask_struct\t');
+  assert.equal(def('task_struct')[0], 'v6.12:include/linux/sched.h:L778\tstruct\ttask_struct\t\t');
   // SYSCALL_DEFINE3(open, ...) defines sys_open.
-  assert.equal(def('sys_open')[0], 'v6.12:fs/open.c:L1434\tfunction\tsys_open\t');
-  const ranked = def('__switch_to', '--arch', 'arm64');
-  assert.equal(ranked[0], 'v6.12:arch/arm64/kernel/process.c:L572\tfunction\t__switch_to\t\tapplies');
+  assert.equal(def('sys_open')[0], 'v6.12:fs/open.c:L1434\tfunction\tsys_open\t\t1');
+  const ranked = def('__switch_to', '--arch', 'x86_64');
+  assert.equal(ranked[0], 'v6.12:arch/x86/kernel/process_64.c:L610\tfunction\t__switch_to\t\t!CONFIG_X86_32\tapplies');
   assert.ok(ranked.slice(1, -1).every((row) => row.endsWith('\tother')));
-  assert.ok(ranked.includes('v6.12:arch/x86/kernel/process_64.c:L610\tfunction\t__switch_to\t\tother'));
+  // The Makefile compiles process_32.c only with CONFIG_X86_32.
+  assert.ok(ranked.includes('v6.12:arch/x86/kernel/process_32.c:L155\tfunction\t__switch_to\t\tCONFIG_X86_32\tother'));
+  assert.ok(ranked.includes('v6.12:arch/arm64/kernel/process.c:L572\tfunction\t__switch_to\t\t\tother'));
   const missing = spawnSync('target/release/kex', ['--data', 'target/site/data', 'def', 'v6.12', 'no_such_name_in_linux']);
   assert.equal(missing.status, 1);
 });

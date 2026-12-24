@@ -1,7 +1,8 @@
 //! `kex def`: where a name is defined.
 
 use crate::{Failure, Options, Outcome, SCHEMA, json, usage};
-use kex_data::{Definition, Error, Site};
+use kex_data::{BuildRule, Definition, Error, Site};
+use kex_format::kbuild;
 use kex_scan::cond::{self, Macro};
 use std::io::Write;
 
@@ -105,10 +106,30 @@ impl Arch {
         }
     }
 
+    /// The value of a `CONFIG_` symbol in every configuration of the
+    /// architecture, if it has one.
+    fn value(&self, symbol: &str) -> Option<&'static str> {
+        match self.lookup(symbol) {
+            Macro::Defined(_) => Some("y"),
+            Macro::Undefined => Some("n"),
+            Macro::Unknown => None,
+        }
+    }
+
+    /// Whether a Kbuild rule can compile its file for the architecture.
+    fn builds(&self, rule: &BuildRule) -> bool {
+        (rule.arch == kbuild::EVERY_ARCH || rule.arch == self.name)
+            && kbuild::eval(&rule.condition, &|symbol| self.value(symbol)) != Some(false)
+    }
+
     /// Whether the candidate can be part of a build for the architecture:
-    /// it is not in another architecture's directory, and its condition is
-    /// not known to be false.
-    fn applies(&self, def: &Definition) -> bool {
+    /// it is not in another architecture's directory, its condition is not
+    /// known to be false, and if Kbuild has rules for its file, one of them
+    /// can compile it.
+    fn applies(&self, def: &Definition, rules: &[BuildRule]) -> bool {
+        if !rules.is_empty() && !rules.iter().any(|rule| self.builds(rule)) {
+            return false;
+        }
         let elsewhere = ["arch/", "tools/arch/"].iter().any(|root| {
             def.path
                 .strip_prefix(root)
@@ -148,26 +169,49 @@ pub fn def(out: &mut dyn Write, o: &Options, site: &Site, rev: &str, name: &str)
     // With an architecture: its own directory first, then the other
     // candidates that apply, then the ones that do not. Each group keeps
     // the order of the index (path, then line).
-    let mut rows: Vec<(u8, &Definition)> = found
-        .iter()
-        .map(|def| match arch {
-            None => (0, def),
-            Some(arch) if !arch.applies(def) => (2, def),
-            Some(arch) if arch.own(def) => (0, def),
-            Some(_) => (1, def),
-        })
-        .collect();
-    rows.sort_by_key(|(group, _)| *group);
-    for (group, def) in rows {
+    let index = r.build_rules()?;
+    let mut rows: Vec<(u8, &Definition, Vec<BuildRule>)> = Vec::new();
+    for def in &found {
+        let mut rules = match &index {
+            Some(index) => index.of(&def.path)?,
+            None => Vec::new(),
+        };
+        let group = match arch {
+            None => 0,
+            Some(arch) if !arch.applies(def, &rules) => 2,
+            Some(arch) if arch.own(def) => 0,
+            Some(_) => 1,
+        };
+        // With an architecture, only its rules are shown.
+        if let Some(arch) = arch {
+            rules.retain(|rule| rule.arch == kbuild::EVERY_ARCH || rule.arch == arch.name);
+        }
+        rows.push((group, def, rules));
+    }
+    rows.sort_by_key(|(group, ..)| *group);
+    for (group, def, rules) in rows {
         let applies = group < 2;
         if o.json {
+            let built: Vec<String> = rules
+                .iter()
+                .map(|rule| {
+                    format!(
+                        "{{\"arch\":{},\"condition\":{},\"makefile\":{},\"line\":{}}}",
+                        json(rule.arch),
+                        json(&rule.condition),
+                        json(&rule.makefile),
+                        rule.line
+                    )
+                })
+                .collect();
+            let built = built.join(",");
             let arch = match arch {
                 Some(arch) => format!(",\"arch\":{},\"applies\":{applies}", json(arch.name)),
                 None => String::new(),
             };
             writeln!(
                 out,
-                "{{\"v\":{SCHEMA},\"commit\":{},\"name\":{},\"kind\":{},\"path\":{},\"line\":{},\"condition\":{}{arch}}}",
+                "{{\"v\":{SCHEMA},\"commit\":{},\"name\":{},\"kind\":{},\"path\":{},\"line\":{},\"condition\":{},\"built_when\":[{built}]{arch}}}",
                 json(r.commit()),
                 json(&def.name),
                 json(def.kind),
@@ -181,10 +225,26 @@ pub fn def(out: &mut dyn Write, o: &Options, site: &Site, rev: &str, name: &str)
                 Some(_) => "\tother",
                 None => "",
             };
+            let built: Vec<String> = rules
+                .iter()
+                .map(|rule| {
+                    if arch.is_some() || rule.arch == kbuild::EVERY_ARCH {
+                        rule.condition.clone()
+                    } else {
+                        format!("{}: {}", rule.arch, rule.condition)
+                    }
+                })
+                .collect();
             writeln!(
                 out,
-                "{}:{}:L{}\t{}\t{}\t{}{mark}",
-                r.name, def.path, def.line, def.kind, def.name, def.condition
+                "{}:{}:L{}\t{}\t{}\t{}\t{}{mark}",
+                r.name,
+                def.path,
+                def.line,
+                def.kind,
+                def.name,
+                def.condition,
+                built.join("; ")
             )?;
         }
     }

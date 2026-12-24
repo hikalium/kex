@@ -57,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-kbuild",
  "kex-scan",
  "kex-uses",
 ]

@@ -200,6 +200,26 @@ fn site_with_definitions(name: &str) -> PathBuf {
     rows.sort();
     let mut writer = Writer::create(Memory::default(), CHUNK).unwrap();
     let table = writer.definitions(rows).unwrap();
+    let rule = |path, arch, condition, line| kex_format::kbuild::Rule {
+        path,
+        arch,
+        condition,
+        makefile: "arch/x86/kernel/Makefile",
+        line,
+    };
+    let rules = writer
+        .build_rules([
+            rule("arch/x86/kernel/process_32.c", "x86_64", "CONFIG_X86_32", 4),
+            rule(
+                "arch/x86/kernel/process_64.c",
+                "x86_64",
+                "!CONFIG_X86_32",
+                4,
+            ),
+            rule("kernel/sched/core.c", "*", "1", 8),
+            rule("kernel/sched/core.c", "arm64", "CONFIG_A || CONFIG_B", 9),
+        ])
+        .unwrap();
     let files = [Entry {
         path: "a.h".into(),
         at: writer.append(b"x\n").unwrap(),
@@ -207,7 +227,7 @@ fn site_with_definitions(name: &str) -> PathBuf {
         kind: "text",
     }];
     writer
-        .release("v1", SHA, &files, &[("defs", table)])
+        .release("v1", SHA, &files, &[("defs", table), ("kbuild", rules)])
         .unwrap();
     let memory = writer.finish().unwrap();
     let dir = std::env::temp_dir().join(format!("kex-cli-{name}-{}", std::process::id()));
@@ -227,19 +247,30 @@ fn lists_definition_candidates_and_ranks_them_for_an_architecture() {
         kex(&dir, &["def", "v1", "word"]),
         (
             0,
-            "v1:a.h:L1\ttypedef\tword\tdefined(CONFIG_X86_32)\n\
-             v1:a.h:L3\ttypedef\tword\t!defined(CONFIG_X86_32)\n"
+            "v1:a.h:L1\ttypedef\tword\tdefined(CONFIG_X86_32)\t\n\
+             v1:a.h:L3\ttypedef\tword\t!defined(CONFIG_X86_32)\t\n"
                 .into(),
             String::new()
         )
     );
+    // Without an architecture every rule is shown, with its architecture.
+    assert_eq!(
+        kex(&dir, &["def", "v1", "switch_to"]).1,
+        "v1:arch/arm64/kernel/process.c:L5\tfunction\tswitch_to\t\t\n\
+         v1:arch/x86/kernel/process_32.c:L7\tfunction\tswitch_to\t\tx86_64: CONFIG_X86_32\n\
+         v1:arch/x86/kernel/process_64.c:L9\tfunction\tswitch_to\t\tx86_64: !CONFIG_X86_32\n\
+         v1:include/linux/sched.h:L3\tmacro\tswitch_to\t!defined(CONFIG_64BIT) && defined(CONFIG_SMP)\t\n\
+         v1:kernel/sched/core.c:L40\tfunction\tswitch_to\tdefined(CONFIG_SMP)\t1; arm64: CONFIG_A || CONFIG_B\n"
+    );
+    // process_32.c is in the directory of x86, but its Kbuild rule is false
+    // on x86_64.
     assert_eq!(
         kex(&dir, &["def", "v1", "switch_to", "--arch", "x86_64"]).1,
-        "v1:arch/x86/kernel/process_32.c:L7\tfunction\tswitch_to\t\tapplies\n\
-         v1:arch/x86/kernel/process_64.c:L9\tfunction\tswitch_to\t\tapplies\n\
-         v1:kernel/sched/core.c:L40\tfunction\tswitch_to\tdefined(CONFIG_SMP)\tapplies\n\
-         v1:arch/arm64/kernel/process.c:L5\tfunction\tswitch_to\t\tother\n\
-         v1:include/linux/sched.h:L3\tmacro\tswitch_to\t!defined(CONFIG_64BIT) && defined(CONFIG_SMP)\tother\n"
+        "v1:arch/x86/kernel/process_64.c:L9\tfunction\tswitch_to\t\t!CONFIG_X86_32\tapplies\n\
+         v1:kernel/sched/core.c:L40\tfunction\tswitch_to\tdefined(CONFIG_SMP)\t1\tapplies\n\
+         v1:arch/arm64/kernel/process.c:L5\tfunction\tswitch_to\t\t\tother\n\
+         v1:arch/x86/kernel/process_32.c:L7\tfunction\tswitch_to\t\tCONFIG_X86_32\tother\n\
+         v1:include/linux/sched.h:L3\tmacro\tswitch_to\t!defined(CONFIG_64BIT) && defined(CONFIG_SMP)\t\tother\n"
     );
     assert_eq!(
         kex(
@@ -248,10 +279,18 @@ fn lists_definition_candidates_and_ranks_them_for_an_architecture() {
         )
         .1,
         format!(
-            "{{\"v\":1,\"commit\":\"{SHA}\",\"name\":\"word\",\"kind\":\"typedef\",\"path\":\"a.h\",\"line\":3,\"condition\":\"!defined(CONFIG_X86_32)\",\"arch\":\"arm64\",\"applies\":true}}\n\
-             {{\"v\":1,\"commit\":\"{SHA}\",\"name\":\"word\",\"kind\":\"typedef\",\"path\":\"a.h\",\"line\":1,\"condition\":\"defined(CONFIG_X86_32)\",\"arch\":\"arm64\",\"applies\":false}}\n"
+            "{{\"v\":1,\"commit\":\"{SHA}\",\"name\":\"word\",\"kind\":\"typedef\",\"path\":\"a.h\",\"line\":3,\"condition\":\"!defined(CONFIG_X86_32)\",\"built_when\":[],\"arch\":\"arm64\",\"applies\":true}}\n\
+             {{\"v\":1,\"commit\":\"{SHA}\",\"name\":\"word\",\"kind\":\"typedef\",\"path\":\"a.h\",\"line\":1,\"condition\":\"defined(CONFIG_X86_32)\",\"built_when\":[],\"arch\":\"arm64\",\"applies\":false}}\n"
         )
     );
+    let json = kex(
+        &dir,
+        &["--json", "def", "v1", "switch_to", "--arch", "arm64"],
+    )
+    .1;
+    assert!(json.lines().any(|row| row.contains(
+        "\"path\":\"kernel/sched/core.c\",\"line\":40,\"condition\":\"defined(CONFIG_SMP)\",\"built_when\":[{\"arch\":\"*\",\"condition\":\"1\",\"makefile\":\"arch/x86/kernel/Makefile\",\"line\":8},{\"arch\":\"arm64\",\"condition\":\"CONFIG_A || CONFIG_B\",\"makefile\":\"arch/x86/kernel/Makefile\",\"line\":9}],\"arch\":\"arm64\",\"applies\":true"
+    )));
     let (code, out, err) = kex(&dir, &["def", "v1", "missing"]);
     assert_eq!(
         (code, out.as_str(), err.as_str()),

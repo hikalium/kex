@@ -12,6 +12,7 @@ pub mod uses;
 
 use kex_format::checked;
 use kex_format::defs;
+use kex_format::kbuild;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;
 use std::fmt;
@@ -225,7 +226,79 @@ pub struct Definition {
     pub condition: String,
 }
 
+/// One way Kbuild compiles a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildRule {
+    /// One of [`kbuild::ARCHES`], or [`kbuild::EVERY_ARCH`].
+    pub arch: &'static str,
+    /// The `CONFIG_` condition, in the syntax of [`kbuild::eval`].
+    pub condition: String,
+    /// The Makefile that names the object, and the line that does.
+    pub makefile: String,
+    pub line: u64,
+}
+
+/// The Kbuild index of a commit, from [`Release::build_rules`].
+pub struct BuildRules<'a> {
+    release: &'a Release<'a>,
+    table: String,
+    /// The bucket read last, by its offset.
+    bucket: std::cell::RefCell<Option<(u64, String)>>,
+}
+
+impl BuildRules<'_> {
+    /// The rules of a source file; the file is compiled when any of them
+    /// holds. Empty for a file that Kbuild does not compile into the kernel
+    /// or a module, such as a header. Reads one bucket, unless it is the
+    /// one read last.
+    pub fn of(&self, path: &str) -> Result<Vec<BuildRule>> {
+        let name = &self.release.name;
+        let table = kbuild::parse_table(&self.table)
+            .ok_or_else(|| Error::Data(format!("malformed {name}: Kbuild table")))?;
+        let Some(at) = kbuild::bucket_of(&table, path) else {
+            return Ok(Vec::new());
+        };
+        let mut held = self.bucket.borrow_mut();
+        if held.as_ref().is_none_or(|(offset, _)| *offset != at.offset) {
+            let what = format!("{name}: Kbuild rules near {path}");
+            *held = Some((at.offset, self.release.site.text(at, &what)?));
+        }
+        let text = &held.as_ref().expect("just set").1;
+        let rows = kbuild::parse_bucket(text)
+            .ok_or_else(|| Error::Data(format!("malformed {name}: Kbuild rules near {path}")))?;
+        let first = rows.partition_point(|rule| rule.path < path);
+        Ok(rows[first..]
+            .iter()
+            .take_while(|rule| rule.path == path)
+            .map(|rule| BuildRule {
+                arch: rule.arch,
+                condition: rule.condition.into(),
+                makefile: rule.makefile.into(),
+                line: rule.line,
+            })
+            .collect())
+    }
+}
+
 impl Release<'_> {
+    /// The Kbuild index of the commit: reads its table. `None` when the
+    /// commit has no Kbuild index.
+    pub fn build_rules(&self) -> Result<Option<BuildRules<'_>>> {
+        let Some(at) = self.object(kbuild::TAG) else {
+            return Ok(None);
+        };
+        let what = format!("{}: Kbuild table", self.name);
+        let table = self.site.text(at, &what)?;
+        if kbuild::parse_table(&table).is_none() {
+            return Err(Error::Data(format!("malformed {what}")));
+        }
+        Ok(Some(BuildRules {
+            release: self,
+            table,
+            bucket: Default::default(),
+        }))
+    }
+
     /// The 40-digit commit ID.
     pub fn commit(&self) -> &str {
         &self.commit
@@ -387,6 +460,18 @@ pub struct Writer<S: Sink> {
     tail: Vec<u8>,
 }
 
+/// Compresses an object for the pack and checks that it reads back.
+fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
+    if inflate(&packed, bytes.len() as u64, "compressed object")? != bytes {
+        return Err(Error::Data("compression did not round-trip".into()));
+    }
+    Ok(packed)
+}
+
+/// Buckets of an index that [`Writer`] compresses together.
+const BATCH: usize = 256;
+
 impl<S: Sink> Writer<S> {
     /// Starts an empty pack cut into chunks of `chunk` bytes.
     pub fn create(sink: S, chunk: u64) -> Result<Self> {
@@ -430,18 +515,60 @@ impl<S: Sink> Writer<S> {
 
     /// Compresses `bytes`, appends them to the pack and says where they are.
     pub fn append(&mut self, bytes: &[u8]) -> Result<Location> {
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
+        let packed = pack(bytes)?;
+        self.append_packed(&packed, bytes.len() as u64)
+    }
+
+    /// Appends each of `objects` like [`Writer::append`], in their order,
+    /// and compresses them on every available processor. The pack is the
+    /// same as when they are appended one by one.
+    pub fn append_all<B: AsRef<[u8]> + Sync>(&mut self, objects: &[B]) -> Result<Vec<Location>> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(objects.len());
+        if threads < 2 {
+            return objects.iter().map(|o| self.append(o.as_ref())).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut packed: Vec<Option<Result<Vec<u8>>>> = Vec::new();
+        packed.resize_with(objects.len(), || None);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(object) = objects.get(i) else { break };
+                            done.push((i, pack(object.as_ref())));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (i, result) in worker.join().expect("compression does not panic") {
+                    packed[i] = Some(result);
+                }
+            }
+        });
+        let mut at = Vec::with_capacity(objects.len());
+        for (object, packed) in objects.iter().zip(packed) {
+            let packed = packed.expect("every object is compressed")?;
+            at.push(self.append_packed(&packed, object.as_ref().len() as u64)?);
+        }
+        Ok(at)
+    }
+
+    /// Appends what [`pack`] made of an object of `size` bytes.
+    fn append_packed(&mut self, packed: &[u8], size: u64) -> Result<Location> {
         let at = Location {
             offset: self.end,
             packed: packed.len() as u64,
-            size: bytes.len() as u64,
+            size,
         };
-        let end = checked::location_end(at.offset, at.packed, at.size, 1).ok_or_else(|| {
-            Error::Data(format!("cannot store an object of {} bytes", bytes.len()))
-        })?;
-        if inflate(&packed, at.size, "compressed object")? != bytes {
-            return Err(Error::Data("compression did not round-trip".into()));
-        }
+        let end = checked::location_end(at.offset, at.packed, at.size, 1)
+            .ok_or_else(|| Error::Data(format!("cannot store an object of {size} bytes")))?;
         self.tail.extend(packed);
         self.end = end;
         let chunk = self.list.chunk as usize;
@@ -452,6 +579,60 @@ impl<S: Sink> Writer<S> {
             self.tail.drain(..chunk);
         }
         Ok(at)
+    }
+
+    /// Appends a Kbuild index and returns the location of its table, to be
+    /// handed to [`Writer::release`] under the tag [`kbuild::TAG`].
+    /// `sorted` must be in the order of [`kbuild::Rule`] without repeats.
+    pub fn build_rules<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = kbuild::Rule<'a>>,
+    ) -> Result<Location> {
+        let mut table = String::new();
+        let mut bucket = String::new();
+        let mut first = "";
+        let mut before: Option<kbuild::Rule> = None;
+        for rule in sorted {
+            if before.is_some_and(|b| b >= rule) {
+                return Err(Error::Data(format!(
+                    "Kbuild rules of {} are not sorted",
+                    rule.path
+                )));
+            }
+            let new_path = before.is_none_or(|b| b.path != rule.path);
+            if new_path && !bucket.is_empty() && kbuild::starts_bucket(rule.path) {
+                if kbuild::parse_bucket(&bucket).is_none() {
+                    return Err(Error::Data(format!(
+                        "Kbuild rules before {} cannot be published",
+                        rule.path
+                    )));
+                }
+                let at = self.append(bucket.as_bytes())?;
+                table.push_str(&kbuild::format_table_row(first, at));
+                bucket.clear();
+                first = rule.path;
+            }
+            bucket.push_str(&kbuild::format_rule(&rule));
+            if bucket.len() as u64 > checked::MAX_FILE {
+                return Err(Error::Data(format!(
+                    "too many Kbuild rules near {}",
+                    rule.path
+                )));
+            }
+            before = Some(rule);
+        }
+        if bucket.is_empty() {
+            return Err(Error::Data("a Kbuild index needs a rule".into()));
+        }
+        if kbuild::parse_bucket(&bucket).is_none() {
+            return Err(Error::Data("Kbuild rules cannot be published".into()));
+        }
+        let at = self.append(bucket.as_bytes())?;
+        table.push_str(&kbuild::format_table_row(first, at));
+        if kbuild::parse_table(&table).is_none() {
+            return Err(Error::Data("the Kbuild table cannot be published".into()));
+        }
+        self.append(table.as_bytes())
     }
 
     /// Appends a definition index and returns the location of its table,
@@ -465,6 +646,8 @@ impl<S: Sink> Writer<S> {
         let mut bucket = String::new();
         let mut first = "";
         let mut before: Option<defs::Def> = None;
+        // Finished buckets with their first names, compressed together.
+        let mut batch: Vec<(&str, String)> = Vec::new();
         for def in sorted {
             if before.is_some_and(|b| b >= def) {
                 return Err(Error::Data(format!(
@@ -474,10 +657,11 @@ impl<S: Sink> Writer<S> {
             }
             let new_name = before.is_none_or(|b| b.name != def.name);
             if new_name && !bucket.is_empty() && defs::starts_bucket(def.name) {
-                let at = self.append(bucket.as_bytes())?;
-                table.push_str(&defs::format_table_row(first, at));
-                bucket.clear();
+                batch.push((first, std::mem::take(&mut bucket)));
                 first = def.name;
+                if batch.len() == BATCH {
+                    self.definition_buckets(&mut batch, &mut table)?;
+                }
             }
             bucket.push_str(&defs::format_def(&def));
             if bucket.len() as u64 > checked::MAX_FILE {
@@ -491,17 +675,35 @@ impl<S: Sink> Writer<S> {
         if bucket.is_empty() {
             return Err(Error::Data("a definition index needs a definition".into()));
         }
-        if defs::parse_bucket(&bucket).is_none() {
-            return Err(Error::Data("definitions cannot be published".into()));
-        }
-        let at = self.append(bucket.as_bytes())?;
-        table.push_str(&defs::format_table_row(first, at));
+        batch.push((first, bucket));
+        self.definition_buckets(&mut batch, &mut table)?;
         if defs::parse_table(&table).is_none() {
             return Err(Error::Data(
                 "the definition table cannot be published".into(),
             ));
         }
         self.append(table.as_bytes())
+    }
+
+    /// Appends the buckets of `batch` and adds their rows to `table`.
+    fn definition_buckets(
+        &mut self,
+        batch: &mut Vec<(&str, String)>,
+        table: &mut String,
+    ) -> Result<()> {
+        let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+        if let Some(bad) = texts.iter().find(|text| defs::parse_bucket(text).is_none()) {
+            let near = bad.split('\t').next().unwrap_or_default();
+            return Err(Error::Data(format!(
+                "definitions near {near} cannot be published"
+            )));
+        }
+        let at = self.append_all(&texts)?;
+        for ((first, _), at) in batch.iter().zip(at) {
+            table.push_str(&defs::format_table_row(first, at));
+        }
+        batch.clear();
+        Ok(())
     }
 
     /// Publishes a tree as the latest commit of `name`: writes its listings
@@ -700,6 +902,82 @@ mod tests {
                 ("v1", C, &V1[..2]),
             ],
         )
+    }
+
+    #[test]
+    fn appending_together_gives_the_pack_of_appending_one_by_one() {
+        let objects: Vec<Vec<u8>> = (0..300u32)
+            .map(|n| (0..n * 7).map(|i| (i * n % 251) as u8).collect())
+            .collect();
+        let mut one = Writer::create(Memory::default(), 64).unwrap();
+        let single: Vec<Location> = objects.iter().map(|o| one.append(o).unwrap()).collect();
+        let mut all = Writer::create(Memory::default(), 64).unwrap();
+        assert_eq!(all.append_all(&objects).unwrap(), single);
+        assert_eq!(all.append_all::<&[u8]>(&[]).unwrap(), []);
+        assert_eq!(all.end(), one.end());
+        assert_eq!(all.finish().unwrap().objects, one.finish().unwrap().objects);
+    }
+
+    #[test]
+    fn finds_build_rules_through_the_table_and_one_bucket() {
+        use kex_format::kbuild::Rule;
+        let paths: Vec<String> = (0..2000)
+            .map(|n| format!("d{}/f{n:04}.c", n / 50))
+            .collect();
+        let mut rows: Vec<Rule> = paths
+            .iter()
+            .map(|path| Rule {
+                path,
+                arch: "*",
+                condition: "CONFIG_A",
+                makefile: "Makefile",
+                line: 3,
+            })
+            .collect();
+        rows.push(Rule {
+            path: "d0/f0007.c",
+            arch: "arm64",
+            condition: "1",
+            makefile: "arch/arm64/Makefile",
+            line: 9,
+        });
+        rows.sort();
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let table = writer.build_rules(rows.iter().copied()).unwrap();
+        assert!(writer.build_rules(rows.iter().rev().copied()).is_err());
+        assert!(writer.build_rules([]).is_err());
+        let files = [Entry {
+            path: "a/b.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer
+            .release("v1", A, &files, &[("kbuild", table)])
+            .unwrap();
+        writer.release("v2", B, &files, &[]).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        assert!(site.release("v2").unwrap().build_rules().unwrap().is_none());
+        let release = site.release("v1").unwrap();
+        let rules = release.build_rules().unwrap().unwrap();
+        assert!(kbuild::parse_table(&rules.table).unwrap().len() > 1);
+        let found = rules.of("d0/f0007.c").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[1],
+            BuildRule {
+                arch: "arm64",
+                condition: "1".into(),
+                makefile: "arch/arm64/Makefile".into(),
+                line: 9
+            }
+        );
+        for path in &paths {
+            assert_eq!(rules.of(path).unwrap()[0].condition, "CONFIG_A", "{path}");
+        }
+        assert_eq!(rules.of("a/b.h").unwrap(), []);
+        assert_eq!(rules.of("zz.c").unwrap(), []);
     }
 
     #[test]

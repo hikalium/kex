@@ -30,7 +30,8 @@ Commands:
   thread <mail>             show the thread of a mail and the versions of its series
   def <rev> <name> [--arch <arch>]
                             list where a name is defined: position, kind,
-                            name and #if condition of each candidate
+                            name, #if condition and Kbuild condition of
+                            each candidate
   uses <rev> <name>         print the lines that mention an identifier, as
                             path:line:text (--files: lines per file, --count:
                             totals, both without reading sources; -n <n>:
@@ -41,10 +42,13 @@ mail search every release that has a history index.
 
 def finds functions, variables, types, enumerators, macros and assembly
 labels, including the ones that known kernel macros generate. It reads every
-#if branch, so a name can have several candidates. With --arch (x86_64,
-arm64, riscv64 or ppc64) the candidates of that architecture come first and
-a last column says applies or other; other marks a candidate in another
-architecture's directory, or one whose condition is false on <arch>.
+#if branch, so a name can have several candidates. The Kbuild condition is
+the CONFIG_ condition under which the Makefiles compile the file (1: always;
+empty: Kbuild does not compile it, as for a header); several rules are
+separated by a semicolon. With --arch (x86_64, arm64, riscv64 or ppc64) the
+candidates of that architecture come first and a last column says applies
+or other; other marks a candidate in another architecture's directory, or
+one whose #if condition or Kbuild condition is false on <arch>.
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],

@@ -138,6 +138,45 @@ For Linux v6.12 the index holds 7,222,843 candidates in 55 MB of the pack:
 a table of 99 kB (221 kB unpacked) and about 7,000 buckets of 8 kB each on
 average.
 
+## Kbuild index
+
+The tag `kbuild` in a row of `releases` gives the location of the commit's
+Kbuild table. It has the shape of the definition table, with paths in
+place of names, and a reader finds the rules of a file with the table and
+one bucket.
+
+```text
+<path>\t<arch>\t<condition>\t<makefile>\t<line>
+```
+
+A bucket has one row per rule, sorted by path, architecture, condition,
+Makefile and line, without repeats. A rule says that line `<line>` of
+`<makefile>` compiles the source file `<path>` when `<condition>` holds;
+the condition covers the file and every directory above it. `<arch>` is
+`x86_64`, `arm64`, `riscv64` or `ppc64`, or `*` when the rule is the same
+for all four. A file is compiled when any of its rules holds. A path
+without rows is a file that Kbuild does not compile into the kernel or a
+module for these architectures, such as a header or a host tool.
+
+```text
+condition = and { " || " and }
+and       = term { " && " term }
+term      = "1" | "0"            always, never
+          | SYMBOL               y or m (for a string or number: not n)
+          | "!" SYMBOL           neither
+          | SYMBOL "=y" | SYMBOL "=m" | SYMBOL "!=y" | SYMBOL "!=m"
+          | SYMBOL "=" STRING | SYMBOL "!=" STRING
+          | "?(" text ")"        something that is not a CONFIG_ symbol
+          | "!" term | "(" condition ")"
+```
+
+`kex_format::kbuild::eval` evaluates a condition when only some symbols
+are known. A path starts a new bucket when the upper 7 bits of the FNV-1a
+hash of its bytes are zero, about one path in 128.
+
+For Linux v6.12 the index holds 28,890 rules of 28,781 files in 0.37 MB of
+the pack.
+
 ## Limits a reader enforces
 
 - A file is at most 32 MiB after decompression, and so is a table, a

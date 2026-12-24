@@ -62,21 +62,30 @@ pub fn valid_condition(condition: &str) -> bool {
 /// commits gives the same bucket bytes in both. About one name in 1024
 /// starts a bucket.
 pub fn starts_bucket(name: &str) -> bool {
-    // FNV-1a, 32 bits.
-    let mut hash: u32 = 0x811c_9dc5;
-    for b in name.bytes() {
-        hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
-    }
-    hash >> 22 == 0
+    fnv1a(name) >> 22 == 0
 }
 
-fn number(s: &str) -> Option<u64> {
+/// FNV-1a, 32 bits.
+pub(crate) fn fnv1a(text: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in text.bytes() {
+        hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+pub(crate) fn number(s: &str) -> Option<u64> {
     s.parse().ok().filter(|n: &u64| n.to_string() == s)
 }
 
 /// Reads a definition table. `None` unless every row is well formed, the
 /// first name is empty and the names are sorted and distinct.
 pub fn parse_table(text: &str) -> Option<Vec<(&str, Location)>> {
+    parse_table_of(text, valid_name)
+}
+
+/// Reads a table whose keys satisfy `valid`.
+pub(crate) fn parse_table_of(text: &str, valid: fn(&str) -> bool) -> Option<Vec<(&str, Location)>> {
     let mut rows: Vec<(&str, Location)> = Vec::new();
     for line in text.lines() {
         let (name, at) = line.split_once('\t')?;
@@ -87,7 +96,7 @@ pub fn parse_table(text: &str) -> Option<Vec<(&str, Location)>> {
         crate::checked::location_end(offset, packed, size, 1)?;
         let ordered = match rows.last() {
             None => name.is_empty(),
-            Some((before, _)) => valid_name(name) && *before < name,
+            Some((before, _)) => valid(name) && *before < name,
         };
         if !ordered || size == 0 || fields.next().is_some() {
             return None;
