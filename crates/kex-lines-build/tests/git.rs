@@ -145,6 +145,7 @@ fn every_line_names_the_commit_git_blame_names() {
             ("kernel/a b.c", Some(b"one\ntwo\nthree\nfour\n")),
             ("empty", Some(b"")),
             ("bin", Some(b"\x00\x01\n\xff\n")),
+            ("latin", Some(b"caf\xe9\nth\xe9")),
             ("gone", Some(b"x\n")),
         ],
         "first",
@@ -162,20 +163,25 @@ fn every_line_names_the_commit_git_blame_names() {
 
     let (ok, text) = build(&repo, "out", &["--rev", "main", "--jobs", "2"]);
     assert!(ok, "{text}");
-    // The symbolic link is not a file with lines; the empty file has none.
-    assert!(text.contains("4 of 4 files to index"), "{text}");
+    // The symbolic link is not a file with lines.
+    assert!(text.contains("3 of 5 files to index"), "{text}");
+    assert!(
+        text.contains("left out 1 with a NUL byte, 1 empty"),
+        "{text}"
+    );
     let (root, files) = read(&repo.dir.join("out"));
     assert_eq!(root.commit, third);
     assert_eq!(root.base, None);
     assert_eq!((root.files, root.lines), (3, 8));
     let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-    assert_eq!(paths, ["bin", "kernel/moved.c", "new"]);
+    assert_eq!(paths, ["kernel/moved.c", "latin", "new"]);
     for (path, lines) in &files {
         assert_eq!(*lines, blame(&repo, "main", path), "{path}");
     }
     // The rename is followed: the lines keep the commits that wrote them.
     let ids = |list: &[&String]| -> Vec<String> { list.iter().map(|id| id.to_string()).collect() };
-    assert_eq!(files[1].1, ids(&[&first, &second, &first, &first, &second]));
+    assert_eq!(files[0].1, ids(&[&first, &second, &first, &first, &second]));
+    assert_eq!(files[1].1, ids(&[&first, &first]));
     assert_eq!(files[2].1, ids(&[&third]));
 }
 

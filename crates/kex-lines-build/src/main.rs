@@ -160,25 +160,90 @@ fn printable(path: &[u8]) -> Option<String> {
     (!path.is_empty() && !path.contains(['\n', '\r'])).then(|| path.to_string())
 }
 
-/// The regular files of `commit`, and how many were skipped because their
-/// path cannot be written. Symbolic links and submodules are not files with
-/// lines.
-fn files(repo: &Path, commit: &str) -> io::Result<(Vec<String>, usize)> {
+/// Feeds `input` to a Git command while `read` consumes what it prints.
+fn pipe<T>(
+    mut cmd: Command,
+    input: Vec<u8>,
+    read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let writer = thread::spawn(move || stdin.write_all(&input));
+    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
+    let result = read(&mut out);
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let wrote = writer.join().map_err(|_| other("writer panicked"))?;
+    let value = result?;
+    wrote?;
+    if !status.success() {
+        return Err(other(format!("{cmd:?} failed")));
+    }
+    Ok(value)
+}
+
+/// The regular files of `commit` as (path, blob ID), and how many were
+/// skipped because their path cannot be written. Symbolic links and
+/// submodules are not files with lines.
+fn files(repo: &Path, commit: &str) -> io::Result<(Vec<(String, String)>, usize)> {
     let mut cmd = git(repo);
     cmd.args(["ls-tree", "-r", "-z", commit]);
-    let (mut paths, mut skipped) = (Vec::new(), 0);
+    let (mut found, mut skipped) = (Vec::new(), 0);
     for row in output(cmd)?.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-        let tab = row.iter().position(|&b| b == b'\t');
-        let tab = tab.ok_or_else(|| other("unexpected ls-tree output"))?;
-        if !row.starts_with(b"100") {
+        let bad = || other("unexpected ls-tree output");
+        let tab = row.iter().position(|&b| b == b'\t').ok_or_else(bad)?;
+        let mut words = row[..tab].split(|&b| b == b' ');
+        let (mode, kind, blob) = (words.next(), words.next(), words.next());
+        if !mode.is_some_and(|m| m.starts_with(b"100")) || kind != Some(b"blob") {
             continue;
         }
+        let blob = blob
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .ok_or_else(bad)?;
         match printable(&row[tab + 1..]) {
-            Some(path) => paths.push(path),
+            Some(path) => found.push((path, blob.to_string())),
             None => skipped += 1,
         }
     }
-    Ok((paths, skipped))
+    Ok((found, skipped))
+}
+
+/// How many lines text has: its line feeds, and one more for a last line
+/// without one. `None` for bytes with a NUL, which kex shows as a hex dump
+/// and not as lines.
+fn count_lines(bytes: &[u8]) -> Option<usize> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let feeds = bytes.iter().filter(|&&b| b == b'\n').count();
+    Some(feeds + usize::from(bytes.last().is_some_and(|&b| b != b'\n')))
+}
+
+/// [`count_lines`] of every blob in `blobs`.
+fn line_counts(repo: &Path, blobs: &[&str]) -> io::Result<Vec<Option<usize>>> {
+    let mut cmd = git(repo);
+    cmd.args(["cat-file", "--batch"]);
+    let input = blobs.join("\n").into_bytes();
+    pipe(cmd, [input, b"\n".to_vec()].concat(), |out| {
+        let mut counts = Vec::with_capacity(blobs.len());
+        let mut head = String::new();
+        let mut bytes = Vec::new();
+        for blob in blobs {
+            head.clear();
+            out.read_line(&mut head)?;
+            let size = (head.trim_end().strip_prefix(*blob))
+                .and_then(|rest| rest.strip_prefix(" blob "))
+                .and_then(|size| size.parse::<usize>().ok())
+                .ok_or_else(|| other(format!("cannot read blob {blob}: {}", head.trim_end())))?;
+            // The object is followed by a line feed.
+            bytes.resize(size + 1, 0);
+            out.read_exact(&mut bytes)?;
+            counts.push(count_lines(&bytes[..size]));
+        }
+        Ok(counts)
+    })
 }
 
 /// The paths that commits after `base` up to `commit` changed. For a merge
@@ -199,33 +264,20 @@ fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>>
         "--no-renames",
         "-z",
     ]);
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let writer = thread::spawn(move || stdin.write_all(&ids));
-    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
-    let mut paths = HashSet::new();
-    let mut name = Vec::new();
-    while out.read_until(0, &mut name)? > 0 {
-        if name.last() == Some(&0) {
-            name.pop();
+    pipe(cmd, ids, |out| {
+        let mut paths = HashSet::new();
+        let mut name = Vec::new();
+        while out.read_until(0, &mut name)? > 0 {
+            if name.last() == Some(&0) {
+                name.pop();
+            }
+            if let Some(path) = printable(&name) {
+                paths.insert(path);
+            }
+            name.clear();
         }
-        if let Some(path) = printable(&name) {
-            paths.insert(path);
-        }
-        name.clear();
-    }
-    let status = child.wait()?;
-    writer
-        .join()
-        .map_err(|_| other("writer panicked"))?
-        .or_else(|e| match e.kind() {
-            io::ErrorKind::BrokenPipe => Ok(()),
-            _ => Err(e),
-        })?;
-    if !status.success() {
-        return Err(other("git diff-tree failed"));
-    }
-    Ok(paths)
+        Ok(paths)
+    })
 }
 
 /// What the workers share.
@@ -314,13 +366,11 @@ fn blamed(shard: &Shard, file: &index::File) -> Blamed {
 
 /// One file as a shard of its own, which is how the journal stores it.
 fn record(file: &Blamed) -> io::Result<String> {
-    if file.runs.is_empty() {
-        // The format has no file without lines.
-        return Ok(format!("E {}\n", file.path));
-    }
     let built = index::build(vec![file.clone()], usize::MAX)
         .ok_or_else(|| other(format!("{}: cannot write its lines", file.path)))?;
-    Ok(built.shards[0].1.clone())
+    let shard = built.shards.first();
+    let text = shard.ok_or_else(|| other(format!("{}: git blame found no lines", file.path)))?;
+    Ok(text.1.clone())
 }
 
 /// Reads a journal written for `head`. Text after the last complete record
@@ -334,14 +384,6 @@ fn read_journal(text: &str, head: &str) -> io::Result<Vec<Blamed>> {
     for line in rest.split_inclusive('\n') {
         if !line.ends_with('\n') {
             break;
-        }
-        if let Some(path) = line.strip_prefix("E ") {
-            files.push(Blamed {
-                path: path.trim_end_matches('\n').to_string(),
-                runs: Vec::new(),
-            });
-            pending.clear();
-            continue;
         }
         pending.push_str(line);
         if !line.starts_with("F ") {
@@ -619,14 +661,26 @@ fn run(a: &Args) -> io::Result<()> {
         Some(base) => Some(commit_id(&a.repo, base)?),
         None => None,
     };
-    let (mut paths, skipped) = files(&a.repo, &commit)?;
-    let all = paths.len();
+    let (mut found, skipped) = files(&a.repo, &commit)?;
+    let all = found.len();
     if let Some(base) = &base {
         let changed = changed(&a.repo, base, &commit)?;
-        paths.retain(|p| changed.contains(p));
+        found.retain(|(path, _)| changed.contains(path));
     }
+    // Files with lines, and how many lines each must turn out to have.
+    let blobs: Vec<&str> = found.iter().map(|(_, blob)| blob.as_str()).collect();
+    let counts = line_counts(&a.repo, &blobs)?;
+    let binary = counts.iter().filter(|c| c.is_none()).count();
+    let empty = counts.iter().filter(|c| **c == Some(0)).count();
+    let lines: HashMap<&str, usize> = (found.iter().zip(&counts))
+        .filter_map(|((path, _), count)| Some((path.as_str(), count.filter(|&n| n > 0)?)))
+        .collect();
+    let paths: Vec<&str> = (found.iter())
+        .map(|(path, _)| path.as_str())
+        .filter(|path| lines.contains_key(path))
+        .collect();
     println!(
-        "{} of {all} files to index at {commit}; skipped {skipped} unprintable paths ({:.1}s)",
+        "{} of {all} files to index at {commit}: left out {binary} with a NUL byte, {empty} empty and {skipped} with unprintable paths ({:.1}s)",
         paths.len(),
         start.elapsed().as_secs_f64()
     );
@@ -652,12 +706,11 @@ fn run(a: &Args) -> io::Result<()> {
         file.flush()?;
         journal = Some(file);
     }
-    let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
-    blamed.retain(|f| wanted.contains(f.path.as_str()));
+    blamed.retain(|f| lines.contains_key(f.path.as_str()));
     let have: HashSet<&str> = blamed.iter().map(|f| f.path.as_str()).collect();
     let todo: Vec<String> = (paths.iter())
-        .filter(|p| !have.contains(p.as_str()))
-        .cloned()
+        .filter(|p| !have.contains(*p))
+        .map(|p| p.to_string())
         .collect();
     if !blamed.is_empty() {
         println!("{} files are in the journal already", blamed.len());
@@ -679,6 +732,16 @@ fn run(a: &Args) -> io::Result<()> {
         Ok(())
     })?;
     blamed.extend(fresh);
+    for f in &blamed {
+        let got: usize = f.runs.iter().map(|(len, _)| len).sum();
+        if lines.get(f.path.as_str()) != Some(&got) {
+            return Err(other(format!(
+                "{}: git blame covers {got} lines, the file has {:?}",
+                f.path,
+                lines.get(f.path.as_str())
+            )));
+        }
+    }
     println!(
         "Blamed {} files with {} processes ({:.1}s)",
         todo.len(),
@@ -745,10 +808,6 @@ mod tests {
                 ],
             },
             Blamed {
-                path: "empty".into(),
-                runs: Vec::new(),
-            },
-            Blamed {
                 path: "a".into(),
                 runs: vec![(1, By::Commit(B.into()))],
             },
@@ -772,5 +831,21 @@ mod tests {
         assert!(read_journal(&text, &other_head).is_err());
         let damaged = text.replace("F 8", "F 7");
         assert!(read_journal(&damaged, &head).is_err());
+        let empty = Blamed {
+            path: "empty".into(),
+            runs: Vec::new(),
+        };
+        assert!(record(&empty).is_err());
+    }
+
+    #[test]
+    fn lines_are_counted_as_the_page_numbers_them() {
+        assert_eq!(count_lines(b""), Some(0));
+        assert_eq!(count_lines(b"\n"), Some(1));
+        assert_eq!(count_lines(b"a"), Some(1));
+        assert_eq!(count_lines(b"a\nb"), Some(2));
+        assert_eq!(count_lines(b"a\r\nb\n\n"), Some(3));
+        assert_eq!(count_lines(b"caf\xe9\n"), Some(1));
+        assert_eq!(count_lines(b"a\n\0b\n"), None);
     }
 }
