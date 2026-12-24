@@ -12,3 +12,7 @@ import KexCore.Spec
 #print axioms kex_core.first_piece_spec
 #print axioms kex_core.first_piece_none
 #print axioms kex_core.sealed_end_spec
+#print axioms kex_core.chunk_of_byte
+#print axioms kex_core.chunk_between
+#print axioms kex_core.range_touches_keeps
+#print axioms kex_core.range_touches_only

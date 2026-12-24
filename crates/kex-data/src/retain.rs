@@ -227,8 +227,8 @@ impl Plan {
     /// `packed` bytes at `offset`. Callers check the locations of source
     /// they know with this before they delete anything.
     pub fn deletes(&self, offset: u64, packed: u64) -> bool {
-        chunks_of(offset, packed, self.list.chunk)
-            .any(|chunk| self.delete.binary_search(&chunk).is_ok())
+        let chunk = self.list.chunk;
+        (self.delete.iter()).any(|&gone| checked::range_touches(offset, packed, chunk, gone))
     }
 }
 
@@ -276,20 +276,38 @@ pub fn plan(site: &Site, index: &BTreeSet<u64>, kept: &[bool]) -> Result<Plan> {
             .flat_map(|&(offset, len)| chunks_of(offset, len, chunk))
             .collect()
     };
-    let mut live = BTreeSet::new();
+    let mut needed = Bytes::new();
     for (row, _) in rows.iter().zip(kept).filter(|(_, kept)| **kept) {
         for name in families(row) {
-            live.extend(chunks(&reach(site, row, name)?));
+            needed.extend(reach(site, row, name)?);
         }
     }
-    let delete: BTreeSet<u64> = index.difference(&live).copied().collect();
+    // A chunk goes only when `range_touches` is false for every range a
+    // kept index may read; `Spec.lean` proves that this never takes a chunk
+    // a reader of such a range asks for. `live` only spares the chunks
+    // that are needed for sure from being checked against every range.
+    let live = chunks(&needed);
+    let free = |gone: u64| {
+        let touches =
+            |&(offset, len): &(u64, u64)| checked::range_touches(offset, len, chunk, gone);
+        !needed.iter().any(touches)
+    };
+    let delete: BTreeSet<u64> = (index.difference(&live).copied())
+        .filter(|&gone| free(gone))
+        .collect();
+    let deletes = |bytes: &Bytes| {
+        let hit = |&(offset, len): &(u64, u64)| {
+            (delete.iter()).any(|&gone| checked::range_touches(offset, len, chunk, gone))
+        };
+        bytes.iter().any(hit)
+    };
     let mut list = Releases {
         chunk,
         rows: rows.to_vec(),
     };
     let mut dropped = Vec::new();
     for ((row, kept), new) in rows.iter().zip(kept).zip(&mut list.rows) {
-        if chunks(&vec![whole(row.dirs)]).intersection(&delete).count() != 0 {
+        if deletes(&vec![whole(row.dirs)]) {
             return Err(Error::Data(format!(
                 "the directory table of {} is in an index chunk",
                 row.commit
@@ -300,7 +318,7 @@ pub fn plan(site: &Site, index: &BTreeSet<u64>, kept: &[bool]) -> Result<Plan> {
         }
         for name in families(row) {
             // An index that cannot be traced is not known to be whole.
-            let whole = reach(site, row, name).is_ok_and(|b| chunks(&b).is_disjoint(&delete));
+            let whole = reach(site, row, name).is_ok_and(|bytes| !deletes(&bytes));
             if !whole {
                 new.extra.retain(|(tag, _)| {
                     let goes = family(tag) == name;

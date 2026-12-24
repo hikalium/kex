@@ -152,4 +152,30 @@ def sealed_end
       else let i2 ← «end» + i
            ok (some i2)
 
+/-- [kex_core::range_touches]:
+    Source: 'src/lib.rs', lines 144:0-152:1
+    Visibility: public -/
+def range_touches
+  (offset : Std.U64) (len : Std.U64) (chunk_size : Std.U64) (chunk : Std.U64) :
+  Result Bool
+  := do
+  if chunk_size = 0#u64
+  then ok false
+  else
+    if len = 0#u64
+    then ok false
+    else
+      let i ← offset / chunk_size
+      if chunk < i
+      then ok false
+      else
+        let i1 ← len - 1#u64
+        let i2 ← U64_LIMIT - offset
+        if i1 > i2
+        then let i3 ← U64_LIMIT / chunk_size
+             ok (chunk <= i3)
+        else let i3 ← offset + i1
+             let i4 ← i3 / chunk_size
+             ok (chunk <= i4)
+
 end kex_core

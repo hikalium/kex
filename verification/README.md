@@ -1,7 +1,8 @@
 # Verifying kex-core in Lean
 
 `crates/kex-core` holds the decisions that kex proves: which line ranges exist, which lines a context window
-prints, and which rows of a file index are accepted. The crate has no dependencies and uses only integers,
+prints, which rows of a file index are accepted, which chunk files a byte range lies in, and which chunk files
+may be deleted (`range_touches`; see `docs/retention.md`). The crate has no dependencies and uses only integers,
 structs, `Option` and `if`, so that [Aeneas](https://github.com/AeneasVerif/aeneas) can translate it to Lean.
 `kex-format` includes the same source file with `#[path]`, so the code that runs is the code that is proved.
 
