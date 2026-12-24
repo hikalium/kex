@@ -22,7 +22,7 @@ kex-ingest update --releases releases.json --git target/linux.git --out target/d
 1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
 2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
 3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。
-4. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に書きます。順序は新しいチャンク、`build/blobs`、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。
+4. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に書きます。順序は新しいチャンク、`build/` の下のファイル、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。
 
 新しいコミットがなければ、送るファイルは 0 件です。
 
@@ -37,7 +37,7 @@ kex-files 1
 
 次のいずれかに当たると、`update` は一覧を書き換えずに失敗します。
 
-- `releases`、`build/blobs`、`_headers` 以外の公開済みファイルの内容が変わった。
+- `releases`、`_headers`、`build/` の下のファイル以外の公開済みファイルの内容が変わった。
 - 1 ファイルが 25 MiB を超えた。
 - ファイル数が一覧自身を含めて 20,000 を超えた。
 
@@ -45,7 +45,7 @@ kex-files 1
 
 ## 前回の状態の復元
 
-`kex-build` が前回の実行から必要とするのは `releases` と `build/blobs` だけで、チャンクは要りません。ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得して、`kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
+`kex-build` が前回の実行から必要とするのは `releases` と、`build/` の下にある `kex-build` 自身の記録（`build/blobs` など）だけで、チャンクは要りません。ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得して、`kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
 
 ## 配信先への送信
 

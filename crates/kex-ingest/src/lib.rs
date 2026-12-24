@@ -31,7 +31,7 @@ plan     prints one row per series: name, commit, ref, and `new` or `published`
 update   fetches the new commits, runs kex-build and stages the changed files
 verify   checks local files against ingest/files; --all also requires every file
 missing  prints the files of ingest/files that are absent locally (--all), or
-         only the two that kex-build needs from the previous run
+         only the ones kex-build needs from the previous run (releases, build/)
 
 options for plan and update:
   --with-stable         also take the current stable series, which is not longterm
@@ -336,7 +336,7 @@ fn check(options: &Options, print_missing: bool, stdout: &mut dyn Write) -> Resu
     let absent = files::verify(&list, &files::scan(out)?)?;
     let wanted: Vec<&String> = absent
         .iter()
-        .filter(|path| options.all || files::STATE.contains(&path.as_str()))
+        .filter(|path| options.all || files::is_state(path))
         .collect();
     if print_missing {
         for path in wanted {

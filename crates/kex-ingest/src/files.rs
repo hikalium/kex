@@ -18,11 +18,26 @@ use std::process::{Command, Stdio};
 /// Where the list lives inside the data directory.
 pub const LISTING: &str = "ingest/files";
 
-/// The files a later run replaces. Every other published file is immutable.
-pub const MUTABLE: [&str; 3] = ["releases", "build/blobs", "_headers"];
+/// What a later run may replace, as the error message names it.
+const MUTABLE: &str = "releases, _headers and build/";
 
-/// The two files `kex-build` needs from the previous run.
-pub const STATE: [&str; 2] = ["releases", "build/blobs"];
+/// True for the builder's own records: `kex-build` writes them under
+/// `build/` and reads them back on its next run. Readers do not use them.
+fn is_record(path: &str) -> bool {
+    path.starts_with("build/")
+}
+
+/// True for the files a later run may replace. Every other published file
+/// is immutable.
+pub fn is_mutable(path: &str) -> bool {
+    matches!(path, "releases" | "_headers") || is_record(path)
+}
+
+/// True for the files `kex-build` needs from the previous run: the release
+/// list and its own records. It needs no chunk.
+pub fn is_state(path: &str) -> bool {
+    path == "releases" || is_record(path)
+}
 
 /// Cloudflare Pages limits on the free plan.
 pub const MAX_FILES: usize = 20_000;
@@ -192,7 +207,7 @@ pub struct Staged {
 fn upload_rank(path: &str) -> u8 {
     match path {
         "releases" => 2,
-        p if MUTABLE.contains(&p) => 1,
+        p if is_mutable(p) => 1,
         _ => 0,
     }
 }
@@ -214,10 +229,9 @@ pub fn stage(published: &Listing, local: &Listing) -> Result<Staged, String> {
         }
         match published.get(path) {
             Some(old) if old == file => continue,
-            Some(_) if !MUTABLE.contains(&path.as_str()) => {
+            Some(_) if !is_mutable(path) => {
                 return Err(format!(
-                    "{path}: a published file changed; published files other than {} must stay as they are",
-                    MUTABLE.join(", ")
+                    "{path}: a published file changed; published files other than {MUTABLE} must stay as they are"
                 ));
             }
             _ => {}
@@ -333,6 +347,9 @@ mod tests {
         assert_eq!(staged.listing.len(), 6);
         assert_eq!(staged.listing["pack/0"], file(1, 10));
         assert_eq!(staged.listing["releases"], file(4, 30));
+        assert!(is_state("build/uses/0123") && is_mutable("build/uses/0123"));
+        assert!(is_state("releases") && !is_state("_headers") && !is_state("pack/0"));
+        assert!(!is_mutable("pack/0") && !is_mutable("ingest/files"));
         // A second run with nothing new uploads nothing.
         let again = stage(&staged.listing, &local).unwrap();
         assert_eq!(again.upload, Vec::<String>::new());
