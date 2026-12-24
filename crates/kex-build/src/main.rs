@@ -12,6 +12,7 @@
 
 use kex_data::{Directory, Entry, Sink, Store, Writer};
 use kex_format::index::valid_path;
+use kex_format::paths;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::classify;
 use std::collections::HashMap;
@@ -259,6 +260,19 @@ fn build(
                 uses_start.elapsed().as_secs_f64()
             );
         }
+        let parts = paths::format_parts(tree.iter().map(|(path, _)| *path))
+            .ok_or_else(|| format!("{name}: a path appears twice"))?;
+        let mut path_parts = Vec::new();
+        let before_paths = writer.end();
+        for (n, part) in parts.iter().enumerate() {
+            path_parts.push((paths::tag(n), writer.append(part.as_bytes())?));
+        }
+        extra.extend(path_parts.iter().map(|(tag, at)| (&**tag, *at)));
+        println!(
+            "{name}: path index {} bytes in {} parts",
+            writer.end() - before_paths,
+            path_parts.len()
+        );
         let tables_start = writer.end();
         writer.release(name, &commit, &entries, &extra)?;
         println!(

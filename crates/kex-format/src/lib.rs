@@ -9,5 +9,6 @@ pub mod address;
 pub mod checked;
 pub mod defs;
 pub mod index;
+pub mod paths;
 pub mod site;
 pub mod text;

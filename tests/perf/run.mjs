@@ -1,5 +1,5 @@
 // Measurement harness for docs/requirements.md, production conditions 3 and 4.
-// Usage: node tests/perf/run.mjs [--rounds=20] [--timeout=10000] [--out=target/perf] [--gate]
+// Usage: node tests/perf/run.mjs [--rounds=20] [--timeout=10000] [--out=target/perf] [--gate] [--no-range]
 import {execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {mkdir, readFile, writeFile} from 'node:fs/promises';
@@ -37,8 +37,9 @@ export function p95(values) {
   return sorted[Math.ceil(sorted.length * 0.95) - 1];
 }
 
-// Serves target/pages the way GitHub Pages does: under /kex/, text and Wasm gzipped, no ranges.
-async function serve(root) {
+// Serves target/pages the way a static host does: under /kex/, text and Wasm gzipped. Pack chunks
+// honor a single byte range unless `ranges` is false, which stands for a host that ignores Range.
+async function serve(root, ranges) {
   const types = {html:'text/html', js:'text/javascript', css:'text/css', svg:'image/svg+xml', wasm:'application/wasm'};
   const cache = new Map();
   const load = path => {
@@ -54,6 +55,11 @@ async function serve(root) {
     try {
       if (!req.url.startsWith('/kex/') || !/^[\w.]+(\/[\w.]+){0,2}$/.test(path)) throw new Error('not found');
       const {type, raw, packed} = await load(path);
+      const range = ranges && !type && /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
+      if (range && +range[1] <= +range[2] && +range[2] < raw.length) {
+        return res.writeHead(206, {'Content-Type':'application/octet-stream', 'Cache-Control':'max-age=600',
+          'Content-Range':`bytes ${range[1]}-${range[2]}/${raw.length}`}).end(raw.subarray(+range[1], +range[2] + 1));
+      }
       const zip = packed && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
       res.writeHead(200, {'Content-Type':type || 'application/octet-stream', 'Cache-Control':'max-age=600',
         ...(zip && {'Content-Encoding':'gzip'})}).end(zip ? packed : raw);
@@ -71,8 +77,9 @@ async function serve(root) {
 function probe(auto) {
   const ok = ({results, path, line, symbol}) => {
     if (results) {
+      // A busy list is still waiting for the path index, so the search is not finished.
       const list = document.querySelector('#results');
-      return list && !list.hidden && [...list.querySelectorAll('a')].some(a =>
+      return list && !list.hidden && !list.ariaBusy && [...list.querySelectorAll('a')].some(a =>
         a.getAttribute('href').endsWith(`/${path}:L${line}`));
     }
     const source = document.querySelector('#source');
@@ -101,9 +108,9 @@ function probe(auto) {
   if (auto) window.__kex.arm(auto);
 }
 
-export async function measure({rounds = 20, timeout = 10000, root = 'target/pages',
+export async function measure({rounds = 20, timeout = 10000, root = 'target/pages', ranges = true,
   executablePath = process.env.CHROMIUM || '/usr/bin/chromium', log = () => {}} = {}) {
-  const {server, base} = await serve(root);
+  const {server, base} = await serve(root, ranges);
   const browser = await chromium.launch({executablePath});
   const url = (path, line) => `${base}#/linux/${rev}/${path}:L${line}`;
 
@@ -235,6 +242,7 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     if (os.availableParallelism() !== 4) deviations.push(`論理 CPU が ${os.availableParallelism()} 個（条件は 4）`);
     if (Math.abs(memory - 8) > 1) deviations.push(`RAM が ${memory.toFixed(1)} GiB（条件は 8 GiB）`);
     if (!scenarios.coldSearch.samples.some(s => s.bytes)) deviations.push('検索中の取得が 0 件。索引は初回に全て取得済みで、未取得の索引を使う検索はまだ測れていない');
+    if (!ranges) deviations.push('サーバーが Range を無視する設定（--no-range）。pack はチャンク単位で取得する');
     const first = scenarios.first;
     const checks = [
       ...Object.entries(scenarios).map(([name, s]) => [`${name}.p95`, s.p95 !== null && s.p95 <= s.limit]),
@@ -248,7 +256,7 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     return {
       schema:1, date:new Date().toISOString(), commit, rounds,
       environment:{chromium:version, cpus:os.availableParallelism(), memoryGiB:+memory.toFixed(1), platform:`${os.platform()} ${os.arch()}`,
-        node:process.version, network:{mbps:20, roundTripMs:network.latency}, viewport, site:root, deviations},
+        node:process.version, network:{mbps:20, roundTripMs:network.latency}, viewport, site:root, ranges, deviations},
       limits, scenarios,
       failed:checks.filter(([, ok]) => !ok).map(([name]) => name),
       pass:checks.every(([, ok]) => ok),
@@ -266,7 +274,7 @@ export function summary(report) {
   const lines = [
     `判定: ${report.pass ? '合格' : '不合格'}（${report.rounds} 周 × ${targets.length} シンボル、コミット ${report.commit.slice(0, 7)}、${report.date}）`,
     '',
-    `環境: Chromium ${env.chromium}、論理 CPU ${env.cpus}、RAM ${env.memoryGiB} GiB、${env.network.mbps} Mbps、往復 ${env.network.roundTripMs} ms、${env.viewport.width}×${env.viewport.height}、${env.site}（gzip あり）`,
+    `環境: Chromium ${env.chromium}、論理 CPU ${env.cpus}、RAM ${env.memoryGiB} GiB、${env.network.mbps} Mbps、往復 ${env.network.roundTripMs} ms、${env.viewport.width}×${env.viewport.height}、${env.site}（gzip あり、Range ${env.ranges === false ? 'なし' : 'あり'}）`,
     '',
     '| 条件 | 目標 (p95) | p95 | 中央値 | 最大 | 成功 | 失敗 |',
     '|---|---:|---:|---:|---:|---:|---:|',
@@ -290,8 +298,8 @@ export function summary(report) {
 
 if (import.meta.main) {
   const {values} = parseArgs({options:{rounds:{type:'string', default:'20'}, timeout:{type:'string', default:'10000'},
-    out:{type:'string', default:'target/perf'}, gate:{type:'boolean', default:false}}});
-  const report = await measure({rounds:Number(values.rounds), timeout:Number(values.timeout), log:line => console.error(line)});
+    out:{type:'string', default:'target/perf'}, gate:{type:'boolean', default:false}, 'no-range':{type:'boolean', default:false}}});
+  const report = await measure({rounds:Number(values.rounds), timeout:Number(values.timeout), ranges:!values['no-range'], log:line => console.error(line)});
   await mkdir(values.out, {recursive:true});
   await writeFile(`${values.out}/report.json`, JSON.stringify(report, null, 1) + '\n');
   await writeFile(`${values.out}/report.md`, summary(report));

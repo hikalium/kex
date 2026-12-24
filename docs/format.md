@@ -1,8 +1,7 @@
 # Published data format (version 2)
 
-This is the layout that `kex-build` writes and that `kex-data` reads. The
-browser still reads the older `v6.12/index.z` and `v6.12/source.pack`
-until it moves to this layout.
+This is the layout that `kex-build` writes and that `kex-data` and the
+browser read.
 
 Everything is served as static files. A reader needs plain `GET`, and
 uses `Range` when the server supports it.
@@ -83,6 +82,26 @@ or `empty`.
 Paths use `A-Z a-z 0-9 / . _ - , +` and space, the characters a permalink
 can carry.
 
+## Path search index
+
+```text
+<directory>/
+<name>
+```
+
+Every file path of the commit, without locations, for searching paths
+without reading every listing. A row ending in `/` starts a directory (`/`
+alone is the root) and the rows after it are the files directly inside,
+sorted by name as bytes. Directories are sorted by path as bytes. A
+directory without files of its own has no rows.
+
+The index is cut between directories into parts of about 256 KiB of text.
+Part `n` is the object that the release row names with the tag
+`paths.<n>`, `n` counted from 0, and the parts continue each other in
+order. `kex_format::paths` reads and writes them. A reader fetches all
+parts with the first search; for Linux v6.12 they are 6 parts and 370 KiB
+in the pack.
+
 ## Reading a file
 
 1. Fetch `releases` and find the row for the commit or the series.
@@ -98,8 +117,8 @@ and decompress. The result must be exactly `<size>` bytes.
 in Lean.
 
 For Linux v6.12 (86,680 files in 5,758 directories) the pack is 277 MB.
-The directory table and all listings together are 1.8 MB of it; one
-listing is typically a few hundred bytes.
+The directory table and all listings together are 1.8 MB of it; the table
+is 72 KiB and one listing is typically a few hundred bytes.
 
 ## Definition index
 

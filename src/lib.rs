@@ -55,31 +55,92 @@ impl Explorer {
         };
         (start <= end && loc.url() == hash).then_some(loc)
     }
+    /// The path that `hash` names in the full v6.12 tree, decoded.
+    fn indexed_path(&self, hash: &str) -> Option<String> {
+        if hash.is_empty() {
+            return Some(self.trees[0].definition("schedule")?.path.into());
+        }
+        let address = kex_format::address::parse(hash)?;
+        (address.commit == SHA).then(|| kex_format::address::decode(address.path))
+    }
+    /// The path of a saved link that may be listed before the listing of
+    /// its directory is loaded. Opening the link checks the file and lines.
+    fn plausible(&self, hash: &str) -> Option<String> {
+        let address = kex_format::address::parse(hash)?;
+        let (start, end) = (address.start, address.end);
+        let path = kex_format::address::decode(address.path);
+        let index = self.trees[0].catalog.as_ref()?;
+        (address.commit == SHA
+            && 0 < start
+            && start <= end
+            && kex_format::index::valid_path(&path)
+            && kex_format::address::format(SHA, &path, start, end) == hash
+            && index.plausible(&path))
+        .then_some(path)
+    }
+    /// What the browser must fetch before `hash` can be drawn: `want` and
+    /// one index object per row, `source` and the pieces of the file, or
+    /// `ready`. Empty when the hash names nothing in this release.
+    fn prepare(&self, hash: &str) -> String {
+        if let Some(index) = &self.trees[0].catalog
+            && let Some(path) = self.indexed_path(hash)
+        {
+            match index.missing(&path) {
+                None => return String::new(),
+                Some(wants) if !wants.is_empty() => return format!("want\n{}", wants.join("\n")),
+                Some(_) => {}
+            }
+        }
+        let Some(loc) = self.resolve(hash) else {
+            return String::new();
+        };
+        if loc.sha == SHA
+            && let Some(index) = &self.trees[0].catalog
+            && !self
+                .document
+                .as_ref()
+                .is_some_and(|doc| doc.path == loc.path)
+            && let Some(entry) = index.file(loc.path)
+        {
+            return format!("source {}", index.pieces(entry.at));
+        }
+        "ready".into()
+    }
     fn run(&mut self, action: u32) -> String {
         let input = std::mem::take(&mut self.input);
         if action == 4 {
-            let Some(loc) = self.resolve(&input) else {
-                return String::new();
-            };
-            if loc.sha == SHA
-                && let Some(index) = &self.trees[0].catalog
-                && !self
-                    .document
-                    .as_ref()
-                    .is_some_and(|doc| doc.path == loc.path)
-            {
-                let entry = &index.files[loc.path];
-                return format!("{}-{}", entry.offset, entry.offset + entry.packed - 1);
+            return self.prepare(&input);
+        }
+        if action == 11 {
+            // The release list. Only the first valid one is kept.
+            if self.trees[0].catalog.is_none() {
+                self.trees[0].catalog = String::from_utf8(std::mem::take(&mut self.buffer))
+                    .ok()
+                    .and_then(|list| Catalog::open(&list));
             }
-            return "ready".into();
+            return String::from(if self.trees[0].catalog.is_some() {
+                "ok"
+            } else {
+                ""
+            });
+        }
+        if action == 12 {
+            // An index object that an earlier answer asked for with `want`.
+            let bytes = std::mem::take(&mut self.buffer);
+            let index = self.trees[0].catalog.as_mut();
+            let taken = index.is_some_and(|index| index.deliver(&input, bytes));
+            return String::from(if taken { "ok" } else { "" });
         }
         if action == 5 {
             let Some(loc) = self.resolve(&input).filter(|l| l.sha == SHA) else {
                 return String::new();
             };
-            if let Some(index) = &self.trees[0].catalog {
-                self.document =
-                    Document::read(&index.files[loc.path], std::mem::take(&mut self.buffer));
+            if let Some(entry) = self.trees[0]
+                .catalog
+                .as_ref()
+                .and_then(|i| i.file(loc.path))
+            {
+                self.document = Document::read(entry, std::mem::take(&mut self.buffer));
                 if self.document.is_some() {
                     return "ready".into();
                 }
@@ -150,7 +211,18 @@ impl Explorer {
                 .unwrap_or_default(),
             9 => render::shell(tree, loc, &self.histories[at].view(loc.path)),
             10 => render::panels(tree, loc, doc, &self.histories[at].view(loc.path)),
-            6 => render::directory(tree, loc.path, &input),
+            6 => match tree
+                .catalog
+                .as_ref()
+                .and_then(|index| index.dir_want(&input))
+            {
+                Some(want) => format!("want\n{want}"),
+                None => render::directory(tree, loc.path, &input),
+            },
+            13 => match tree.catalog.as_ref().map(|index| index.paths_missing()) {
+                Some(wants) if !wants.is_empty() => format!("want\n{}", wants.join("\n")),
+                _ => "ready".into(),
+            },
             1 => render::search(tree, input.trim(), doc),
             2 => self
                 .trees
@@ -175,6 +247,10 @@ impl Explorer {
                     let t = self.trees.iter().find(|t| t.sha == saved.sha).unwrap();
                     render::bookmark(t, saved)
                 })
+                .or_else(|| {
+                    let path = self.plausible(&input)?;
+                    Some(render::saved(&self.trees[0], &input, &path))
+                })
                 .unwrap_or_default(),
             _ => String::new(),
         }
@@ -187,20 +263,6 @@ pub extern "C" fn buffer(size: usize) -> *mut u8 {
     APP.with_borrow_mut(|app| {
         app.buffer.resize(size, 0);
         app.buffer.as_mut_ptr()
-    })
-}
-#[unsafe(no_mangle)]
-pub extern "C" fn install_index() -> bool {
-    APP.with_borrow_mut(|app| {
-        if app.trees[0].catalog.is_some() {
-            return false;
-        }
-        let Ok(index) = String::from_utf8(std::mem::take(&mut app.buffer)) else {
-            return false;
-        };
-        // Catalog paths live for the lifetime of this Wasm instance, unlike document contents.
-        app.trees[0].catalog = Catalog::parse(index.leak());
-        app.trees[0].catalog.is_some()
     })
 }
 #[unsafe(no_mangle)]

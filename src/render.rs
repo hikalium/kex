@@ -1,4 +1,4 @@
-use crate::catalog::{Document, PAGE, encode};
+use crate::catalog::{Document, Item, PAGE, encode};
 use crate::mail::{View, section};
 use crate::source::{Location, Text, Tree, tokens};
 use std::fmt::Write;
@@ -50,10 +50,11 @@ pub fn directory(t: &Tree, current: Text, dir: &str) -> String {
         }
     };
     if let Some(index) = &t.catalog {
-        if let Some(children) = index.dirs.get(dir) {
-            for path in children {
-                child(path);
-            }
+        for item in index.items(dir).unwrap_or_default() {
+            child(match item {
+                Item::Dir(path) => path,
+                Item::File(entry) => entry.path,
+            });
         }
     } else {
         let mut last = "";
@@ -289,12 +290,15 @@ pub fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
 }
 
 pub fn bookmark(t: &Tree, loc: Location) -> String {
-    let lines = loc.url();
-    let (_, range) = lines.rsplit_once(':').unwrap();
+    saved(t, &loc.url(), loc.path)
+}
+
+/// A link to `hash`, which selects lines of `path`. Both must be checked.
+pub fn saved(t: &Tree, hash: &str, path: &str) -> String {
+    let (_, range) = hash.rsplit_once(':').unwrap();
     format!(
-        "<a href='{lines}'>{}<span>{}<small>{} · {range}</small></span></a>",
-        file_icon(loc.path),
-        loc.path,
+        "<a href='{hash}'>{}<span>{path}<small>{} · {range}</small></span></a>",
+        file_icon(path),
         t.version
     )
 }
@@ -332,18 +336,18 @@ pub fn search(t: &Tree, q: &str, doc: Option<&Document>) -> String {
     }
     let mut paths = Vec::new();
     let mut add_file = |path: Text, lower: &str| {
-        if lower.contains(&q) {
-            let exact = lower == q || lower.rsplit('/').next() == Some(q.as_str());
-            paths.push(((!exact, usize::from(path != original), path.len()), path));
-        }
+        let exact = lower == q || lower.rsplit('/').next() == Some(q.as_str());
+        paths.push(((!exact, usize::from(path != original), path.len()), path));
     };
     if let Some(index) = &t.catalog {
-        for entry in index.files.values() {
-            add_file(entry.path, &entry.lower);
-        }
+        // Nothing until the browser has fetched the path search index.
+        index.matching(&q, &mut add_file);
     } else {
         for path in files(t) {
-            add_file(path, &path.to_ascii_lowercase());
+            let lower = path.to_ascii_lowercase();
+            if lower.contains(&q) {
+                add_file(path, &lower);
+            }
         }
     }
     let mut count = results.len() + paths.len();
@@ -469,8 +473,7 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
         )
         .unwrap();
     }
-    let jump = if let Some(index) = &t.catalog {
-        let e = &index.files[loc.path];
+    let jump = if let Some(e) = t.catalog.as_ref().and_then(|index| index.file(loc.path)) {
         let label = match e.kind {
             "hex" => "Hex · ",
             "empty" => "Empty · ",
