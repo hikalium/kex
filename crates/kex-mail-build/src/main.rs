@@ -7,6 +7,9 @@
 //! index from all state files. Git is called as a child process; no mail
 //! body is stored and nothing from the archive is run.
 
+use kex_data::mail::{Mail, TAG};
+use kex_data::{Directory, Sink, Site, Store, Writer};
+use kex_format::site::{self, Releases};
 use kex_mail::build::{self, Counts, Shard};
 use kex_mail::header;
 use kex_mail::index::{
@@ -27,12 +30,18 @@ kex-mail-build - index the mails of public-inbox archives
 
 Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
                               --state <dir>
-       kex-mail-build index --state <dir> --out <dir> [--since <YYYY-MM-DD>]
+       kex-mail-build index --state <dir> (--out <dir> | --data <dir> [--rev <rev>])
+                            [--since <YYYY-MM-DD>]
        kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
 extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
-index    writes <out>/mail.z and <out>/mail.pack from every file in <state>
+index    builds the index from every file in <state>. --out writes it to
+         <out>/mail.z and <out>/mail.pack. --data appends it to the pack of
+         a data directory that kex-build wrote and names it in the release
+         list on the commit --rev, or on the first commit of the list. When
+         the data directory already holds the index of the same state, the
+         pack does not grow.
 covers   counts how many of the Message-IDs in <file>, one per line, each
          list's state files hold and how many each list adds to the lists
          before it, and writes the Message-IDs none holds to --missing
@@ -504,10 +513,124 @@ fn verify(out: &Path, records: &[Record], counts: Counts) -> io::Result<()> {
     Ok(())
 }
 
+fn data_error(e: kex_data::Error) -> io::Error {
+    other(e.to_string())
+}
+
+/// kex-build's record of the data directory; its first line is the end of
+/// the pack.
+const PACK_END: &str = "build/blobs";
+
+/// Builds the index into the pack of the data directory `data` and names
+/// it on a commit of the release list. Returns what to tell the caller.
+fn in_data(
+    data: &Path,
+    rev: Option<&str>,
+    since: i64,
+    sources: Vec<Source>,
+    records: Vec<Record>,
+    deleted: &HashSet<String>,
+) -> io::Result<String> {
+    let dir = Directory(data.to_path_buf());
+    let (list, commit, old) = {
+        let site = Site::open(&dir).map_err(data_error)?;
+        let commit = match rev {
+            Some(rev) => site.release(rev).map_err(data_error)?.commit().to_string(),
+            None => (site.releases().first())
+                .map(|row| row.commit.clone())
+                .ok_or_else(|| other("the data directory publishes no commit"))?,
+        };
+        let tagged = |row: &site::Release| {
+            let at = row.extra.iter().find(|(tag, _)| tag == TAG)?.1;
+            Some((row.commit.clone(), at))
+        };
+        // The index of the same state is already there: name it again.
+        let old = site.releases().iter().find_map(tagged).filter(|(_, at)| {
+            Mail::in_pack(&site, *at)
+                .is_ok_and(|mail| mail.root.since == since && mail.root.sources == sources)
+        });
+        let list = site::parse_releases(&site::format_releases(&Releases {
+            chunk: site.chunk(),
+            rows: site.releases().to_vec(),
+        }))
+        .ok_or_else(|| other("malformed release list"))?;
+        (list, commit, old)
+    };
+    if let Some((on, _)) = &old
+        && *on == commit
+    {
+        return Ok(format!("unchanged: {commit} already names this index"));
+    }
+    let state = String::from_utf8(dir.get(PACK_END).map_err(data_error)?)
+        .map_err(|_| other(format!("{PACK_END} is not UTF-8")))?;
+    let (first, blobs) = state.split_once('\n').unwrap_or((&state, ""));
+    let end: u64 = first
+        .strip_prefix("end ")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| other(format!("malformed {PACK_END}")))?;
+    let mut writer = Writer::resume(dir, list, end).map_err(data_error)?;
+
+    let records = build::unique(records, deleted);
+    let (at, said) = match old {
+        Some((on, at)) => (at, format!("carried the index from {on} to {commit}")),
+        None => {
+            let mut shards = Vec::new();
+            let counts = build::build(&records, &mut |shard, text| {
+                shards.push((shard, text.to_string()));
+            });
+            let root = Root {
+                messages: counts.messages,
+                threads: counts.threads,
+                since,
+                sources,
+                id_digits: counts.id_digits,
+                series_digits: counts.series_digits,
+                ..Root::default()
+            };
+            let shards: Vec<(Shard, &str)> = shards.iter().map(|(s, t)| (*s, t.as_str())).collect();
+            let at = writer.mail(&root, &shards).map_err(data_error)?;
+            let said = format!(
+                "mails: {}\nthreads: {}\nin the pack: {} bytes, named on {commit}",
+                counts.messages,
+                counts.threads,
+                writer.end() - end
+            );
+            (at, said)
+        }
+    };
+    writer.attach(&commit, TAG, at).map_err(data_error)?;
+    writer.flush().map_err(data_error)?;
+    // kex-build continues the pack where this record says it ends.
+    let state = format!("end {}\n{blobs}", writer.end());
+    (writer.sink().put(PACK_END, state.as_bytes())).map_err(data_error)?;
+    let dir = writer.finish().map_err(data_error)?;
+
+    // Read back what a reader will see.
+    let site = Site::open(&dir).map_err(data_error)?;
+    let mail = Mail::of(&site, &dir).map_err(data_error)?;
+    let step = (records.len() / 1000).max(1);
+    for record in records.iter().step_by(step) {
+        let thread = mail.thread(&record.id).map_err(data_error)?;
+        if !thread.iter().any(|m| m.id == record.id) {
+            return Err(other(format!("{} is not in its thread", record.id)));
+        }
+    }
+    if mail.root.messages != records.len() {
+        return Err(other("the stored index is not the one that was built"));
+    }
+    Ok(said)
+}
+
 fn index(words: &[String]) -> Result<io::Result<()>, String> {
-    let found = options(words, &["--state", "--out", "--since"])?;
+    let found = options(words, &["--state", "--out", "--since", "--data", "--rev"])?;
     let dir = PathBuf::from(need(&found[0], "--state")?);
-    let out = PathBuf::from(need(&found[1], "--out")?);
+    let (out, data) = match (&found[1], &found[3]) {
+        (Some(out), None) if found[4].is_none() => (PathBuf::from(out), None),
+        (None, Some(data)) => (PathBuf::new(), Some(PathBuf::from(data))),
+        (Some(_), None) => return Err("--rev goes with --data".into()),
+        _ => return Err("give one of --out and --data".into()),
+    };
+    let rev = found[4].clone();
     let since = match &found[2] {
         Some(day) => day_start(day).ok_or("--since needs a day as YYYY-MM-DD")?,
         None => 0,
@@ -550,6 +673,12 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
         }
         drop(states);
         let read = records.len();
+        if let Some(data) = &data {
+            let said = in_data(data, rev.as_deref(), since, sources, records, &deleted)?;
+            println!("{said}");
+            println!("time: {:.1} s", started.elapsed().as_secs_f64());
+            return Ok(());
+        }
         let records = build::unique(records, &deleted);
 
         fs::create_dir_all(&out)?;

@@ -7,9 +7,14 @@ use kex_format::address;
 use kex_format::checked;
 use std::io::{self, Write};
 
+mod def;
 mod history;
 mod http;
+mod lines;
 mod mail;
+mod refs;
+mod text;
+mod uses;
 
 pub const USAGE: &str = "\
 kex - read published kex data
@@ -22,13 +27,40 @@ Commands:
   cat <position> [-C <n>]   print a file, or lines with <n> lines of context
   stat <position>           describe a file
   verify [<rev>]            read every file and check it against its listing
+  refs <position> [--kind <kind>]
+                            list cross references (kind: maintained-by)
   log <rev>:<path>          list the commits that changed a file, with mails
+  log <position>            with lines: list the commits that last changed them
   commit [<rev>] <commit>   describe a commit and what it relates to
   mail [<rev>] <mail>       find the commits that link to a mail
   thread <mail>             show the thread of a mail and the versions of its series
+  def <rev> <name> [--arch <arch>]
+                            list where a name is defined: position, kind,
+                            name, #if condition and Kbuild condition of
+                            each candidate
+  uses <rev> <name>         print the lines that mention an identifier, as
+                            path:line:text (--files: lines per file, --count:
+                            totals, both without reading sources; -n <n>:
+                            stop after <n> rows)
+  search <rev> <text>       print the lines that contain a text, as
+                            path:line:text; letters match in either case
+                            (-n <n>: lines per page, 20 unless given;
+                            --after <position>: the page after the one that
+                            ended with that position; --cost: also print
+                            what the search fetched)
 
 <mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
 mail search every release that has a history index.
+
+def finds functions, variables, types, enumerators, macros and assembly
+labels, including the ones that known kernel macros generate. It reads every
+#if branch, so a name can have several candidates. The Kbuild condition is
+the CONFIG_ condition under which the Makefiles compile the file (1: always;
+empty: Kbuild does not compile it, as for a header); several rules are
+separated by a semicolon. With --arch (x86_64, arm64, riscv64 or ppc64) the
+candidates of that architecture come first and a last column says applies
+or other; other marks a candidate in another architecture's directory, or
+one whose #if condition or Kbuild condition is false on <arch>.
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
@@ -142,6 +174,19 @@ struct Options {
     json: bool,
     recursive: bool,
     context: usize,
+    arch: Option<String>,
+    /// `kex refs`: the kind of cross reference to list.
+    kind: Option<String>,
+    /// `kex uses`: one row per file.
+    files: bool,
+    /// `kex uses`: totals only.
+    count: bool,
+    /// `kex uses` and `kex search`: the most rows to print.
+    limit: Option<usize>,
+    /// `kex search`: where the last page ended.
+    after: Option<String>,
+    /// `kex search`: also print what the search fetched.
+    cost: bool,
     words: Vec<String>,
 }
 
@@ -151,6 +196,13 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         json: false,
         recursive: false,
         context: 0,
+        arch: None,
+        kind: None,
+        files: false,
+        count: false,
+        limit: None,
+        after: None,
+        cost: false,
         words: Vec::new(),
     };
     let mut args = args.iter();
@@ -158,9 +210,28 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         match arg.as_str() {
             "--json" => o.json = true,
             "-r" | "--recursive" => o.recursive = true,
+            "--files" => o.files = true,
+            "--count" => o.count = true,
+            "--cost" => o.cost = true,
+            "--after" => match args.next() {
+                Some(position) => o.after = Some(position.clone()),
+                None => return usage("--after needs the position that the last page printed"),
+            },
+            "-n" | "--limit" => match args.next().and_then(|n| number(n)) {
+                Some(n) => o.limit = Some(n),
+                None => return usage("-n needs a number of rows"),
+            },
             "--data" => match args.next() {
                 Some(dir) => o.data = dir.clone(),
                 None => return usage("--data needs a directory or a URL"),
+            },
+            "--arch" => match args.next() {
+                Some(arch) => o.arch = Some(arch.clone()),
+                None => return usage(format!("--arch needs one of {}", def::arch_names())),
+            },
+            "--kind" => match args.next() {
+                Some(kind) => o.kind = Some(kind.clone()),
+                None => return usage("--kind needs a kind of cross reference"),
             },
             "-C" | "--context" => match args.next().and_then(|n| number(n)) {
                 Some(n) => o.context = n,
@@ -388,12 +459,16 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["stat", _]
             | ["verify"]
             | ["verify", _]
+            | ["refs", _]
             | ["log", _]
             | ["commit", _]
             | ["commit", _, _]
             | ["mail", _]
             | ["mail", _, _]
             | ["thread", _]
+            | ["def", _, _]
+            | ["uses", _, _]
+            | ["search", _, _]
     );
     if !known {
         return usage(format!(
@@ -413,10 +488,14 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["stat", arg] => stat(out, &o, site, arg),
         ["verify"] => verify(out, &o, site, None),
         ["verify", rev] => verify(out, &o, site, Some(rev)),
+        ["refs", arg] => refs::refs(out, &o, site, arg),
+        ["uses", rev, name] => uses::uses(out, &o, site, rev, name),
+        ["search", rev, words] => text::search(out, &o, site, rev, words),
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
-        ["thread", arg] => mail::thread(out, &o, store.as_ref(), arg),
+        ["thread", arg] => mail::thread(out, &o, site, store.as_ref(), arg),
+        ["def", rev, name] => def::def(out, &o, site, rev, name),
         _ => unreachable!("checked above"),
     }
 }

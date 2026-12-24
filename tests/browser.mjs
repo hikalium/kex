@@ -103,6 +103,8 @@ test('full release: directory, paths, link targets, binary, empty and last lines
     await p.waitForSelector(`[data-path="${path}"] .selected`);
   };
   await p.fill("#query", "sched");
+  assert.ok(await p.isVisible('#results [role=status]:text("Searching file paths")'));
+  await p.waitForSelector('#results:not([aria-busy])');
   assert.equal(await p.locator("#results a[href*='kernel/sched/rt.c:']").count(),1);
   assert.equal(await p.locator("#results a[href*='include/linux/sched.h:']").count(),1);
   await p.keyboard.press("Escape");
@@ -139,11 +141,16 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.waitForSelector('#toast:text("same excerpt")');
 });
 
-test('local server serves explicit ranges only', async () => {
-  const url = origin + '/v6.12/source.pack';
-  for (const Range of ['bytes=9-1','bytes=0-999999999','bytes=1-2,4-5','']) {
+test('local server serves whole chunks and explicit ranges', async () => {
+  const url = origin + '/data/pack/0';
+  for (const Range of ['bytes=9-1','bytes=0-999999999','bytes=1-2,4-5']) {
     assert.equal((await fetch(url,{headers:{Range}})).status,416);
   }
+  const all = await fetch(url);
+  assert.equal(all.status,200);
+  assert.equal((await all.arrayBuffer()).byteLength,1024 * 1024);
+  assert.equal((await fetch(origin + '/data/pack/999999')).status,404);
+  assert.equal((await fetch(origin + '/data/build/blobs')).status,404);
   const res = await fetch(url,{headers:{Range:'bytes=0-99'}});
   assert.equal(res.status,206);
   assert.match(res.headers.get('Content-Range'),/^bytes 0-99\//);
@@ -156,7 +163,7 @@ test('only source content waits for a file; the tree stays live across switches 
   await p.locator('[title="kernel/sched/fair.c"]').scrollIntoViewIfNeeded();
   const top = await tree.evaluate(el => el.scrollTop);
   const pending = Promise.withResolvers();
-  await p.route('**/source.pack', route => pending.resolve(route), {times:1});
+  await p.route('**/data/pack/*', route => pending.resolve(route), {times:1});
   await p.click('[title="kernel/sched/fair.c"]');
   const request = await pending.promise;
   assert.ok(await tree.evaluate(el => el.isConnected), 'file switch removed the file tree');
@@ -178,7 +185,7 @@ test('only source content waits for a file; the tree stays live across switches 
   assert.ok(await tree.evaluate(el => el.isConnected));
   await p.context().setOffline(false);
   const retry = Promise.withResolvers();
-  await p.route('**/source.pack', route => retry.resolve(route), {times:1});
+  await p.route('**/data/pack/*', route => retry.resolve(route), {times:1});
   await p.click('#retry');
   const retried = await retry.promise;
   await p.click('[data-dir="Documentation/"]>summary');
@@ -222,6 +229,14 @@ test('a file shows the lines near the selection first and keeps them for later s
   assert.equal(await p.locator('.selected').count(), 14);
   assert.equal(await p.locator('.line').count(), 2048);
   assert.equal(await p.locator('.page').count(), 2);
+  await p.setViewportSize({width:700, height:860});
+  const left = (await p.locator('.selected .num').first().boundingBox()).x;
+  await p.locator('#code').evaluate(el => { el.scrollLeft = 150; });
+  await p.waitForSelector('#code.pan');
+  assert.equal(await p.locator('#code').evaluate(el => el.scrollLeft), 150);
+  assert.equal((await p.locator('.selected .num').first().boundingBox()).x, left);
+  await p.locator('#code').evaluate(el => { el.scrollLeft = 0; });
+  await p.waitForSelector('#code:not(.pan)');
 });
 
 test('tree keeps shared folders across versions and reveals a collapsed selection', async t => {
@@ -236,4 +251,236 @@ test('tree keeps shared folders across versions and reveals a collapsed selectio
   await p.click('.num[href$=L6765]');
   await p.waitForSelector('[data-range=L6765] .selected');
   assert.ok(await p.isVisible('.tree [aria-current=true]'));
+});
+
+test('the selected lines name the commits that last changed them', async t => {
+  const p = await launch(t, 1280);
+  // schedule() opens at its first line, which one commit changed last.
+  const first = '#changes article:first-of-type';
+  await p.waitForSelector(`${first} a[href^="https://lore.kernel.org/all/"]`);
+  assert.equal(await p.textContent('#changes .count'), '1');
+  assert.match(await p.textContent(`${first} a`), /sched: Extract __schedule_loop\(\)/);
+  assert.equal(await p.textContent(`${first} .meta a[href^="#/linux/"]`), '6775');
+  // A wider selection names more commits, each with the lines it changed.
+  await p.click('.num[href$=":L6800"]', {modifiers:['Shift']});
+  await p.waitForFunction(() => Number(document.querySelector('#changes .count')?.textContent) > 1);
+  const rows = await p.$$eval('#changes article', all => all.length);
+  assert.equal(rows, Number(await p.textContent('#changes .count')));
+  // A run of lines in the panel selects those lines.
+  const run = await p.getAttribute(`${first} .meta a[href^="#/linux/"]`, 'href');
+  await p.click(`${first} .meta a[href^="#/linux/"]`);
+  await p.waitForFunction(hash => location.hash === hash, run);
+  await p.waitForSelector('#changes article');
+  // The sample of the older release has no line index, and no panel.
+  await p.selectOption('#version', 'v6.6');
+  await p.waitForSelector('#source[data-version="v6.6"]');
+  await p.waitForSelector('#mails article');
+  assert.equal(await p.isHidden('#changes'), true);
+});
+
+test('a name in the code or the search box leads to its definitions from the index', async t => {
+  const p = await launch(t, 1440);
+  // The middle of the first occurrence of `word` as a whole name on line `n`.
+  const at = (n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const found = new RegExp(`\\b${word}\\b`).exec(node.data);
+      if (!found) continue;
+      const range = document.createRange();
+      range.setStart(node, found.index);
+      range.setEnd(node, found.index + word.length);
+      const box = range.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    }
+  }, word);
+  // Two candidates under opposite conditions: the reader chooses.
+  const [x, y] = await at(6780, 'lockdep_assert');
+  await p.mouse.move(x, y);
+  await p.waitForSelector('main.pointing');
+  await p.mouse.click(x, y);
+  await p.waitForSelector('#choices:not([hidden]) a');
+  assert.equal(await p.textContent('#choices h3'), '2 definitions of lockdep_assert');
+  assert.deepEqual(await p.locator('#choices small').allTextContents(),
+    ['macro · if defined(CONFIG_LOCKDEP)', 'macro · if !defined(CONFIG_LOCKDEP)']);
+  const box = await p.locator('#choices').boundingBox();
+  assert.ok(box.y > y && box.x + box.width <= 1440 && box.y + box.height <= 860);
+  await p.keyboard.press('Escape');
+  await p.waitForSelector('#choices', {state:'hidden'});
+  await p.mouse.click(x, y);
+  await p.click('#choices a >> nth=1');
+  await p.waitForSelector('[data-path="include/linux/lockdep.h"][data-range=L389] .selected');
+  assert.ok(await p.isHidden('#choices'));
+  // The Context panel keeps the other candidate within reach.
+  assert.equal(await p.getAttribute('#candidates a >> nth=1', 'aria-current'), 'true');
+  await p.click('#candidates a >> nth=0');
+  await p.waitForSelector('[data-range=L278] .selected');
+  assert.equal(await p.getAttribute('#candidates a >> nth=0', 'aria-current'), 'true');
+  await p.goBack();
+  await p.goBack();
+  await p.waitForSelector('[data-path="kernel/sched/core.c"][data-range=L6775] .selected');
+  assert.equal(await p.locator('#candidates').count(), 0);
+  // A name without a definition, a keyword and a click past the end of a line.
+  await p.mouse.click(...await at(6780, 'tsk'));
+  await p.waitForSelector('#toast:text("No definition of tsk")');
+  const end = await p.locator('.line:has(.num[href$=":L6780"]) code').boundingBox();
+  await p.mouse.click(end.x + end.width + 200, end.y + 5);
+  await p.mouse.click(...await at(6783, 'if'));
+  assert.ok(await p.isHidden('#choices'));
+  assert.match(p.url(), /core\.c:L6775$/);
+  // One unconditional candidate in generic kernel code, beside copies under tools/: open it.
+  await p.evaluate(() => { location.hash = location.hash.replace('kernel/sched/core.c:L6775', 'fs/open.c:L1438'); });
+  await p.waitForSelector('[data-path="fs/open.c"] .selected code');
+  await p.mouse.click(...await at(1438, 'AT_FDCWD'));
+  await p.waitForSelector('[data-path="include/uapi/linux/fcntl.h"][data-range=L93] .selected');
+  assert.match(await p.textContent('.selected code'), /#define AT_FDCWD/);
+  assert.equal(await p.textContent('#candidates summary'), '4 definitions of AT_FDCWD');
+  // The search box lists the candidates first.
+  await p.fill('#query', 'MAX_NUMNODES');
+  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
+  assert.ok(await p.locator('#results a').first().evaluate(a => a.classList.contains('chosen')));
+  await p.press('#query', 'Enter');
+  await p.waitForSelector('[data-path="include/linux/numa.h"][data-range=L13] .selected');
+});
+
+test('a click on a name counts its references, and the list leads to each line', async t => {
+  const p = await launch(t, 1440);
+  const [x, y] = await p.locator('.line:has(.num[href$=":L6780"]) code').evaluate(code => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const at = node.data.indexOf('sched_rt_mutex');
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 5);
+      const box = range.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    }
+  });
+  // The count needs no file; the lines are read when they are asked for.
+  await p.mouse.click(x, y);
+  await p.waitForSelector('#uses summary:has-text("References to sched_rt_mutex 5")');
+  assert.equal(await p.textContent('#uses .status'), 'In 2 files, in path order.');
+  assert.equal(await p.locator('#uses .ref').count(), 0);
+  await p.click('#more-uses');
+  await p.waitForSelector('#uses .ref');
+  const places = await p.locator('#uses .ref small').allTextContents();
+  assert.deepEqual(places, ['include/linux/sched.h:961', 'kernel/sched/core.c:6780', 'kernel/sched/core.c:7059', 'kernel/sched/core.c:7065', 'kernel/sched/core.c:7072']);
+  assert.equal(await p.textContent('#uses .ref code'), 'unsigned sched_rt_mutex:1;');
+  assert.equal(await p.locator('#more-uses').count(), 0);
+  // The list stays while the reader walks it, and marks the line that is shown.
+  await p.click('#uses .ref[href$="core.c:L7065"]');
+  await p.waitForSelector('[data-range=L7065] .selected');
+  assert.equal(await p.textContent('#uses .ref[aria-current=true] small'), 'kernel/sched/core.c:7065');
+  await p.click('#uses .ref[href$="sched.h:L961"]');
+  await p.waitForSelector('[data-path="include/linux/sched.h"][data-range=L961] .selected');
+  assert.equal(await p.locator('#uses .ref').count(), 5);
+});
+
+test('the Maintainers section reads MAINTAINERS when it is opened and follows the file', async t => {
+  const p = await launch(t, 1440);
+  // Closed until the reader asks: the file is not fetched for every visitor.
+  assert.equal(await p.locator('#maintainers[open]').count(), 0);
+  await p.click('#maintainers summary');
+  await p.waitForSelector('#maintainers article');
+  const sections = await p.locator('#maintainers article > a:first-child').allTextContents();
+  assert.deepEqual(sections, ['SCHEDULER', 'THE REST']);
+  assert.equal(await p.textContent('#maintainers .count'), '2');
+  const people = await p.locator('#maintainers article').first().locator('.meta').allTextContents();
+  assert.ok(people.includes('maintainer: Ingo Molnar <mingo@redhat.com>'));
+  assert.ok(people.includes('list: linux-kernel@vger.kernel.org'));
+  assert.equal(await p.getAttribute('#maintainers a.meta:has-text("list: linux-kernel")', 'href'), 'https://lore.kernel.org/linux-kernel/');
+  // The section stays open for the next file, without another fetch of MAINTAINERS.
+  await p.goto(origin + '/?tracking=discard#/linux/adc218676eef25575469234709c2d87185ca223a/fs/open.c:L1438');
+  await p.reload();
+  await p.waitForSelector('[data-path="fs/open.c"] .selected');
+  await p.click('#maintainers summary');
+  await p.waitForSelector('#maintainers article');
+  await p.click('.tree a[title="README"]');
+  await p.waitForSelector('[data-path=README] .selected');
+  await p.waitForSelector('#maintainers[open] article');
+  assert.deepEqual(await p.locator('#maintainers article > a:first-child').allTextContents(), ['THE REST']);
+  // The evidence leads to the line of MAINTAINERS that matched.
+  const evidence = await p.getAttribute('#maintainers article > a:first-child', 'href');
+  assert.match(evidence, /\/MAINTAINERS:L\d+$/);
+  await p.click('#maintainers article > a:first-child');
+  await p.waitForSelector('[data-path=MAINTAINERS] .selected');
+  assert.match(await p.textContent('.selected code'), /^F:\s+\*/);
+  // Closing it stops the lookups.
+  await p.click('#maintainers summary');
+  await p.click('.tree a[title="README"]');
+  await p.waitForSelector('[data-path=README] .selected');
+  assert.equal(await p.locator('#maintainers[open]').count(), 0);
+});
+
+test('every commit of the release list opens from the version menu and by its permalink', async t => {
+  const browser = await chromium.launch({executablePath});
+  const errors = [];
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const p = await browser.newPage({viewport:{width:1440, height:860}});
+  p.setDefaultTimeout(5000);
+  p.on('pageerror', error => errors.push(error.message));
+  // Two more commits that share the files of v6.12: the latest of a series
+  // `master`, and an older commit of the same series.
+  const [latest, older] = ['1', '2'].map(digit => digit.repeat(40));
+  await p.route('**/data/releases', async route => {
+    const list = await (await route.fetch()).text();
+    const [head, row] = list.split('\n');
+    const copy = commit => row.replace(/^[^\t]+\t[^\t]+/, 'master\t' + commit);
+    // The older commit keeps its source alone, as retention leaves it.
+    const bare = copy(older).split('\t').slice(0, 3).join('\t');
+    await route.fulfill({body:[head, row, copy(latest), bare, ''].join('\n')});
+  });
+  await p.goto(origin + '/?tracking=discard');
+  await p.waitForSelector('[data-range=L6775] .selected');
+  const options = () => p.locator('#version option').allTextContents();
+  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master']);
+  // The switch keeps the file and the lines when the other commit has them.
+  await p.selectOption('#version', 'master');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/kernel/sched/core.c:L6775"] .selected`);
+  assert.equal(await p.textContent('#release'), 'master · ' + latest.slice(0, 12));
+  assert.equal(await p.locator('#version').inputValue(), latest);
+  assert.match(await p.title(), /Linux master/);
+  assert.equal(await p.locator('#limited').count(), 0);
+  // Definitions come from the index of the commit that is shown.
+  await p.keyboard.press('/');
+  await p.keyboard.type('MAX_NUMNODES');
+  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
+  assert.ok((await p.getAttribute('#results a', 'href')).startsWith(`#/linux/${latest}/`));
+  await p.keyboard.press('Escape');
+  await p.click('.tree a[title=README]');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/README:L1"] .selected`);
+  // A permalink to an older commit of a series opens, and the menu says which commit it is.
+  await p.goto(origin + `/?tracking=discard#/linux/${older}/fs/open.c:L1438`);
+  await p.waitForSelector('[data-path="fs/open.c"][data-range=L1438] .selected');
+  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master', 'master @ ' + older.slice(0, 12)]);
+  assert.equal(await p.locator('#version').inputValue(), older);
+  // The older commit has no indexes: its source opens, the page says what
+  // is missing, and a click on a name says so instead of doing nothing.
+  assert.match(await p.textContent('#limited'), /This commit is published without some of its indexes\. Not available here: definitions, file name search, commit history\./);
+  const word = await p.locator('.line:has(.num[href$=":L1438"]) code').evaluate(code => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const at = node.data.indexOf('AT_FDCWD');
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 8);
+      const box = range.getBoundingClientRect();
+      return {x:box.x + box.width / 2, y:box.y + box.height / 2};
+    }
+  });
+  await p.mouse.click(word.x, word.y);
+  await p.waitForSelector('#toast:text("Definitions are not published for this commit")');
+  await p.click('#limited button');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/fs/open.c:L1438"] .selected`);
+  assert.equal(await p.locator('#limited').count(), 0);
+  // A sample tree and back: the place that only the samples know leads to a file the commit has.
+  await p.selectOption('#version', 'v6.6');
+  await p.waitForSelector('[data-version="v6.6"]');
+  assert.equal(await p.textContent('#release'), 'v6.6 · Sample');
+  await p.selectOption('#version', 'master');
+  await p.waitForSelector(`[data-hash^="#/linux/${latest}/"] .selected`);
 });

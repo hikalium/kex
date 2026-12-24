@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli", "crates/kex-build", "crates/kex-ingest", "crates/kex-verify", "crates/kex-scan", "crates/kex-kbuild", "crates/kex-history", "crates/kex-history-build", "crates/kex-mail", "crates/kex-mail-build"]
+members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli", "crates/kex-build", "crates/kex-ingest", "crates/kex-verify", "crates/kex-scan", "crates/kex-kbuild", "crates/kex-history", "crates/kex-history-build", "crates/kex-defcheck", "crates/kex-uses", "crates/kex-mail", "crates/kex-mail-build", "crates/kex-lines", "crates/kex-lines-build", "crates/kex-maintainers", "crates/kex-text"]
 # kex-core is its own workspace so that Charon can read it alone.
 exclude = ["crates/kex-core"]
 
@@ -20,6 +20,8 @@ panic = "abort"
 
 [dependencies]
 kex-format = { path = "crates/kex-format" }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-miniz_oxide = "0.9"
+kex-history = { path = "crates/kex-history" }
+kex-lines = { path = "crates/kex-lines" }
+kex-maintainers = { path = "crates/kex-maintainers" }
+kex-text = { path = "crates/kex-text" }
+kex-uses = { path = "crates/kex-uses" }

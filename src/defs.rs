@@ -1,0 +1,465 @@
+//! Definition candidates of a name, read from the published definition index
+//! (`docs/format.md`, "Definition index"): the table of a commit and one bucket.
+
+use crate::source::Location;
+use kex_format::site::Location as Object;
+use kex_format::{address, defs};
+use std::fmt::Write;
+
+/// One candidate, as the index records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub kind: &'static str,
+    pub path: String,
+    pub line: usize,
+    /// The `#if` condition of the line, or empty when it is unconditional.
+    pub condition: String,
+}
+
+/// The candidates of the last name that was looked up, best first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    pub commit: String,
+    pub name: String,
+    pub rows: Vec<Candidate>,
+    /// Whether the first row is the one to open without asking.
+    pub direct: bool,
+}
+
+/// What an object of the index is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Table,
+    Bucket,
+    /// The paths whose rows in the base index are void.
+    Gone,
+}
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Table => "table",
+            Role::Bucket => "bucket",
+            Role::Gone => "gone",
+        }
+    }
+    pub fn parse(name: &str) -> Option<Self> {
+        [Role::Table, Role::Bucket, Role::Gone]
+            .into_iter()
+            .find(|r| r.name() == name)
+    }
+}
+
+/// Names an object in a request, so that the answer can be told apart from
+/// other index objects: `defs <role> <offset> <packed> <size>`.
+pub fn token(role: Role, at: Object) -> String {
+    format!(
+        "defs {} {} {} {}",
+        role.name(),
+        at.offset,
+        at.packed,
+        at.size
+    )
+}
+/// Reads what follows `defs ` in a token.
+pub fn parse_token(text: &str) -> Option<(Role, Object)> {
+    let mut fields = text.split(' ');
+    let role = Role::parse(fields.next()?)?;
+    let mut number = || fields.next()?.parse().ok();
+    let at = Object {
+        offset: number()?,
+        packed: number()?,
+        size: number()?,
+    };
+    fields.next().is_none().then_some((role, at))
+}
+
+/// Where the release list says the definition index of a commit is: the
+/// table under the tag `defs`, and the tables under `defs.d` and
+/// `defs.d.gone` when the index is laid over that of another commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Places {
+    pub base: Object,
+    pub delta: Option<Object>,
+    pub gone: Option<Object>,
+}
+
+/// What a lookup needs before it can answer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Objects of the pack to fetch and hand to [`Index::take`].
+    Need(Vec<(Role, Object)>),
+    Ready,
+}
+
+/// The objects of the index read so far, by their offset in the pack.
+#[derive(Default)]
+pub struct Index {
+    objects: Vec<(u64, Role, String)>,
+    pub found: Option<Found>,
+}
+
+const BUCKETS: usize = 32;
+
+// Generic kernel code first, then one architecture's, then copies kept for tools and examples.
+fn tier(path: &str) -> u8 {
+    if ["tools/", "samples/", "scripts/", "Documentation/"]
+        .iter()
+        .any(|dir| path.starts_with(dir))
+    {
+        2
+    } else if path.starts_with("arch/") {
+        1
+    } else {
+        0
+    }
+}
+
+/// Orders the candidates of a name for a reader standing in the file `here`
+/// and decides whether the first can be opened without asking: the only
+/// candidate, the only one in `here`, or otherwise the only unconditional one
+/// in generic kernel code.
+pub fn rank(mut rows: Vec<Candidate>, here: &str) -> (Vec<Candidate>, bool) {
+    rows.sort_by_key(|c| (c.path != here, tier(&c.path), !c.condition.is_empty()));
+    let local = rows.iter().filter(|c| c.path == here).count();
+    let plain = |c: &&Candidate| tier(&c.path) == 0 && c.condition.is_empty();
+    let direct = match local {
+        0 => rows.len() == 1 || (rows.iter().filter(plain).count() == 1 && plain(&&rows[0])),
+        n => n == 1,
+    };
+    (rows, direct)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+fn mark(kind: &str) -> &'static str {
+    match kind {
+        "function" => "ƒ",
+        "struct" | "union" | "enum" => "S",
+        "macro" => "#",
+        "typedef" => "T",
+        "enumerator" => "E",
+        "label" => "L",
+        _ => "V",
+    }
+}
+
+impl Found {
+    fn list(&self, current: Option<Location>, html: &mut String) {
+        for c in &self.rows {
+            let condition = if c.condition.is_empty() {
+                String::new()
+            } else {
+                format!(" · if {}", escape(&c.condition))
+            };
+            let here = current.is_some_and(|l| l.path == c.path && l.start == c.line);
+            // Opening the link checks that the tree has the file and the line.
+            write!(
+                html,
+                "<a href='{}' aria-current='{here}'><b class='badge'>{}</b><span>{}:{}<small>{}{condition}</small></span></a>",
+                address::format(&self.commit, &c.path, c.line, c.line),
+                mark(c.kind),
+                escape(&c.path),
+                c.line,
+                c.kind
+            )
+            .unwrap();
+        }
+    }
+    fn title(&self, n: usize) -> String {
+        let s = if n == 1 { "" } else { "s" };
+        format!("{n} definition{s} of {}", escape(&self.name))
+    }
+    /// The candidates as a list to choose from. `data-direct` on the list
+    /// says that its first link is the one to open without asking. Empty
+    /// when there is none.
+    pub fn choices(&self) -> String {
+        if self.rows.is_empty() {
+            return String::new();
+        }
+        let mut rows = String::new();
+        self.list(None, &mut rows);
+        let direct = if self.direct { " data-direct" } else { "" };
+        format!(
+            "<div{direct}><h3>{}</h3>{rows}</div>",
+            self.title(self.rows.len())
+        )
+    }
+    /// The same list for the Context panel, when `loc` is one of several
+    /// candidates, so that a reader who was taken to one can reach the others.
+    pub fn section(&self, loc: Location) -> String {
+        let mut rows = String::new();
+        self.list(Some(loc), &mut rows);
+        if self.rows.len() < 2 || loc.sha != self.commit || !rows.contains("aria-current='true'") {
+            return String::new();
+        }
+        format!(
+            "<details open id='candidates'><summary>{}</summary>{rows}</details>",
+            self.title(self.rows.len())
+        )
+    }
+}
+
+impl Index {
+    fn text(&self, at: Object) -> Option<&str> {
+        let object = self.objects.iter().find(|o| o.0 == at.offset)?;
+        Some(object.2.as_str())
+    }
+
+    // The rows of `name` in the index whose table is at `table`, or the object to fetch first.
+    fn rows(&self, table: Object, name: &str) -> Result<Vec<Candidate>, (Role, Object)> {
+        let text = self.text(table).ok_or((Role::Table, table))?;
+        // `take` checked every object when it arrived.
+        let rows = defs::parse_table(text).unwrap_or_default();
+        let Some(at) = defs::bucket_of(&rows, name) else {
+            return Ok(Vec::new());
+        };
+        let bucket = self.text(at).ok_or((Role::Bucket, at))?;
+        let defs = defs::parse_bucket(bucket).unwrap_or_default();
+        let first = defs.partition_point(|d| d.name < name);
+        Ok(defs[first..]
+            .iter()
+            .take_while(|d| d.name == name)
+            .map(|d| Candidate {
+                kind: d.kind,
+                path: d.path.into(),
+                line: d.line as usize,
+                condition: d.condition.into(),
+            })
+            .collect())
+    }
+
+    /// Moves the lookup of `name` in `commit` forward for a reader standing
+    /// in the file `here`. On `Ready`, `found` holds the answer.
+    pub fn step(&mut self, commit: &str, places: Places, name: &str, here: &str) -> Step {
+        let mut need = Vec::new();
+        let mut candidates = Vec::new();
+        if defs::valid_name(name) {
+            let gone = match places.gone {
+                Some(at) => self.text(at).or_else(|| {
+                    need.push((Role::Gone, at));
+                    None
+                }),
+                None => Some(""),
+            };
+            let base = self.rows(places.base, name).map_err(|n| need.push(n));
+            let delta = match places.delta {
+                Some(table) => self.rows(table, name).map_err(|n| need.push(n)),
+                None => Ok(Vec::new()),
+            };
+            if let (Some(gone), Ok(base), Ok(delta)) = (gone, base, delta) {
+                let gone: Vec<&str> = gone.lines().collect();
+                candidates = base;
+                candidates.retain(|c| gone.binary_search(&c.path.as_str()).is_err());
+                candidates.extend(delta);
+                candidates
+                    .sort_by(|a, b| (&a.path, a.line, a.kind).cmp(&(&b.path, b.line, b.kind)));
+            }
+        }
+        if !need.is_empty() {
+            return Step::Need(need);
+        }
+        let (rows, direct) = rank(candidates, here);
+        self.found = Some(Found {
+            commit: commit.into(),
+            name: name.into(),
+            rows,
+            direct,
+        });
+        Step::Ready
+    }
+
+    /// Takes an object that `step` asked for. False when the bytes are not
+    /// what the index says they are.
+    pub fn take(&mut self, role: Role, at: Object, bytes: Vec<u8>) -> bool {
+        let Ok(text) = String::from_utf8(bytes) else {
+            return false;
+        };
+        let valid = text.len() as u64 == at.size
+            && match role {
+                Role::Table => defs::parse_table(&text).is_some(),
+                Role::Bucket => defs::parse_bucket(&text).is_some(),
+                Role::Gone => text.lines().is_sorted(),
+            };
+        if !valid {
+            return false;
+        }
+        self.objects.retain(|o| o.0 != at.offset);
+        let buckets = |objects: &[(u64, Role, String)]| {
+            objects.iter().filter(|o| o.1 == Role::Bucket).count()
+        };
+        if role == Role::Bucket && buckets(&self.objects) == BUCKETS {
+            let oldest = self.objects.iter().position(|o| o.1 == Role::Bucket);
+            self.objects.remove(oldest.unwrap());
+        }
+        self.objects.push((at.offset, role, text));
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(path: &str, condition: &str) -> Candidate {
+        Candidate {
+            kind: "function",
+            path: path.into(),
+            line: 1,
+            condition: condition.into(),
+        }
+    }
+    fn paths(rows: &[Candidate]) -> Vec<&str> {
+        rows.iter().map(|c| c.path.as_str()).collect()
+    }
+
+    #[test]
+    fn opens_the_local_or_the_only_plain_generic_definition_without_asking() {
+        let all = vec![
+            candidate("arch/alpha/boot/main.c", ""),
+            candidate("include/linux/mm.h", "!defined(CONFIG_MMU)"),
+            candidate("mm/memory.c", ""),
+            candidate("tools/testing/vma/vma.c", ""),
+        ];
+        let (rows, direct) = rank(all.clone(), "fs/open.c");
+        assert_eq!(
+            paths(&rows),
+            [
+                "mm/memory.c",
+                "include/linux/mm.h",
+                "arch/alpha/boot/main.c",
+                "tools/testing/vma/vma.c"
+            ]
+        );
+        assert!(direct);
+        let (rows, direct) = rank(all.clone(), "tools/testing/vma/vma.c");
+        assert_eq!(rows[0].path, "tools/testing/vma/vma.c");
+        assert!(direct);
+        // Two generic unconditional candidates, or none, leave the choice to the reader.
+        let mut two = all.clone();
+        two.push(candidate("mm/nommu.c", ""));
+        assert!(!rank(two, "fs/open.c").1);
+        assert!(!rank(all[..2].to_vec(), "fs/open.c").1);
+        assert!(rank(all[..1].to_vec(), "fs/open.c").1);
+        assert_eq!(rank(Vec::new(), "fs/open.c"), (Vec::new(), false));
+        let local = vec![candidate("a.c", "A"), candidate("a.c", "!A")];
+        assert!(!rank(local, "a.c").1);
+    }
+
+    #[test]
+    fn lists_candidates_as_text_and_marks_the_one_on_screen() {
+        let mut found = Found {
+            commit: "c".repeat(40),
+            name: "f".into(),
+            rows: vec![candidate("a b.c", ""), candidate("d.h", "A < 2 && B")],
+            direct: true,
+        };
+        let html = found.choices();
+        assert!(html.starts_with("<div data-direct><h3>2 definitions of f</h3>"));
+        assert!(html.contains(&format!("href='#/linux/{}/a%20b.c:L1'", found.commit)));
+        assert!(html.contains("function · if A &lt; 2 &amp;&amp; B</small>"));
+        let sha: &'static str = found.commit.clone().leak();
+        let at = |path, start| Location {
+            sha,
+            path,
+            start,
+            end: start,
+        };
+        assert!(found.section(at("d.h", 1)).contains("aria-current='true'"));
+        assert_eq!(found.section(at("d.h", 2)), "");
+        found.rows.truncate(1);
+        found.direct = false;
+        assert_eq!(found.section(at("a b.c", 1)), "");
+        assert!(
+            found
+                .choices()
+                .starts_with("<div><h3>1 definition of f</h3>")
+        );
+        found.rows.clear();
+        assert_eq!(found.choices(), "");
+    }
+
+    fn object(offset: u64, text: &str) -> Object {
+        Object {
+            offset,
+            packed: 5,
+            size: text.len() as u64,
+        }
+    }
+
+    #[test]
+    fn reads_the_table_then_one_bucket_and_rejects_damaged_objects() {
+        let bucket =
+            "bar\tmacro\ta.h\t3\tdefined(X)\nfoo\tfunction\ta.c\t7\t\nfoo\tfunction\tb.c\t9\t\n";
+        let at = object(10, bucket);
+        let text = defs::format_table_row("", at);
+        let table = object(90, &text);
+        let places = Places {
+            base: table,
+            delta: None,
+            gone: None,
+        };
+        let need = |role, at| Step::Need(vec![(role, at)]);
+        let mut index = Index::default();
+        assert_eq!(
+            index.step("c", places, "foo", "b.c"),
+            need(Role::Table, table)
+        );
+        assert!(!index.take(Role::Table, table, b"junk".to_vec()));
+        assert!(index.take(Role::Table, table, text.into_bytes()));
+        assert_eq!(
+            index.step("c", places, "foo", "b.c"),
+            need(Role::Bucket, at)
+        );
+        assert!(!index.take(Role::Bucket, at, bucket.replace("7", "0").into_bytes()));
+        assert!(index.take(Role::Bucket, at, bucket.into()));
+        assert_eq!(index.step("c", places, "foo", "b.c"), Step::Ready);
+        let found = index.found.clone().unwrap();
+        assert_eq!(paths(&found.rows), ["b.c", "a.c"]);
+        assert!(found.direct);
+        assert_eq!(index.step("c", places, "nothing", "b.c"), Step::Ready);
+        assert!(index.found.as_ref().unwrap().rows.is_empty());
+        assert_eq!(index.step("c", places, "not a name", "b.c"), Step::Ready);
+        assert!(index.found.as_ref().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn lays_the_changed_sources_over_the_base_index() {
+        let base = "foo\tfunction\ta.c\t7\t\nfoo\tfunction\tb.c\t9\t\nfoo\tmacro\tz.h\t1\t\n";
+        let delta = "foo\tfunction\tb.c\t12\t\nfoo\tfunction\tnew.c\t2\t\n";
+        let gone = "b.c\nz.h\n";
+        let (base_at, delta_at, gone_at) = (object(10, base), object(20, delta), object(30, gone));
+        let base_table = defs::format_table_row("", base_at);
+        let delta_table = defs::format_table_row("", delta_at);
+        let places = Places {
+            base: object(40, &base_table),
+            delta: Some(object(50, &delta_table)),
+            gone: Some(gone_at),
+        };
+        let mut index = Index::default();
+        assert_eq!(
+            index.step("c", places, "foo", ""),
+            Step::Need(vec![
+                (Role::Gone, gone_at),
+                (Role::Table, places.base),
+                (Role::Table, places.delta.unwrap())
+            ])
+        );
+        assert!(!index.take(Role::Gone, gone_at, b"z.h\nb.c\n".to_vec()));
+        assert!(index.take(Role::Gone, gone_at, gone.into()));
+        assert!(index.take(Role::Table, places.base, base_table.into_bytes()));
+        assert!(index.take(Role::Table, places.delta.unwrap(), delta_table.into_bytes()));
+        assert_eq!(
+            index.step("c", places, "foo", ""),
+            Step::Need(vec![(Role::Bucket, base_at), (Role::Bucket, delta_at)])
+        );
+        assert!(index.take(Role::Bucket, base_at, base.into()));
+        assert!(index.take(Role::Bucket, delta_at, delta.into()));
+        assert_eq!(index.step("c", places, "foo", ""), Step::Ready);
+        let rows = &index.found.as_ref().unwrap().rows;
+        let lines: Vec<_> = rows.iter().map(|c| (c.path.as_str(), c.line)).collect();
+        assert_eq!(lines, [("a.c", 7), ("b.c", 12), ("new.c", 2)]);
+    }
+}

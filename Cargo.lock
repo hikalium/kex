@@ -47,7 +47,11 @@ name = "kex"
 version = "0.1.0"
 dependencies = [
  "kex-format",
- "miniz_oxide",
+ "kex-history",
+ "kex-lines",
+ "kex-maintainers",
+ "kex-text",
+ "kex-uses",
 ]
 
 [[package]]
@@ -56,6 +60,9 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-kbuild",
+ "kex-scan",
+ "kex-uses",
 ]
 
 [[package]]
@@ -65,7 +72,10 @@ dependencies = [
  "kex-data",
  "kex-format",
  "kex-history",
+ "kex-lines",
  "kex-mail",
+ "kex-maintainers",
+ "kex-scan",
  "ureq",
 ]
 
@@ -75,9 +85,16 @@ version = "0.1.0"
 dependencies = [
  "kex-format",
  "kex-history",
+ "kex-lines",
  "kex-mail",
+ "kex-text",
+ "kex-uses",
  "miniz_oxide",
 ]
+
+[[package]]
+name = "kex-defcheck"
+version = "0.1.0"
 
 [[package]]
 name = "kex-format"
@@ -92,6 +109,7 @@ name = "kex-history-build"
 version = "0.1.0"
 dependencies = [
  "kex-data",
+ "kex-format",
  "kex-history",
  "miniz_oxide",
 ]
@@ -100,12 +118,31 @@ dependencies = [
 name = "kex-ingest"
 version = "0.1.0"
 dependencies = [
+ "kex-data",
  "kex-format",
 ]
 
 [[package]]
 name = "kex-kbuild"
 version = "0.1.0"
+
+[[package]]
+name = "kex-lines"
+version = "0.1.0"
+dependencies = [
+ "kex-history",
+]
+
+[[package]]
+name = "kex-lines-build"
+version = "0.1.0"
+dependencies = [
+ "kex-data",
+ "kex-format",
+ "kex-history",
+ "kex-lines",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "kex-mail"
@@ -119,14 +156,34 @@ name = "kex-mail-build"
 version = "0.1.0"
 dependencies = [
  "kex-data",
+ "kex-format",
  "kex-history",
  "kex-mail",
  "miniz_oxide",
 ]
 
 [[package]]
+name = "kex-maintainers"
+version = "0.1.0"
+
+[[package]]
 name = "kex-scan"
 version = "0.1.0"
+
+[[package]]
+name = "kex-text"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+]
+
+[[package]]
+name = "kex-uses"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+ "kex-scan",
+]
 
 [[package]]
 name = "kex-verify"

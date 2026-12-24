@@ -20,6 +20,10 @@ pub const UNKNOWN: char = '\u{3}';
 
 const MAX_DEPTH: usize = 40;
 const MAX_ALTERNATIVES: usize = 64;
+/// How many references one directory's Makefiles may expand. Real Kbuild
+/// files need a few thousand; a Makefile that walks the whole tree, or one
+/// this evaluator misreads into a loop, stops here instead of running on.
+const MAX_STEPS: usize = 2_000_000;
 
 /// One word of a variable and the condition under which it is present.
 #[derive(Clone, Debug)]
@@ -72,6 +76,9 @@ pub struct Eval<'a> {
     /// set under the same condition has one value, not "value or nothing".
     assume: Cond,
     depth: usize,
+    steps: usize,
+    /// The files being read, innermost last, as `$(MAKEFILE_LIST)`.
+    reading: Vec<Rc<str>>,
     /// Names given to `export`.
     pub exports: HashSet<String>,
     /// Directories built through `$(build)=dir` in rules.
@@ -107,6 +114,8 @@ impl<'a> Eval<'a> {
             stack: Vec::new(),
             assume: Cond::True,
             depth: 0,
+            steps: 0,
+            reading: Vec::new(),
             exports: HashSet::new(),
             builds: Vec::new(),
             patterns: Vec::new(),
@@ -124,6 +133,7 @@ impl<'a> Eval<'a> {
         self.depth += 1;
         let base = self.stack.len();
         let file: Rc<str> = Rc::from(path);
+        self.reading.push(file.clone());
         let lines: Vec<&str> = text.lines().collect();
         let mut i = 0;
         // A line that starts with a tab is a recipe only after a rule.
@@ -174,6 +184,7 @@ impl<'a> Eval<'a> {
             self.statement(line, &at);
         }
         self.stack.truncate(base);
+        self.reading.pop();
         self.depth -= 1;
         true
     }
@@ -186,6 +197,12 @@ impl<'a> Eval<'a> {
             line,
         };
         self.expand(text, &at)
+    }
+
+    /// Whether the Makefiles needed more work than the evaluator allows, in
+    /// which case the result may be incomplete.
+    pub fn gave_up(&self) -> bool {
+        self.steps > MAX_STEPS
     }
 
     /// The words of a variable after the whole file was read.
@@ -459,6 +476,11 @@ impl<'a> Eval<'a> {
             return words.clone();
         }
         match name {
+            "MAKEFILE_LIST" => self
+                .reading
+                .iter()
+                .map(|file| word(file, Cond::True))
+                .collect(),
             "src" | "obj" => vec![word(&self.dir, Cond::True)],
             "srctree" | "objtree" | "abs_srctree" | "abs_objtree" => vec![word(".", Cond::True)],
             "comma" => vec![word(",", Cond::True)],
@@ -498,8 +520,19 @@ impl<'a> Eval<'a> {
                         concatenate(&mut cur, values, &self.assume);
                     }
                 } else {
-                    // Automatic variables such as `$@` have no value here.
-                    i += 1 + text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    // `$1` and `$d` name one-letter variables. Automatic
+                    // variables such as `$@` have no value here.
+                    let name = text[i + 1..].chars().next().unwrap();
+                    i += 1 + name.len_utf8();
+                    if name.is_ascii_alphanumeric() {
+                        let values = self.reference(name.encode_utf8(&mut [0; 4]), at);
+                        let glued = bytes.get(i).is_some_and(|b| !b.is_ascii_whitespace());
+                        if cur.is_empty() && !glued {
+                            out.extend(values);
+                        } else {
+                            concatenate(&mut cur, values, &self.assume);
+                        }
+                    }
                 }
             } else {
                 let start = i;
@@ -521,7 +554,8 @@ impl<'a> Eval<'a> {
 
     /// Evaluates the inside of `$(...)`.
     fn reference(&mut self, inner: &str, at: &At) -> Vec<Word> {
-        if self.depth > MAX_DEPTH {
+        self.steps += 1;
+        if self.depth > MAX_DEPTH || self.steps > MAX_STEPS {
             return Vec::new();
         }
         self.depth += 1;

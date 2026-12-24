@@ -1,0 +1,6 @@
+[package]
+name = "kex-maintainers"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Who maintains a path, read from the kernel's MAINTAINERS file the way scripts/get_maintainer.pl reads it"

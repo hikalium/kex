@@ -1,5 +1,5 @@
 const $ = selector => document.querySelector(selector);
-const main = $('main'), query = $('#query'), results = $('#results'), saved = $('#saved');
+const main = $('main'), query = $('#query'), results = $('#results'), saved = $('#saved'), choices = $('#choices');
 const narrow = matchMedia('(max-width: 940px)');
 const compact = matchMedia('(max-width: 1150px)');
 let wasm, timer, index, wrap = false;
@@ -15,7 +15,7 @@ function notify(text) {
   timer = setTimeout(() => $('#toast').textContent = '', 2400);
 }
 function dismiss() {
-  results.hidden = saved.hidden = true;
+  results.hidden = saved.hidden = choices.hidden = true;
   query.blur();
 }
 function bookmarks() {
@@ -30,7 +30,7 @@ async function inflate(response) {
   const stream = response.body.pipeThrough(new DecompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
-// Inflated files by byte range, most recently used last, so that reopening a file needs no fetch.
+// Inflated files by their pieces, most recently used last, so that reopening a file needs no fetch.
 const opened = new Map();
 function remember(slice, bytes) {
   opened.delete(slice);
@@ -43,14 +43,16 @@ function remember(slice, bytes) {
     total -= kept.length;
   }
 }
-async function sourceBytes(slice, signal) {
+// Bytes `slice` of a pack: by Range from `pack`, or from the fixed-size
+// chunks in `chunkDir/` where the host serves whole files only.
+async function packBytes(pack, chunkDir, slice, signal) {
   const size = Number(document.documentElement.dataset.chunkSize);
   if (size) {
     const [start, end] = slice.split('-').map(Number);
     const first = Math.floor(start / size);
     const count = Math.floor(end / size) - first + 1;
     const chunks = await Promise.all(Array.from({length:count}, async (_, i) => {
-      const part = await fetch(`v6.12/${first + i}.bin`, {signal});
+      const part = await fetch(`${chunkDir}/${first + i}.bin`, {signal});
       if (!part.ok) throw new Error('Source chunk unavailable');
       return part.arrayBuffer();
     }));
@@ -58,22 +60,187 @@ async function sourceBytes(slice, signal) {
     const file = new Blob(chunks).slice(offset, offset + end - start + 1);
     return inflate(new Response(file));
   }
-  const response = await fetch('v6.12/source.pack', {headers:{Range:'bytes=' + slice}, signal});
+  const response = await fetch(pack, {headers:{Range:'bytes=' + slice}, signal});
   if (response.status !== 206 || !response.headers.get('Content-Range')?.startsWith('bytes ' + slice + '/')) {
     await response.body?.cancel();
     throw new Error('Server must support byte ranges');
   }
   return inflate(response);
 }
+// Servers that ignore Range answer with a whole chunk. The latest few are kept by chunk number.
+const whole = new Map();
+let ranges = true;
+function chunk(n) {
+  if (!whole.has(n)) {
+    const bytes = fetch(`data/pack/${n}`).then(response => {
+      if (!response.ok) throw new Error('Pack chunk unavailable');
+      return response.arrayBuffer();
+    });
+    keep(n, bytes);
+  }
+  return whole.get(n);
+}
+function keep(n, bytes) {
+  whole.set(n, bytes);
+  bytes.catch(() => whole.delete(n));
+  if (whole.size > 8) whole.delete(whole.keys().next().value);
+}
+async function piece(n, skip, take, signal) {
+  if (ranges && !whole.has(n)) {
+    const response = await fetch(`data/pack/${n}`, {headers:{Range:`bytes=${skip}-${skip + take - 1}`}, signal});
+    if (response.status === 206) {
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength !== take) throw new Error('Unexpected byte range');
+      return bytes;
+    }
+    if (!response.ok) throw new Error('Pack chunk unavailable');
+    ranges = false;
+    keep(n, response.arrayBuffer());
+  }
+  const bytes = await chunk(n);
+  if (bytes.byteLength < skip + take) throw new Error('Pack chunk too short');
+  return bytes.slice(skip, skip + take);
+}
+// `pieces` is what Wasm computed for one object: chunk:skip:take, joined by commas.
+async function object(pieces, signal) {
+  const parts = await Promise.all(pieces.split(',').map(p => piece(...p.split(':').map(Number), signal)));
+  return inflate(new Response(new Blob(parts)));
+}
+// The same pieces without decompression, for index data that is stored as it is.
+async function stored(pieces, signal) {
+  const parts = await Promise.all(pieces.split(',').map(p => piece(...p.split(':').map(Number), signal)));
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
 function upload(bytes) {
   const ptr = wasm.buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
 }
+// Shards of the history pack fetched recently, so that going back to a file
+// or repeating a lookup needs no request.
+const shards = new Map();
+// A fetch is not cancelled when the person moves on: it is small, and the next
+// visit to the same directory then finds it here.
+// The series of each commit that was shown, for the indexes that are
+// published under the series name instead of in the pack.
+const series = new Map();
+async function historyBytes(commit, slice, index = 'history') {
+  const version = series.get(commit);
+  const key = commit + ':' + index + ':' + slice;
+  let bytes = shards.get(key);
+  // An index in the pack of the published data names its bytes as pieces.
+  if (!bytes) bytes = slice.startsWith('pack ') ? await object(slice.slice(5)) : await packBytes(`${version}/${index}.pack`, `${version}/${index}`, slice);
+  shards.delete(key);
+  shards.set(key, bytes);
+  if (shards.size > 24) shards.delete(shards.keys().next().value);
+  return bytes;
+}
+// Resolves to whether the commit has a history index. A release without one
+// answers 404; any other failure rejects and is tried again next time.
+const roots = new Map();
+function historyRoot(commit, index = 'history', install = 20) {
+  const key = commit + ':' + index;
+  if (!roots.has(key)) {
+    roots.set(key, (async () => {
+      // The release list names the history index of a published commit.
+      const pieces = index === 'history' ? run(27, commit) : '';
+      if (pieces) {
+        upload(await object(pieces));
+        if (run(28, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+        // The index of a stable series continues in the index of the
+        // release it was branched from.
+        const base = run(29, commit);
+        if (base) await historyRoot(base).catch(console.error);
+        return true;
+      }
+      const response = await fetch(`${series.get(commit)}/${index}.z`);
+      if (response.status === 404) return false;
+      upload(await inflate(response));
+      if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+      return true;
+    })().catch(error => { roots.delete(key); throw error; }));
+  }
+  return roots.get(key);
+}
+// Fills the panel that names the commits which last changed the selection
+// `hash`. The line index gives the commit IDs; their subjects and mails come
+// from the commits the Mailing list panel has fetched for the same file.
+async function showChanges(hash, version, signal) {
+  try {
+    if (!await historyRoot(version, 'lines', 40) || signal.aborted) return;
+    const slice = run(41, hash);
+    if (slice) {
+      $('#changes').outerHTML = run(43, hash);
+      const bytes = await historyBytes(version, slice, 'lines');
+      if (signal.aborted) return;
+      upload(bytes);
+      if (run(42, hash) !== 'ready') throw new Error('Invalid line data');
+    }
+    $('#changes').outerHTML = run(43, hash);
+  } catch (error) {
+    if (signal.aborted || !$('#changes')) return;
+    $('#changes').outerHTML = "<details open id='changes'><summary>Last changed by</summary><p class='status' role='alert'>Could not load the commits for these lines.</p></details>";
+  }
+}
+// Fills the Mailing list panel of the selection `hash` once its commits arrive.
+async function showMail(hash, commit, signal) {
+  try {
+    if (!await historyRoot(commit) || signal.aborted) return;
+    // One shard of each index that holds commits of the file.
+    for (let slice; (slice = run(21, hash));) {
+      $('#mails').outerHTML = run(23, hash);
+      const bytes = await historyBytes(commit, slice);
+      if (signal.aborted) return;
+      upload(bytes);
+      if (run(22, hash) !== 'ready') throw new Error('Invalid history data');
+    }
+    $('#mails').outerHTML = run(23, hash);
+    // The commits that just arrived may be the ones the selected lines name.
+    if (!$('#changes').hidden) $('#changes').outerHTML = run(43, hash);
+  } catch (error) {
+    if (signal.aborted || !$('#mails')) return;
+    const status = $('#mails .status') || $('#mails summary').insertAdjacentElement('afterend', document.createElement('p'));
+    status.className = 'status';
+    status.removeAttribute('aria-busy');
+    status.setAttribute('role', 'alert');
+    status.textContent = 'Could not load the commits for this file.';
+    console.error(error);
+  }
+}
+// Runs an action again until Wasm holds every index object that its answer depends on.
+async function settle(action, text, signal) {
+  for (;;) {
+    const answer = run(action, text);
+    if (!answer.startsWith('want\n')) return answer;
+    await Promise.all(answer.split('\n').slice(1).map(async row => {
+      const tab = row.indexOf('\t');
+      // A row that starts with `=` names bytes that are stored as they are.
+      const bytes = row[0] === '=' ? await stored(row.slice(1, tab), signal) : await object(row.slice(0, tab), signal);
+      upload(bytes);
+      if (run(12, row.slice(tab + 1)) !== 'ok') throw new Error('Invalid index data');
+    }));
+  }
+}
 function expand(folder) {
   const container = folder.lastElementChild;
-  if (!container.childElementCount) container.innerHTML = run(6, folder.dataset.dir);
+  if (container.childElementCount || folder.ariaBusy) return;
+  const {dir} = folder.dataset;
+  const html = run(6, dir);
+  if (!html.startsWith('want\n')) return void (container.innerHTML = html);
+  folder.ariaBusy = 'true';
+  settle(6, dir).then(html => {
+    container.innerHTML = html;
+  }, error => {
+    folder.open = false;
+    notify('Could not load this folder');
+    console.error(error);
+  }).finally(() => folder.ariaBusy = null);
 }
 main.addEventListener('toggle', e => {
+  if (e.target.id === 'maintainers') {
+    // Once opened, the section is filled for every file that is shown.
+    maintained = e.target.open;
+    if (maintained && e.target.querySelector('[aria-busy]')) maintainers(navigation?.signal);
+  }
   if (e.target.open && e.target.dataset.dir) expand(e.target);
 }, true);
 main.onsubmit = e => {
@@ -101,7 +268,7 @@ function showWorkspace(html, lines) {
     for (const part of ['.bar', '.tools']) source.querySelector(part).replaceWith(next.querySelector(part));
     $('aside').replaceWith(view.content.querySelector('aside'));
     next = source;
-  } else if (!view.content.querySelector('nav') || next.dataset.version === $('#source')?.dataset.version) {
+  } else if (!view.content.querySelector('nav') || next.dataset.hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2]) {
     $('#source').replaceWith(next);
     $('aside').replaceWith(view.content.querySelector('aside'));
   } else {
@@ -118,15 +285,41 @@ function showWorkspace(html, lines) {
   target.ariaCurrent = 'true';
   target.scrollIntoView({block:'nearest', inline:'nearest'});
 }
+// Opens the commit chosen in the version menu: the same place when that
+// commit has it, or else the nearest place it does have.
+async function switchTo(commit) {
+  try {
+    for (const hash of run(2, commit).split('\n')) {
+      if (hash && await settle(4, hash)) return void (location.hash = hash);
+    }
+  } catch (error) {
+    console.error(error);
+  }
+  $('#version').innerHTML = run(14);
+  notify('Could not open that version');
+}
 let navigation;
 async function draw() {
   dismiss();
+  defining?.abort();
+  contents?.abort();
+  sought = null;
   query.value = '';
   const hash = location.hash;
   navigation?.abort();
   navigation = new AbortController();
   const {signal} = navigation;
-  let slice = hash.length < 16384 ? run(4, hash) : '';
+  let slice = '';
+  try {
+    if (hash.length < 16384) slice = await settle(4, hash, signal);
+  } catch (error) {
+    if (signal.aborted) return;
+    main.innerHTML = '<div class="error" role="alert">Could not load the file index. <button id="retry">Retry</button></div>';
+    $('#retry').onclick = draw;
+    console.error(error);
+    return;
+  }
+  if (signal.aborted) return;
   query.disabled = $('#bookmarks').disabled = !slice;
   if (!slice) {
     document.title = "Unavailable selection · kex";
@@ -143,13 +336,24 @@ async function draw() {
   // The file tree stays as it is while the version, named by the commit in the hash, is the same.
   const tree = $('nav') && hash && hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2];
   const kept = slice === 'ready' && shown(hash);
+  // A reader who walks the list of references keeps the place in it.
+  const walked = $('#uses') ? $('.context').scrollTop : 0;
   showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
+  $('.context').insertAdjacentHTML("afterbegin", run(51));
+  $('.context').insertAdjacentHTML("afterbegin", run(15));
+  references();
+  if ($('#uses')) $('.context').scrollTop = walked;
+  $('.context').insertAdjacentHTML('beforeend', run(58));
+  if (maintained) maintainers(signal);
+  else $('#maintainers')?.removeAttribute('open');
   const {version, path, range, hash: canonical} = $('#source').dataset;
+  const commit = canonical.split('/')[2];
+  series.set(commit, version);
   if (kept) select(kept, range);
   if (!hash) history.replaceState(null, '', canonical);
   document.title = `${path}:${range} · Linux ${version} · kex`;
-  $('#version').value = version;
-  $('#release').textContent = version === 'v6.12' ? 'v6.12 · 86,680 files' : 'v6.6 · Sample';
+  $('#version').innerHTML = run(14);
+  $('#release').textContent = version + ' · ' + ('sample' in $('#version').selectedOptions[0].dataset ? 'Sample' : commit.slice(0, 12));
   $('#position').textContent = `${path}:${range}`;
   $('#save').ariaPressed = bookmarks().includes(canonical);
   if (narrow.matches) main.classList.remove('show-tree');
@@ -157,11 +361,15 @@ async function draw() {
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
+  // The contents of the text index, so that the first search does not wait for them.
+  requestIdleCallback(() => signal.aborted || settle(53, '', signal).catch(() => {}), {timeout:2000});
+  showMail(canonical, commit, signal);
+  showChanges(canonical, commit, signal);
   const code = $('#code');
   if (slice !== 'ready') {
     code.setAttribute('aria-busy', 'true');
     try {
-      const bytes = await sourceBytes(slice, signal);
+      const bytes = await object(slice.slice('source '.length), signal);
       if (signal.aborted || !code.isConnected) return;
       upload(bytes);
       if (run(5, canonical) !== 'ready') throw new Error('Invalid source data');
@@ -214,14 +422,249 @@ function complete(lines, signal) {
     });
   }));
 }
+// The name under a point of the code, unless it is a link already.
+function wordAt(x, y) {
+  const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
+  const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
+  if (!inside || !inside.closest('#code code') || inside.closest('a,.kw,.type')) return null;
+  const text = node.data, part = /[\w$]/;
+  let start = at.offset, end = at.offset;
+  while (start > 0 && part.test(text[start - 1])) start--;
+  while (end < text.length && part.test(text[end])) end++;
+  if (start === end || /\d/.test(text[start])) return null;
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  // The nearest caret position can be beside the pointer, such as past the end of a line.
+  const box = range.getBoundingClientRect();
+  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+  return {name:text.slice(start, end), range};
+}
+// Underline the name under the pointer, to show that a click looks it up.
+let pointing;
+main.addEventListener('mousemove', e => {
+  if (!window.Highlight || pointing) return;
+  pointing = requestAnimationFrame(() => {
+    pointing = 0;
+    const word = e.target.isConnected && e.target.closest('#code code') && wordAt(e.clientX, e.clientY);
+    main.classList.toggle('pointing', !!word);
+    if (word) CSS.highlights.set('name', new Highlight(word.range));
+    else CSS.highlights.delete('name');
+  });
+});
+// The definition candidates of `name` for the commit on screen, as the list Wasm draws:
+// empty when there are none, `unavailable` when the commit has no definition index.
+function definitions(name, signal) {
+  return settle(50, name, signal);
+}
+// A click on a name opens its definition, or lists the candidates near the pointer when
+// none of them is the obvious one.
+let defining;
+// Fills the Maintainers section: fetches the MAINTAINERS file of the commit
+// when Wasm does not hold it yet.
+let maintained = false;
+async function maintainers(signal) {
+  try {
+    const answer = await settle(57, '', signal);
+    if (signal?.aborted || !$('#maintainers')) return;
+    if (answer === 'ready') $('#maintainers').outerHTML = run(58);
+    else $('#maintainers .status').textContent = 'This commit has no MAINTAINERS file.';
+  } catch (error) {
+    if (signal?.aborted || !$('#maintainers')) return;
+    const status = $('#maintainers .status');
+    status.textContent = 'Could not read MAINTAINERS.';
+    status.role = 'alert';
+    console.error(error);
+  }
+  $('#maintainers .status')?.removeAttribute('aria-busy');
+}
+// The Context section for the name whose references were asked for last,
+// below the note and the definition candidates.
+function references() {
+  $('#uses')?.remove();
+  const html = run(56);
+  const above = $('#candidates') || $('#limited');
+  if (above) above.insertAdjacentHTML('afterend', html);
+  else $('.context').insertAdjacentHTML('afterbegin', html);
+}
+// Counts the lines that mention `name`; with `more`, reads the next files
+// that mention it and lists their lines.
+let referring;
+async function refer(name, more) {
+  referring?.abort();
+  const {signal} = referring = new AbortController();
+  try {
+    if (more) run(55);
+    const answer = await settle(54, name, signal);
+    if (signal.aborted) return;
+    if (answer === 'invalid') throw new Error('Index of uses does not fit the commit');
+    if (answer === 'ready') references();
+  } catch (error) {
+    if (signal.aborted) return;
+    references();
+    notify('Could not load the references');
+    console.error(error);
+  }
+}
+async function define(name, x, y) {
+  defining?.abort();
+  defining = new AbortController();
+  const {signal} = defining;
+  let html;
+  try {
+    html = await definitions(name, signal);
+  } catch (error) {
+    if (!signal.aborted) {
+      notify('Could not load definitions');
+      console.error(error);
+    }
+    return;
+  }
+  if (signal.aborted || html === 'sample') return;
+  if (html === 'unavailable') return notify('Definitions are not published for this commit');
+  if (!html) return notify(`No definition of ${name} in the index`);
+  choices.innerHTML = html;
+  if (choices.firstElementChild.hasAttribute('data-direct')) return choices.querySelector('a').click();
+  choices.hidden = false;
+  choices.style.left = Math.max(6, Math.min(x, innerWidth - choices.offsetWidth - 6)) + 'px';
+  const below = y + 14 + choices.offsetHeight <= innerHeight;
+  choices.style.top = Math.max(6, below ? y + 14 : y - 10 - choices.offsetHeight) + 'px';
+  choices.scrollTop = 0;
+}
+let lookups = 0, pause;
+// The path index arrives with the first search. Until then the list holds the other matches and is busy.
+let paths, submit;
 function search() {
   saved.hidden = true;
+  const pending = run(13) !== 'ready';
+  // Ask for the path index first, so that the requests are on their way while the list is drawn.
+  if (pending) paths ??= settle(13).then(() => {
+    if (results.hidden) return;
+    search();
+    // Enter was pressed while the paths were loading: open the best match for the same words.
+    if (submit === query.value) results.querySelector('a')?.click();
+  }, error => {
+    results.ariaBusy = null;
+    results.lastElementChild.textContent = 'Could not load file paths. Type again to retry.';
+    results.lastElementChild.role = 'alert';
+    console.error(error);
+  }).finally(() => paths = null);
   results.innerHTML = run(1, query.value);
   results.hidden = false;
   results.scrollTop = index = 0;
   results.querySelector('a')?.classList.add('chosen');
+  // Wait for a pause in typing: every prefix of a Message-ID is one too.
+  const turn = ++lookups, text = query.value;
+  named(text.trim(), turn);
+  clearTimeout(pause);
+  pause = setTimeout(() => lookup(text, turn), 150);
+  textual(text);
+  results.ariaBusy = pending ? 'true' : null;
+  if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
 }
-query.onfocus = query.oninput = search;
+// The lines of the shown commit that contain the words in the search box,
+// below the other matches. A search that the person typed past is dropped;
+// one for the same words goes on while the list is drawn again.
+const searching = '<p id="contents" class="source-status" role="status" aria-busy="true">Searching file contents…</p>';
+let contents, sought, found, soon;
+function textual(text) {
+  if (text !== sought) {
+    contents?.abort();
+    clearTimeout(soon);
+    sought = text;
+    found = null;
+    if (text.trim().length >= 3) soon = setTimeout(() => lines(text), 50);
+  } else if (found !== null) {
+    results.insertAdjacentHTML('beforeend', found);
+  }
+}
+async function lines(text) {
+  const {signal} = contents = new AbortController();
+  const shown = () => !signal.aborted && sought === text && !results.hidden;
+  try {
+    let html = run(52, text);
+    if (html === 'unavailable') return;
+    if (html.startsWith('want\n')) {
+      found = searching;
+      if (shown()) results.insertAdjacentHTML('beforeend', found);
+      html = await settle(52, text, signal);
+    }
+    if (signal.aborted) return;
+    if (html === 'invalid') throw new Error('Text index does not fit the commit');
+    found = html;
+    if (!shown()) return;
+    $('#contents')?.remove();
+    results.insertAdjacentHTML('beforeend', html);
+    if (!results.querySelector('.chosen')) results.querySelector('a')?.classList.add('chosen');
+  } catch (error) {
+    if (signal.aborted) return;
+    // The same words are searched for again when they are typed again.
+    sought = found = null;
+    const note = $('#contents');
+    if (note) {
+      note.textContent = 'Could not search file contents. Type again to retry.';
+      note.role = 'alert';
+      note.ariaBusy = null;
+    }
+    console.error(error);
+  }
+}
+// A name in the search box: list its definition candidates above the other matches.
+async function named(name, turn) {
+  if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
+  let html;
+  try {
+    html = await definitions(name);
+  } catch (error) {
+    return console.error(error);
+  }
+  if (turn !== lookups || results.hidden || !html || html === 'unavailable' || html === 'sample') return;
+  const block = document.createElement('template');
+  block.innerHTML = html;
+  const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
+  for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
+  results.querySelector('.chosen')?.classList.remove('chosen');
+  results.prepend(...block.content.firstElementChild.childNodes);
+  results.querySelector('a').classList.add('chosen');
+  results.scrollTop = index = 0;
+}
+// A commit ID, Message-ID or lore URL in the search box: show the commits
+// and the files they changed above the ordinary matches.
+async function lookup(text, turn) {
+  const version = $('#source')?.dataset.hash.split('/')[2];
+  if (!version) return;
+  const note = document.createElement('h3');
+  try {
+    let step = run(24, text);
+    if (!step) return;
+    note.textContent = 'Looking up commits…';
+    results.prepend(note);
+    while (step !== 'html') {
+      const bytes = await historyBytes(version, step);
+      if (turn !== lookups) return;
+      upload(bytes);
+      step = run(25);
+      if (!step) throw new Error('Invalid history data');
+    }
+    note.remove();
+    results.querySelector('.chosen')?.classList.remove('chosen');
+    results.insertAdjacentHTML('afterbegin', run(26));
+    results.scrollTop = index = 0;
+    results.querySelector('a')?.classList.add('chosen');
+  } catch (error) {
+    if (turn !== lookups) return;
+    note.textContent = 'Could not load the commit index.';
+    note.setAttribute('role', 'alert');
+    console.error(error);
+  }
+}
+document.addEventListener('scroll', e => {
+  if (e.target.id === 'code') e.target.classList.toggle('pan', e.target.scrollLeft > 0);
+}, {capture:true, passive:true});
+query.onfocus = query.oninput = () => {
+  submit = null;
+  search();
+};
 document.addEventListener('keydown', e => {
   if ($('dialog[open]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === 'Escape') {
@@ -231,6 +674,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault(); query.focus(); query.select();
   } else if (e.target === query) {
     const hits = results.querySelectorAll('a');
+    if (e.key === 'Enter' && results.ariaBusy) return void (submit = query.value);
     if (!hits.length) return;
     if (e.key === 'Enter') hits[index].click();
     if (['ArrowDown','ArrowUp'].includes(e.key)) {
@@ -250,13 +694,27 @@ $('#bookmarks').onclick = () => {
 };
 $('#helpButton').onclick = () => $('#guide').showModal();
 main.onchange = e => {
-  if (e.target.id === 'version') location.hash = run(2, e.target.value);
+  if (e.target.id === 'version') switchTo(e.target.value);
   if (e.target.id === 'outline' && e.target.value) location.hash = e.target.value;
 };
 document.addEventListener('click', async e => {
+  if (e.target.dataset?.switch) return switchTo(e.target.dataset.switch);
+  if (e.target.id === 'more-uses') {
+    e.target.disabled = true;
+    e.target.textContent = 'Reading files…';
+    return refer($('#uses').dataset.name, true);
+  }
   const target = e.target.closest('a,button');
-  if (!e.target.closest('#search,#saved,#bookmarks') || target?.matches('.popup a')) dismiss();
-  if (!target) return;
+  if (!e.target.closest('#search,#saved,#bookmarks,#choices') || target?.matches('.popup a')) dismiss();
+  if (!target) {
+    const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
+    const word = plain && wordAt(e.clientX, e.clientY);
+    if (word) {
+      define(word.name, e.clientX, e.clientY);
+      refer(word.name);
+    }
+    return;
+  }
   if (target.matches('a.num') && e.shiftKey) {
     e.preventDefault();
     if (target.parentNode.dataset.part !== $('.selected').dataset.part) return notify('Choose lines in the same excerpt');
@@ -310,17 +768,20 @@ document.addEventListener('click', async e => {
   }
 });
 try {
-  const [{instance}, index] = await Promise.all([
+  const [{instance}, releases] = await Promise.all([
     WebAssembly.instantiateStreaming(fetch('kex.wasm')),
-    fetch('v6.12/index.z').then(inflate),
+    fetch('data/releases').then(response => {
+      if (!response.ok) throw new Error('Release list unavailable');
+      return response.arrayBuffer();
+    }),
   ]);
   wasm = instance.exports;
-  upload(index);
-  if (!wasm.install_index()) throw new Error('Invalid v6.12 file index');
+  upload(new Uint8Array(releases));
+  if (run(11) !== 'ok') throw new Error('Invalid release list');
   history.scrollRestoration = 'manual';
   window.onhashchange = draw;
   await draw();
 } catch (error) {
-  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build and v6.12 bundle.';
+  main.textContent = 'Could not load kex. Reload the page or check the WebAssembly build and the published data.';
   console.error(error);
 }

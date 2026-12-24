@@ -51,3 +51,15 @@ jobs:
       - name: Deploy GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      # The browser asks for parts of data/pack/<n> with Range. A host that ignores Range sends
+      # whole chunks, and the first view then transfers megabytes instead of about 300 KiB.
+      - name: Check that the published pack honors byte ranges
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          headers=$(curl --silent --show-error --fail --retry 5 --retry-delay 10 --retry-all-errors \
+            --range 0-99 --output chunk --dump-header - "${PAGE_URL}data/pack/0")
+          echo "$headers"
+          echo "$headers" | grep -q '^HTTP/[0-9.]* 206' || { echo "::error::data/pack/0 was not answered with 206"; exit 1; }
+          echo "$headers" | grep -qi '^content-range: bytes 0-99/' || { echo "::error::data/pack/0 has no Content-Range for bytes 0-99"; exit 1; }
+          test "$(wc -c < chunk)" -eq 100 || { echo "::error::data/pack/0 sent $(wc -c < chunk) bytes for a range of 100"; exit 1; }

@@ -1,0 +1,13 @@
+[package]
+name = "kex-lines-build"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Builds the kex line index by running git blame on every file of a release"
+
+[dependencies]
+kex-data = { path = "../kex-data" }
+kex-format = { path = "../kex-format" }
+kex-history = { path = "../kex-history" }
+kex-lines = { path = "../kex-lines" }
+miniz_oxide = "0.9"

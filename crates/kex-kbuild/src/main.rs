@@ -70,6 +70,9 @@ fn run() -> Result<bool, String> {
         "scan" => {
             let index = scan(&tree, &arches);
             index.write_tsv(&mut out).map_err(|e| e.to_string())?;
+            for dir in index.incomplete() {
+                eprintln!("incomplete: the Makefiles of {dir} need more work than allowed");
+            }
             Ok(true)
         }
         "check" => {

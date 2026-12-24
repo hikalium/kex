@@ -79,7 +79,9 @@ summary::-webkit-details-marker {display:none}
 .lines {width:100%; position:relative; padding:12px 0}
 .line {display:flex; min-height:24px}
 #code:not(.wrap) .line {content-visibility:auto; contain-intrinsic-size:auto 24px; width:max-content; min-width:100%}
-.num,.gap {user-select:none; text-align:right; padding-right:15px; color:#758397; background:white; font-size:13px; position:sticky; left:0; flex:0 0 74px; border-right:1px solid #edf1f4}
+.num,.gap {user-select:none; text-align:right; padding-right:15px; color:#758397; background:white; font-size:13px; flex:0 0 74px; border-right:1px solid #edf1f4}
+/* A sticky number on every line makes each frame slow to compose, so only pin them while the code is scrolled sideways. */
+#code.pan :is(.num,.gap) {position:sticky; left:0}
 .gap {background:#f2f6f9; text-align:left; padding-left:34px}
 .line:hover,.line:hover .num {background:#f5f9fa}
 .lines .selected,.lines .selected .num {background:#def6ef}
@@ -167,3 +169,18 @@ dialog input {width:100%; padding:8px; border:1px solid var(--line)}
 .crumbs {justify-content:safe end; overflow:auto; scrollbar-width:thin}
 .popup span {direction:rtl; text-align:left; unicode-bidi:plaintext}
 @media(max-width:640px){.tools a:first-of-type {display:none}.tools #wrap {margin-left:auto}}
+#more-uses {margin:6px 18px 12px; padding:6px 12px; border:1px solid var(--line); border-radius:8px; background:white; color:var(--ink); font:inherit; font-size:13px; cursor:pointer}
+#uses .ref[aria-current=true] {background:var(--mint)}
+#limited {border-bottom:1px solid var(--line); padding:12px 18px}
+#limited button {display:block; margin-top:6px; padding:0; border:0; background:none; color:var(--teal); font:inherit; cursor:pointer; text-decoration:underline}
+.status,.popup p {margin:0; padding:6px 18px; font-size:13px; line-height:1.5; color:var(--sub)}
+.popup p {padding:4px 8px 8px}
+.more summary {padding:6px 18px; font-size:13px; color:var(--teal); cursor:pointer}
+#choices a {justify-content:flex-start; color:var(--ink)}
+#choices {position:fixed; inset:auto; width:min(560px,calc(100vw - 12px)); max-height:min(50vh,420px); z-index:4}
+.pointing #code code {cursor:pointer}
+::highlight(name) {text-decoration:underline; color:#205a9e}
+#candidates summary {padding:14px 18px 8px; font-weight:600}
+#candidates a {display:flex; align-items:center; gap:12px; padding:7px 18px; font:13px var(--mono); color:var(--ink); overflow-wrap:anywhere}
+#candidates a:hover,#candidates [aria-current=true] {background:#eaf2f5}
+#candidates small {display:block; font:12px/1.45 system-ui; color:var(--sub); margin-top:3px}

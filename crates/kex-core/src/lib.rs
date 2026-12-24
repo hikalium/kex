@@ -133,6 +133,24 @@ pub fn sealed_end(end: u64, chunk_size: u64) -> Option<u64> {
     }
 }
 
+/// True when chunk file `chunk` holds at least one of the `len` bytes that
+/// start at `offset` in a pack cut into chunks of `chunk_size` bytes.
+///
+/// A chunk file is deleted only when this is false for every byte range
+/// that a kept index may read. Whenever a byte of the range lies in the
+/// chunk the answer is true, so every piece that [`first_piece`] returns
+/// for a part of such a range names a chunk that stays. A range that would
+/// end after the last `u64` offset counts as reaching the end of the pack.
+pub fn range_touches(offset: u64, len: u64, chunk_size: u64, chunk: u64) -> bool {
+    if chunk_size == 0 || len == 0 || chunk < offset / chunk_size {
+        false
+    } else if len - 1 > U64_LIMIT - offset {
+        chunk <= U64_LIMIT / chunk_size
+    } else {
+        chunk <= (offset + (len - 1)) / chunk_size
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +224,36 @@ mod tests {
         assert_eq!(sealed_end(U64_LIMIT - 255, 256), Some(U64_LIMIT - 255));
         assert_eq!(location_end(7, 3, 10, 2), Some(10));
         assert_eq!(location_end(7, 0, 10, 2), None);
+    }
+
+    #[test]
+    fn a_range_touches_exactly_the_chunks_its_pieces_name() {
+        for (offset, len) in [
+            (0, 1),
+            (250, 700),
+            (255, 1),
+            (255, 2),
+            (256, 256),
+            (1000, 0),
+        ] {
+            let mut named = Vec::new();
+            let (mut at, mut left) = (offset, len);
+            while let Some(p) = first_piece(at, left, 256) {
+                named.push(p.chunk);
+                at += p.take;
+                left -= p.take;
+            }
+            let touched: Vec<u64> = (0..8)
+                .filter(|&c| range_touches(offset, len, 256, c))
+                .collect();
+            assert_eq!(touched, named, "{offset} {len}");
+        }
+        assert!(!range_touches(0, 1, 0, 0));
+        let last = U64_LIMIT / 256;
+        assert!(range_touches(U64_LIMIT, 1, 256, last));
+        assert!(!range_touches(U64_LIMIT, 1, 256, last - 1));
+        assert!(range_touches(U64_LIMIT - 300, 5000, 256, last));
+        assert!(range_touches(U64_LIMIT - 300, 5000, 256, last - 1));
+        assert!(!range_touches(U64_LIMIT - 300, 5000, 256, last - 2));
     }
 }

@@ -8,23 +8,20 @@ use kex_history::index::{Commit, Kind, Ref, Target};
 use kex_history::{iso_date, lore};
 use std::io::{self, Write};
 
-/// The index of the release `rev` names, checked against the release.
-fn open<'s>(site: &Site, store: &'s dyn Store, rev: &str) -> Result<History<'s>, Failure> {
+/// The index of the commit `rev` names, continued by the index of its base
+/// release when that is published too.
+fn open<'s>(site: &'s Site<'s>, store: &'s dyn Store, rev: &str) -> Result<History<'s>, Failure> {
     let release = site.release(rev)?;
-    let history = History::open(store, &release.name)?;
-    if history.root.commit != release.commit() {
-        return Err(Error::Data(format!(
-            "{}: the history index is for commit {}",
-            release.name, history.root.commit
-        ))
-        .into());
-    }
-    Ok(history)
+    let row = (site.releases().iter())
+        .find(|r| r.commit == release.commit())
+        .ok_or_else(|| Error::NotFound(format!("release {rev}")))?;
+    Ok(History::of(site, store, row)?)
 }
 
-/// The histories to search: the one `rev` names, or every published one.
+/// The histories to search: the one `rev` names, or every published one,
+/// each without its base so that no commit is found twice.
 fn histories<'s>(
-    site: &Site,
+    site: &'s Site<'s>,
     store: &'s dyn Store,
     rev: Option<&str>,
 ) -> Result<Vec<History<'s>>, Failure> {
@@ -37,7 +34,7 @@ fn histories<'s>(
         if found.iter().any(|h| h.name == row.name) {
             continue;
         }
-        match History::open(store, &row.name) {
+        match History::alone(site, store, row) {
             Ok(history) => found.push(history),
             Err(e) => failure = e,
         }
@@ -49,7 +46,7 @@ fn histories<'s>(
 }
 
 /// What a relation points at, as text and as a JSON object.
-fn target(r: &Ref) -> (String, String) {
+pub(super) fn target(r: &Ref) -> (String, String) {
     match r.kind.target() {
         Target::Mail => {
             let url = lore::url(&r.target);
@@ -89,7 +86,7 @@ fn evidence(c: &Commit, r: &Ref) -> String {
     format!("{{\"commit\":{},\"{key}\":{}}}", json(commit), json(value))
 }
 
-fn commit_json(release: &str, path: Option<&str>, c: &Commit) -> String {
+pub(super) fn commit_json(release: &str, path: Option<&str>, c: &Commit) -> String {
     let mut out = format!("{{\"v\":{SCHEMA},\"commit\":{}", json(release));
     if let Some(path) = path {
         out.push_str(&format!(",\"path\":{}", json(path)));
@@ -170,8 +167,8 @@ pub fn log(out: &mut dyn Write, o: &Options, site: &Site, store: &dyn Store, arg
     let Some(p) = position(arg).filter(|p| !p.path.is_empty()) else {
         return usage("log takes <rev>:<path>");
     };
-    if p.lines.is_some() {
-        return usage("log takes a whole file; the history of single lines is not indexed yet");
+    if let Some(range) = p.lines {
+        return super::lines::log(out, o, site, store, &p, range);
     }
     let h = open(site, store, &p.rev)?;
     let log = h.log(&p.path)?;

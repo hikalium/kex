@@ -13,6 +13,8 @@ type Reader = Box<dyn Fn(&str) -> Option<String>>;
 pub struct Tree {
     paths: BTreeSet<String>,
     dirs: HashSet<String>,
+    /// The names directly inside each directory.
+    children: HashMap<String, Vec<String>>,
     reader: Reader,
     cache: RefCell<HashMap<String, Option<Rc<str>>>>,
 }
@@ -37,9 +39,18 @@ impl Tree {
             }
         }
         dirs.insert(String::new());
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        for path in paths.iter().chain(dirs.iter()).filter(|p| !p.is_empty()) {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            children
+                .entry(parent.to_string())
+                .or_default()
+                .push(name.to_string());
+        }
         Tree {
             paths,
             dirs,
+            children,
             reader: Box::new(reader),
             cache: RefCell::new(HashMap::new()),
         }
@@ -184,27 +195,35 @@ impl Tree {
     /// Files and directories matching a pattern in which `*` and `?` stand
     /// for characters other than `/`.
     pub fn glob(&self, pattern: &str) -> Vec<String> {
-        if !pattern.contains(['*', '?']) {
-            let known = self.has(pattern) || self.is_dir(pattern);
-            return known.then(|| pattern.to_string()).into_iter().collect();
+        // Walk one path component at a time, so the cost follows the
+        // number of matches and not the size of the tree.
+        let mut found = vec![String::new()];
+        for part in pattern.split('/') {
+            let mut next = Vec::new();
+            for dir in &found {
+                let join = |name: &str| {
+                    if dir.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{dir}/{name}")
+                    }
+                };
+                if !part.contains(['*', '?']) {
+                    let path = join(part);
+                    if self.has(&path) || self.is_dir(&path) {
+                        next.push(path);
+                    }
+                } else if let Some(names) = self.children.get(dir) {
+                    next.extend(
+                        names
+                            .iter()
+                            .filter(|name| glob_match(part.as_bytes(), name.as_bytes()))
+                            .map(|name| join(name)),
+                    );
+                }
+            }
+            found = next;
         }
-        let literal = pattern.find(['*', '?']).unwrap();
-        let prefix = &pattern[..pattern[..literal].rfind('/').map_or(0, |i| i + 1)];
-        let mut found: Vec<String> = self
-            .paths
-            .range(prefix.to_string()..)
-            .take_while(|path| path.starts_with(prefix))
-            .filter(|path| glob_match(pattern.as_bytes(), path.as_bytes()))
-            .cloned()
-            .collect();
-        found.extend(
-            self.dirs
-                .iter()
-                .filter(|dir| {
-                    dir.starts_with(prefix) && glob_match(pattern.as_bytes(), dir.as_bytes())
-                })
-                .cloned(),
-        );
         found.sort();
         found
     }

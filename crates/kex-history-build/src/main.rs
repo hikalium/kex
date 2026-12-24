@@ -1,10 +1,13 @@
-//! Builds `history.z` and `history.pack` for one release from a Git
-//! repository.
+//! Builds the history index of one release from a Git repository, as
+//! `history.z` and `history.pack` or inside the pack of a data directory.
 //!
 //! The repository needs commits and trees only, so a clone made with
 //! `--filter=blob:none` is enough, but a shallow one is refused. Git is
 //! called as a child process; no source file is read or run.
 
+use kex_data::history::{History, TAG};
+use kex_data::{Directory, Sink, Site, Store, Writer};
+use kex_format::site;
 use kex_history::build::{self, Built, Options};
 use kex_history::index::{Commit, Kind, Ref, Root, Shard, Target, Touch, full_id};
 use kex_history::message;
@@ -21,11 +24,18 @@ use std::time::Instant;
 const USAGE: &str = "\
 kex-history-build - index commits, mail links and commit relations
 
-Usage: kex-history-build --repo <git dir> --rev <commit> --out <dir>
+Usage: kex-history-build --repo <git dir> --rev <commit> (--out <dir> | --data <dir>)
                          [--base <commit>] [--upstream <commit>]
                          [--per-path <n>]
+       kex-history-build --commits <file> --rev <commit ID> (--out <dir> | --data <dir>)
 
-Writes <dir>/history.z and <dir>/history.pack for the history of --rev.
+--out   write <dir>/history.z and <dir>/history.pack for the history of --rev
+--data  a data directory that kex-build wrote and that publishes --rev:
+        append the index to its pack and name it in the release list
+
+--commits   read commits from a text file in the shard format (C, relation
+            and T lines, newest first) instead of from Git; --rev is then
+            the 40-digit commit ID the index is published for
 
 --base      leave out commits reachable from this commit
 --upstream  a mainline commit; backports copy the Link: of the mainline
@@ -34,16 +44,20 @@ Writes <dir>/history.z and <dir>/history.pack for the history of --rev.
 ";
 
 struct Args {
+    /// A Git directory, or with `commits` a text file of commits.
     repo: PathBuf,
+    commits: bool,
     rev: String,
+    /// Where the index goes, and whether that is a data directory.
     out: PathBuf,
+    data: bool,
     base: Option<String>,
     upstream: Option<String>,
     per_path: usize,
 }
 
 fn args() -> Result<Args, String> {
-    let mut found: [Option<String>; 6] = Default::default();
+    let mut found: [Option<String>; 8] = Default::default();
     let names = [
         "--repo",
         "--rev",
@@ -51,6 +65,8 @@ fn args() -> Result<Args, String> {
         "--base",
         "--upstream",
         "--per-path",
+        "--commits",
+        "--data",
     ];
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -64,7 +80,17 @@ fn args() -> Result<Args, String> {
                 .ok_or_else(|| format!("{word} needs a value"))?,
         );
     }
-    let [repo, rev, out, base, upstream, per_path] = found;
+    let [repo, rev, out, base, upstream, per_path, commits, data] = found;
+    if out.is_some() && data.is_some() {
+        return Err("--out and --data cannot be combined".into());
+    }
+    let into_data = data.is_some();
+    let out = data.or(out);
+    if commits.is_some() && (repo.is_some() || base.is_some() || upstream.is_some()) {
+        return Err("--commits cannot be combined with --repo, --base or --upstream".into());
+    }
+    let from_file = commits.is_some();
+    let repo = commits.or(repo);
     let need =
         |value: Option<String>, name: &str| value.ok_or_else(|| format!("{name} is required"));
     let per_path = match per_path {
@@ -77,8 +103,10 @@ fn args() -> Result<Args, String> {
     };
     Ok(Args {
         repo: need(repo, "--repo")?.into(),
+        commits: from_file,
         rev: need(rev, "--rev")?,
-        out: need(out, "--out")?.into(),
+        out: need(out, "--out or --data")?.into(),
+        data: into_data,
         base,
         upstream,
         per_path,
@@ -371,6 +399,74 @@ fn compress(texts: &[&str]) -> io::Result<Vec<Vec<u8>>> {
     Ok(all)
 }
 
+/// kex-build's record of the data directory; its first line is the end of
+/// the pack.
+const STATE: &str = "build/blobs";
+
+fn data_error(e: kex_data::Error) -> io::Error {
+    other(e.to_string())
+}
+
+/// Appends the index to the pack of the data directory `out`, names it in
+/// the release list and reads it back. Returns the bytes of the root and of
+/// the shards in the pack.
+fn publish_in_data(
+    out: &Path,
+    commit: &str,
+    base: Option<String>,
+    per_path: usize,
+    built: &Built,
+) -> io::Result<(usize, usize)> {
+    let dir = Directory(out.to_path_buf());
+    let list = String::from_utf8(dir.get(site::RELEASES).map_err(data_error)?)
+        .ok()
+        .and_then(|text| site::parse_releases(&text))
+        .ok_or_else(|| other("malformed release list"))?;
+    if !list.rows.iter().any(|r| r.commit == commit) {
+        return Err(other(format!(
+            "{} does not publish commit {commit}",
+            out.display()
+        )));
+    }
+    let state = String::from_utf8(dir.get(STATE).map_err(data_error)?)
+        .map_err(|_| other(format!("{STATE} is not UTF-8")))?;
+    let (first, blobs) = state.split_once('\n').unwrap_or((&state, ""));
+    let end: u64 = first
+        .strip_prefix("end ")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| other(format!("malformed {STATE}")))?;
+
+    let texts = built.texts();
+    let root = built
+        .root(commit, base.as_deref(), per_path, &vec![0; texts.len()])
+        .ok_or_else(|| other("cannot describe the shards"))?;
+    let mut writer = Writer::resume(dir, list, end).map_err(data_error)?;
+    let at = writer.history(&root, &texts).map_err(data_error)?;
+    writer.attach(commit, TAG, at).map_err(data_error)?;
+    writer.flush().map_err(data_error)?;
+    // kex-build continues the pack where this record says it ends.
+    let state = format!("end {}\n{blobs}", writer.end());
+    writer
+        .sink()
+        .put(STATE, state.as_bytes())
+        .map_err(data_error)?;
+    let dir = writer.finish().map_err(data_error)?;
+
+    // Read back what a reader will see.
+    let site = Site::open(&dir).map_err(data_error)?;
+    let row = (site.releases().iter())
+        .find(|r| r.commit == commit)
+        .ok_or_else(|| other("the release list lost the commit"))?;
+    let read = History::alone(&site, &dir, row).map_err(data_error)?;
+    if read.root.commits != built.commits || read.root.base != base {
+        return Err(other("the stored index is not the one that was built"));
+    }
+    for (path, _) in read.root.path_shards.iter().take(1) {
+        read.log(path).map_err(data_error)?;
+    }
+    Ok((at.packed as usize, read.root.pack_len()))
+}
+
 /// Writes the pack and the root, then reads both back from disk.
 fn publish(
     out: &Path,
@@ -378,7 +474,11 @@ fn publish(
     base: Option<String>,
     per_path: usize,
     built: &Built,
+    data: bool,
 ) -> io::Result<(usize, usize)> {
+    if data {
+        return publish_in_data(out, commit, base, per_path, built);
+    }
     let texts = built.texts();
     let packed = compress(&texts)?;
     let lens: Vec<usize> = packed.iter().map(Vec::len).collect();
@@ -436,7 +536,35 @@ fn publish(
     Ok((root_packed.len(), pack.len()))
 }
 
+/// Builds an index from commits written in the shard format. Every path
+/// they change gets a log.
+fn run_from_file(a: &Args) -> io::Result<()> {
+    let text = fs::read_to_string(&a.repo)?;
+    let shard = Shard::parse(&text)
+        .filter(|s| s.paths.is_empty() && s.aliases.is_empty())
+        .ok_or_else(|| other(format!("{}: not a list of commits", a.repo.display())))?;
+    if !full_id(&a.rev) {
+        return Err(other("--rev must be a 40-digit commit ID with --commits"));
+    }
+    let options = Options {
+        per_path: a.per_path,
+        ..Options::default()
+    };
+    let built = build::build(shard.commits, &|_| true, options).map_err(other_from)?;
+    let (root_len, pack_len) = publish(&a.out, &a.rev, None, a.per_path, &built, a.data)?;
+    println!(
+        "{} commits, {} Message-IDs: root ({root_len} bytes) and shards ({pack_len} bytes) in {}",
+        built.commits,
+        built.mails,
+        a.out.display()
+    );
+    Ok(())
+}
+
 fn run(a: &Args) -> io::Result<()> {
+    if a.commits {
+        return run_from_file(a);
+    }
     let start = Instant::now();
     let mut shallow = git(&a.repo);
     shallow.args(["rev-parse", "--is-shallow-repository"]);
@@ -492,7 +620,7 @@ fn run(a: &Args) -> io::Result<()> {
         ..Options::default()
     };
     let built = build::build(commits, &|path| live.contains(path), options).map_err(other_from)?;
-    let (root_len, pack_len) = publish(&a.out, &commit, base, a.per_path, &built)?;
+    let (root_len, pack_len) = publish(&a.out, &commit, base, a.per_path, &built, a.data)?;
     println!(
         "{} commits ({with_mail} with a mail link), {} Message-IDs",
         built.commits, built.mails
@@ -511,7 +639,7 @@ fn run(a: &Args) -> io::Result<()> {
         size(&mut built.mail_shards.iter().map(String::as_str))
     );
     println!(
-        "Wrote history.z ({root_len} bytes) and history.pack ({pack_len} bytes) to {} in {:.1}s",
+        "Wrote the root ({root_len} bytes) and the shards ({pack_len} bytes) to {} in {:.1}s",
         a.out.display(),
         start.elapsed().as_secs_f64()
     );

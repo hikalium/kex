@@ -1,8 +1,8 @@
 //! `kex thread`: the mail index on the command line.
 
 use super::{Failure, Options, Outcome, SCHEMA, json, usage};
-use kex_data::Store;
 use kex_data::mail::Mail;
+use kex_data::{Site, Store};
 use kex_history::{iso_date, lore};
 use kex_mail::subject;
 use std::io::Write;
@@ -19,11 +19,17 @@ fn endpoint(id: &str) -> String {
 /// `kex thread <Message-ID or archive URL>`: every mail of the thread, the
 /// first mail first and each answer below the mail it answers, then the
 /// other versions of the patch series when there are any.
-pub fn thread(out: &mut dyn Write, o: &Options, store: &dyn Store, text: &str) -> Outcome {
+pub fn thread(
+    out: &mut dyn Write,
+    o: &Options,
+    site: &Site,
+    store: &dyn Store,
+    text: &str,
+) -> Outcome {
     let Some(id) = lore::from_input(text) else {
         return usage(format!("{text} is not a Message-ID or a lore URL"));
     };
-    let mail = Mail::open(store).map_err(Failure::Query)?;
+    let mail = Mail::of(site, store).map_err(Failure::Query)?;
     let thread = mail.thread(&id)?;
     let versions = mail.versions(&id)?;
     let first = &thread[0].id;

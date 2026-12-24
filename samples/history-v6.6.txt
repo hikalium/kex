@@ -1,0 +1,3 @@
+C b4e1fa1e14286f7a825b10d8ebb2e9c0f77c241b 1690922489 Peter Zijlstra	sched: Simplify try_steal_cookie()
+L 20230801211812.304154828@infradead.org
+T M kernel/sched/core.c

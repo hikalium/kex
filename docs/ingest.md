@@ -11,20 +11,43 @@
 
 `--with-stable` を付けると、`moniker` が `stable` の系列（longterm ではない最新の安定版）も加えます。EOL になった系列は更新を止めますが、公開済みのコミットは残ります。保守中の longterm が 1 つも読み取れない場合は、何も変更せずに失敗します。
 
+## 元のリリースと履歴の索引
+
+`--history-build` を付けると、各コミットに[履歴の索引](history-index.md)を作ります。索引は元のリリースにないコミットだけを持つため、元のリリースも公開します（`--with-bases` だけを付けた場合は公開だけを行います）。
+
+- 系列 `6.12` には `v6.12`、`master` には最新の mainline リリース（`latest_stable` の系列、たとえば `v7.4`）を、タグ名をそのまま系列名にして加えます。
+- 最も古い元のリリースだけが全履歴の索引を持ちます。それより新しい元のリリースは 1 つ前の元のリリースへの差分、`6.12.123` は `v6.12` への差分、`master` は最新のリリースへの差分です。読む側は base を順にたどります。
+- 履歴は `--history-git` のリポジトリに `git fetch --filter=blob:none` で取得します。コミットとツリーだけで約 1.8 GB あり、ワークフローは Actions のキャッシュに保存します。git.kernel.org はこの指定を無視して全ファイルを送るため、ワークフローは `--history-mainline` と `--history-stable` で GitHub 上のミラー（`torvalds/linux`、`gregkh/linux`）から取得します。コミット ID は kernel.org で解決したものを使い、ミラーにそのコミットがなければ失敗します。
+- `--kex-build-arg` は `kex-build` に引数を足します。ワークフローは `--text` を渡し、[全文検索の索引](text-index.md)を作ります。
+- stable の系列には `--upstream` として `master` のコミットを渡します。
+- 公開済みで索引のないコミットは `plan` が `unindexed` と表示し、次の `update` が索引だけを作ります。途中で失敗した実行はこれで回復します。
+
+## 行の索引
+
+`--lines-build` を付けると、[行の索引](line-index.md)を作ります。`git blame` はファイルの内容を読むので、`--lines-git` には blob を含む全履歴（約 5.3 GB）を `--mainline` と `--stable` のリポジトリから取得します。ワークフローはこれを週ごとのキーで Actions のキャッシュに保存します。
+
+- 索引を持つのは、`master`、各 stable の最新、stable の系列がある元のリリース（`v6.12` など）です。`master` の索引は全体を持つので、その下の最新の mainline リリースには作りません。
+- stable の最新は、元のリリースへの差分（`--base`）で作ります。元のリリースの索引は、stable の索引が続きとして読む間だけ残る（[retention.md](retention.md)）ので、元のリリースとその stable は同じ実行で作ります。元のリリースの索引は 1 回作れば、stable が進んでも作り直しません。
+- `master` は、索引を持つ公開済みのコミットのうち、祖先で最も近いもの（ふつうは前回の `master`）から `--previous` で作ります。変わったファイルだけを計算し直すので、1 日分は 1 分ほどです。前回の `master` の索引は、その後の手順 4 で落ちます。
+- 何もないところから作る索引は 4 CPU で 1 個に約 70 分かかります。`--lines-limit <n>` は、1 回の実行でそれを作る数の上限です。残りは `plan` が `unindexed` と表示し、次の実行が作ります。上限に達しても、できた分は送るファイルに入ります。数えるのは元のリリースと、前の `master` に索引がないときの `master` で、`master` を先に作ります。ワークフローは 1 を渡すので、longterm が 4 系列あれば最初の 5 回の実行で揃います。
+- 取得の後、索引を作るコミットに `refs/kex/<系列>` を付け、`git commit-graph write --reachable --changed-paths` を実行します。これがないと `git blame` が数倍遅くなります。
+
 ## 1 回の実行
 
 ```sh
 curl -fsS -o releases.json https://www.kernel.org/releases.json
 kex-ingest update --releases releases.json --git target/linux.git --out target/data \
-  --kex-build target/release/kex-build --upload-list upload.txt
+  --kex-build target/release/kex-build --upload-list upload.txt \
+  --history-build target/release/kex-history-build --history-git target/linux-history.git
 ```
 
 1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
 2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
-3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。
-4. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に書きます。順序は新しいチャンク、`build/blobs`、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。
+3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。続けて、索引のない各コミットに `kex-history-build` を、行の索引のないコミットに `kex-lines-build` を呼びます。
+4. 各系列の最新ではなくなったコミットの索引を落とします（[retention.md](retention.md)）。`releases` からその索引のタグを除き、どの最新のコミットからも辿れない索引のチャンクを消します。ソース本文、一覧、ディレクトリ表は消しません。元のリリース（`v6.12` など）は、ほかの系列の履歴の索引が続きとして読む索引だけを残します。`--keep-indexes <n>` で系列ごとに索引を残すコミットの数を変えられ（既定は 1）、0 にすると何も消しません。
+5. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に、消すファイルを `--delete-list` のファイルに書きます。送る順序は新しいチャンク、`build/` の下のファイル、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。消すのは送り終えた後です。
 
-新しいコミットがなければ、送るファイルは 0 件です。
+新しいコミットがなければ、送るファイルも消すファイルも 0 件です。
 
 ## 公開済みファイルの一覧
 
@@ -37,7 +60,7 @@ kex-files 1
 
 次のいずれかに当たると、`update` は一覧を書き換えずに失敗します。
 
-- `releases`、`build/blobs`、`_headers` 以外の公開済みファイルの内容が変わった。
+- `releases`、`_headers`、`build/` の下のファイル以外の公開済みファイルの内容が変わった。
 - 1 ファイルが 25 MiB を超えた。
 - ファイル数が一覧自身を含めて 20,000 を超えた。
 
@@ -45,10 +68,12 @@ kex-files 1
 
 ## 前回の状態の復元
 
-`kex-build` が前回の実行から必要とするのは `releases` と `build/blobs` だけで、チャンクは要りません。ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得して、`kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
+`kex-build` が前回の実行から必要とするのは `releases` と、`build/` の下にある記録（`build/blobs`、`build/index` など）だけで、チャンクは要りません。索引を落とす手順は、`releases` のタグが指す表（定義の索引の表、参照の索引の表、履歴の索引のルートなど）を読むので、その表を含むチャンクだけが要ります（Linux の 2 系列で 24 個、24 MB）。
+
+ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得します。これを 2 回行います。表を含むチャンクは `releases` を読んで初めて決まるので、`missing` は 1 回目に `releases` と `build/` の下のファイルを、2 回目にそのチャンクを挙げます。その後 `kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
 
 ## 配信先への送信
 
-ワークフローは送るファイルの一覧を作るところまでを行い、配信先への送信はまだ行いません。リポジトリの変数 `KEX_DATA_URL` が空の間、定期実行は止まっています。手動で実行すると、空の状態から全系列を生成し、送るファイルの数とバイト数を実行結果の Summary に表示します。
+ワークフローは送るファイルと消すファイルの一覧を作るところまでを行い、配信先への送信と削除はまだ行いません。リポジトリの変数 `KEX_DATA_URL` が空の間、定期実行は止まっています。手動で実行すると、空の状態から全系列を生成し、送るファイルの数とバイト数を実行結果の Summary に表示します。
 
 `deploy/data/_headers` は Cloudflare Pages 用の設定で、別オリジンからの取得と `Range` を許可し、チャンクを長期間キャッシュさせます。

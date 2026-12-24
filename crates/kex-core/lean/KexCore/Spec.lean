@@ -164,4 +164,60 @@ theorem sealed_end_spec (e chunk_size : Std.U64) : WP.spec (
   all_goals (try simp_all [global_simps])
   all_goals (first | omega | scalar_tac)
 
+/-! Chunks that may be deleted -/
+
+/-- The chunk that holds a byte is the byte's offset divided by the chunk size. `first_piece_spec` states where a
+    piece lies in this form: `chunk_size * chunk + skip = offset` with `skip < chunk_size`. -/
+theorem chunk_of_byte (chunk_size chunk skip byte : Nat)
+    (h_at : chunk_size * chunk + skip = byte) (h_skip : skip < chunk_size) : byte / chunk_size = chunk := by
+  subst h_at
+  rw [Nat.mul_add_div (by omega), Nat.div_eq_of_lt h_skip]
+  omega
+
+/-- A chunk that holds a byte of a range lies between the chunks of the first and of the last byte of the range,
+    and no chunk lies after the one of the largest offset. -/
+theorem chunk_between (offset len chunk_size byte limit : Nat)
+    (h_first : offset <= byte) (h_last : byte < offset + len) (h_limit : byte <= limit) :
+    offset / chunk_size <= byte / chunk_size /\ byte / chunk_size <= (offset + (len - 1)) / chunk_size /\
+      byte / chunk_size <= limit / chunk_size :=
+  ⟨Nat.div_le_div_right h_first, Nat.div_le_div_right (by omega), Nat.div_le_div_right h_limit⟩
+
+/-- A chunk that holds a byte of the range is touched. `kex_data::retain::plan` deletes a chunk file only when
+    `range_touches` is false for every range that a kept index may read. So whatever part of such a range a reader
+    asks for, the chunk of each piece that `first_piece` returns (the piece starts at a byte of the range, and
+    `first_piece_spec` gives `chunk_size * chunk + skip = byte` with `skip < chunk_size`) is never deleted. -/
+theorem range_touches_keeps (offset len chunk_size chunk skip byte : Std.U64)
+    (h_first : offset.val <= byte.val) (h_last : byte.val < offset.val + len.val)
+    (h_at : chunk_size.val * chunk.val + skip.val = byte.val) (h_skip : skip.val < chunk_size.val) : WP.spec (
+    range_touches offset len chunk_size chunk)
+    (fun r => r = true) := by
+  have h_chunk := chunk_of_byte chunk_size.val chunk.val skip.val byte.val h_at h_skip
+  have h_byte : byte.val <= 18446744073709551615 := by scalar_tac
+  have h_between := chunk_between offset.val len.val chunk_size.val byte.val 18446744073709551615
+    h_first h_last h_byte
+  rw [h_chunk] at h_between
+  unfold range_touches
+  all_goals (try step*)
+  all_goals (try simp_all [global_simps])
+  all_goals (repeat' split)
+  all_goals (try step*)
+  all_goals (try simp_all [global_simps])
+  all_goals (first | omega | scalar_tac)
+
+/-- Nothing is touched by an empty range, and no chunk before the one of the first byte or after the one of the
+    last byte is touched. So only chunks that hold a byte of a needed range are kept for it. -/
+theorem range_touches_only (offset len chunk_size chunk : Std.U64)
+    (h_end : offset.val + len.val <= 18446744073709551616) : WP.spec (
+    range_touches offset len chunk_size chunk)
+    (fun r => r = true -> 1 <= len.val /\ 1 <= chunk_size.val /\
+      offset.val / chunk_size.val <= chunk.val /\
+      chunk.val <= (offset.val + (len.val - 1)) / chunk_size.val) := by
+  unfold range_touches
+  all_goals (try step*)
+  all_goals (try simp_all [global_simps])
+  all_goals (repeat' split)
+  all_goals (try step*)
+  all_goals (try simp_all [global_simps])
+  all_goals (first | omega | scalar_tac)
+
 end kex_core

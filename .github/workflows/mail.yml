@@ -7,8 +7,6 @@ name: Measure the mail index
 # published; the result is in the job summary.
 
 on:
-  push:
-    branches: [claude/project-thread-r3el8j]
   workflow_dispatch:
     inputs:
       lists:
@@ -37,9 +35,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      LISTS: ${{ inputs.lists || 'lkml netdev bpf linux-mm dri-devel linux-arm-kernel linux-wireless alsa-devel linux-media linux-btrfs linux-xfs linux-scsi linux-usb linux-block linux-nfs linux-rdma intel-gfx amd-gfx linux-bluetooth kvm linux-fsdevel io-uring linux-pm linux-pci linux-iio linux-mtd netfilter-devel linux-ext4 linux-crypto devicetree linux-gpio linux-clk linuxppc-dev linux-riscv linux-s390 linux-acpi linux-input linux-hwmon linux-i2c linux-spi linux-mmc linux-f2fs-devel linux-cifs linux-trace-kernel intel-wired-lan linux-arm-msm linux-sound linux-nvme dm-devel linux-perf-users rcu linux-kselftest linux-doc platform-driver-x86 linux-staging linux-serial linux-efi linux-hardening linux-integrity linux-security-module selinux xen-devel virtualization linux-hyperv kvmarm linux-cxl nvdimm linux-edac linux-ide linux-raid linux-pwm linux-rtc linux-watchdog linux-leds linux-fbdev linux-tegra linux-renesas-soc linux-samsung-soc linux-mediatek linux-rockchip linux-amlogic imx linux-omap linux-sunxi linux-phy linux-remoteproc linux-can mptcp linux-erofs ceph-devel ocfs2-devel ntfs3 linux-bcachefs linux-kbuild linux-mips loongarch linux-parisc linux-um linux-sh sparclinux linux-m68k linux-alpha linux-snps-arc linux-fpga linux-i3c linux-coco linux-sgx llvm linux-modules cgroups linux-api linux-arch live-patching keyrings audit damon nouveau freedreno intel-xe linux-nilfs v9fs linux-afs netfs gfs2 target-devel linux-unionfs fsverity linux-fscrypt linux-wpan linux-trace-devel wireguard ath10k ath11k ath12k' }}
-      FIRST: ${{ github.event_name == 'push' && '0' || inputs.first_epoch }}
-      LINKS: ${{ github.event_name == 'push' && 'v5.4..v6.12' || inputs.links }}
+      LISTS: ${{ inputs.lists || 'lkml' }}
+      FIRST: ${{ inputs.first_epoch }}
+      LINKS: ${{ inputs.links }}
       ARCHIVE: https://lore.kernel.org
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

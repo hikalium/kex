@@ -61,6 +61,7 @@ impl World {
             args.extend(["--git".into(), path("linux.git")]);
             args.extend(["--kex-build".into(), path("kex-build")]);
             args.extend(["--upload-list".into(), path("upload")]);
+            args.extend(["--delete-list".into(), path("delete")]);
         }
         args.extend(extra.iter().map(|s| s.to_string()));
         let (mut out, mut err) = (Vec::new(), Vec::new());
@@ -72,36 +73,98 @@ impl World {
         )
     }
 
+    /// The upload list, with the builder's records shown as one `build/`:
+    /// which records exist is up to the builder.
     fn uploads(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.dir.join("upload")).unwrap();
+        let mut paths: Vec<String> = text
+            .lines()
+            .map(|path| match path.starts_with("build/") {
+                true => "build/".to_string(),
+                false => path.to_string(),
+            })
+            .collect();
+        paths.dedup();
+        paths
+    }
+
+    /// The upload list as it is.
+    fn upload_paths(&self) -> Vec<String> {
         let text = std::fs::read_to_string(self.dir.join("upload")).unwrap();
         text.lines().map(str::to_string).collect()
     }
+
+    fn deletes(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.dir.join("delete")).unwrap();
+        text.lines().map(str::to_string).collect()
+    }
+
+    /// Does what a deployment does: copies the files to upload to the
+    /// site, in order, and then deletes the files to delete.
+    fn deploy(&self) {
+        for path in self.upload_paths() {
+            let to = self.dir.join("site").join(&path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(self.dir.join("data").join(&path), to).unwrap();
+        }
+        for path in self.deletes() {
+            std::fs::remove_file(self.dir.join("site").join(path)).unwrap();
+        }
+    }
+
+    /// Fetches from the site what `missing` asks for.
+    fn restore(&self) {
+        for path in self.run("missing", &[]).1.lines() {
+            let to = self.dir.join("data").join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(self.dir.join("site").join(path), to).unwrap();
+        }
+    }
+
+    /// Every file on the site, sorted.
+    fn published(&self) -> Vec<String> {
+        fn walk(dir: &Path, prefix: &str, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = format!("{prefix}{}", entry.file_name().to_str().unwrap());
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), &format!("{path}/"), found);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&self.dir.join("site"), "", &mut found);
+        found.sort();
+        found
+    }
+}
+
+/// Writes a script that runs a real builder of this workspace through
+/// Cargo, so the test does not depend on which binaries the caller built.
+#[cfg(unix)]
+fn wrapper(dir: &Path, package: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = format!(
+        "#!/bin/sh\nexec \"{}\" run -q --locked --manifest-path \"{}\" -p {package} -- \"$@\"\n",
+        env!("CARGO"),
+        root.join("Cargo.toml").display()
+    );
+    std::fs::write(dir.join(package), script).unwrap();
+    std::fs::set_permissions(dir.join(package), std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn publishes_new_commits_and_uploads_only_new_files() {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = std::env::temp_dir().join(format!("kex-ingest-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let source = dir.join("source");
     std::fs::create_dir_all(&source).unwrap();
 
-    // The real builder, run through Cargo so the test does not depend on
-    // which binaries the caller built.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let script = format!(
-        "#!/bin/sh\nexec \"{}\" run -q --locked --manifest-path \"{}\" -p kex-build -- \"$@\"\n",
-        env!("CARGO"),
-        root.join("Cargo.toml").display()
-    );
-    std::fs::write(dir.join("kex-build"), script).unwrap();
-    std::fs::set_permissions(
-        dir.join("kex-build"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    wrapper(&dir, "kex-build");
 
     git(&source, &["init", "-q", "-b", "master"]);
     let first = commit(&source, "kernel/a.c", "int a;\n");
@@ -124,23 +187,38 @@ fn publishes_new_commits_and_uploads_only_new_files() {
     );
     assert!(!dir.join("data").exists());
 
-    // The first run uploads everything, with the release list last.
+    // The first run uploads everything, with the release list last. Files
+    // and indexes go to separate chunks.
     let (code, out, err) = world.run("update", &[]);
     assert_eq!(code, 0, "{err}");
     assert!(
         out.ends_with("upload\tingest/files\nupload\treleases\n"),
         "{out}"
     );
-    let uploads = world.uploads();
     assert_eq!(
-        uploads,
-        ["pack/0", "build/blobs", "ingest/files", "releases"]
+        world.uploads(),
+        [
+            "pack/0",
+            "pack/1",
+            "pack/2",
+            "pack/3",
+            "pack/4",
+            "build/",
+            "ingest/files",
+            "releases"
+        ]
+    );
+    assert_eq!(world.deletes(), Vec::<String>::new());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("data/build/index")).unwrap(),
+        "kex-index 1\n1 1\n3 1\n"
     );
     let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
     assert!(list.contains(&format!("master\t{second}\t")), "{list}");
     assert!(list.contains(&format!("6.12\t{first}\t")), "{list}");
+    world.deploy();
 
-    // A second run finds both commits published and uploads nothing.
+    // A second run finds both commits published and changes nothing.
     let (code, out, _) = world.run("update", &[]);
     assert_eq!(code, 0);
     assert_eq!(
@@ -150,21 +228,43 @@ fn publishes_new_commits_and_uploads_only_new_files() {
         )
     );
     assert_eq!(world.uploads(), Vec::<String>::new());
+    assert_eq!(world.deletes(), Vec::<String>::new());
 
-    // The next run starts from the two state files and the list only.
+    // The next run starts from the list alone. It asks for the state files,
+    // and then for the chunks with the tables of the indexes.
     std::fs::remove_dir_all(dir.join("data/pack")).unwrap();
+    std::fs::remove_dir_all(dir.join("data/build")).unwrap();
+    std::fs::remove_file(dir.join("data/releases")).unwrap();
     std::fs::remove_dir_all(dir.join("linux.git")).unwrap();
-    assert_eq!(world.run("missing", &[]), (0, String::new(), String::new()));
-    assert_eq!(world.run("missing", &["--all"]).1, "pack/0\n");
-    assert_eq!(world.run("verify", &[]).0, 0);
-    let (code, _, err) = world.run("verify", &["--all"]);
+    let missing = world.run("missing", &[]).1;
+    let state: Vec<&str> = missing.lines().collect();
+    assert!(state.contains(&"build/blobs") && state.contains(&"build/index"));
+    assert_eq!(state.last(), Some(&"releases"));
+    assert!(
+        state
+            .iter()
+            .all(|p| p.starts_with("build/") || *p == "releases")
+    );
+    assert_eq!(world.run("verify", &[]).0, 1);
+    world.restore();
+    assert_eq!(world.run("missing", &[]).1, "pack/1\npack/3\n");
+    let (code, _, err) = world.run("verify", &[]);
     assert_eq!(code, 1);
     assert!(
-        err.contains("pack/0: listed in ingest/files but absent"),
+        err.contains("pack/1: listed in ingest/files but absent"),
         "{err}"
     );
+    world.restore();
+    assert_eq!(world.run("missing", &[]), (0, String::new(), String::new()));
+    assert_eq!(world.run("verify", &[]).0, 0);
+    assert_eq!(
+        world.run("missing", &["--all"]).1,
+        "pack/0\npack/2\npack/4\n"
+    );
+    assert_eq!(world.run("verify", &["--all"]).0, 1);
 
-    // New commits arrive on both series.
+    // New commits arrive on both series. The commits they replace lose
+    // their indexes, and the chunks of those indexes are deleted.
     let third = commit(&source, "kernel/a.c", "int a;\nint c;\n");
     git(&source, &["tag", "-a", "-m", "v6.12.2", "v6.12.2"]);
     let fourth = commit(&source, "kernel/d.c", "int d;\n");
@@ -172,22 +272,83 @@ fn publishes_new_commits_and_uploads_only_new_files() {
     let (code, out, err) = world.run("update", &[]);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with(&format!("master\t{fourth}\trefs/heads/master\tnew\n")));
+    assert!(err.contains("2 older commits lost indexes"), "{err}");
     let uploads = world.uploads();
-    assert_eq!(
-        uploads,
-        ["pack/1", "build/blobs", "ingest/files", "releases"]
-    );
-    // Older commits stay published, and the list still names the chunk that
-    // is not held locally.
+    assert_eq!(uploads[0], "pack/5");
+    assert_eq!(uploads[uploads.len() - 2..], ["ingest/files", "releases"]);
+    // With the chunks go the builder's records of the commits that no
+    // later index can be laid over.
+    let deletes = world.deletes();
+    assert_eq!(deletes[..2], ["pack/1", "pack/3"]);
+    let record = format!("build/uses/{second}");
+    assert!(deletes.contains(&record), "{deletes:?}");
+    assert!(deletes[2..].iter().all(|p| p.starts_with("build/")));
+    // Older commits stay published.
     let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
     for id in [&first, &second, &third, &fourth] {
         assert!(list.contains(id.as_str()), "{id} in {list}");
     }
     let files = std::fs::read_to_string(dir.join("data/ingest/files")).unwrap();
-    assert!(
-        files.contains(" pack/0\n") && files.contains(" pack/1\n"),
-        "{files}"
-    );
+    for (path, listed) in [("pack/0", true), ("pack/1", false), ("pack/5", true)] {
+        assert_eq!(files.contains(&format!(" {path}\n")), listed, "{path}");
+    }
+    assert!(!files.contains(&record), "{files}");
+    world.deploy();
+
+    // The site holds exactly the listed files, and every commit ever
+    // published still shows its files there. Only the latest of each
+    // series answers from an index.
+    let mut listed: Vec<&str> = files
+        .lines()
+        .skip(1)
+        .map(|row| row.rsplit(' ').next().unwrap())
+        .collect();
+    listed.push("ingest/files");
+    listed.sort_unstable();
+    assert_eq!(world.published(), listed);
+    let store = kex_data::Directory(dir.join("site"));
+    let site = kex_data::Site::open(&store).unwrap();
+    assert_eq!(site.releases().len(), 4);
+    let read = |commit: &str, path: &str| {
+        let release = site.release(commit).unwrap();
+        let file = release.stat(path).unwrap();
+        String::from_utf8(release.bytes(&file).unwrap()).unwrap()
+    };
+    for (commit, text) in [
+        (&first, "int a;\n"),
+        (&second, "int a;\n"),
+        (&third, "int a;\nint c;\n"),
+        (&fourth, "int a;\nint c;\n"),
+    ] {
+        assert_eq!(read(commit, "kernel/a.c"), text, "{commit}");
+    }
+    assert_eq!(read(&second, "include/b.h"), "#define B 1\n");
+    assert!(site.release(&first).unwrap().stat("include/b.h").is_err());
+    for (commit, indexed) in [
+        (&first, false),
+        (&second, false),
+        (&third, true),
+        (&fourth, true),
+    ] {
+        let release = site.release(commit).unwrap();
+        assert_eq!(release.definitions("a").is_ok(), indexed, "{commit}");
+        assert_eq!(release.uses().is_ok(), indexed, "{commit}");
+    }
+    let defined = site.release("master").unwrap().definitions("d").unwrap();
+    assert_eq!(defined[0].path, "kernel/d.c");
+    let stable = site.release("6.12").unwrap();
+    assert_eq!(stable.uses().unwrap().find("c").unwrap().len(), 1);
+
+    // With --keep-indexes 0 nothing is deleted.
+    let fifth = commit(&source, "kernel/e.c", "int e;\n");
+    let (code, _, err) = world.run("update", &["--keep-indexes", "0"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(world.deletes(), Vec::<String>::new());
+    world.deploy();
+    let site = kex_data::Site::open(&store).unwrap();
+    for commit in [&fourth, &fifth] {
+        assert!(site.release(commit).unwrap().definitions("d").is_ok());
+    }
 
     // A published chunk that comes back with other bytes stops the run.
     std::fs::write(dir.join("data/pack/0"), "tampered").unwrap();
@@ -244,4 +405,236 @@ fn reports_wrong_arguments_and_unreadable_input() {
         "{err}"
     );
     assert_eq!(run(&["verify", "--out", "/nonexistent"]).0, 1);
+}
+
+#[test]
+fn lists_a_data_directory_inside_a_git_work_tree() {
+    // Cargo's target directory lies inside this repository's work tree.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("scan-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("pack")).unwrap();
+    std::fs::write(dir.join("pack/0"), "hello\n").unwrap();
+    let listing = kex_ingest::files::scan(&dir).unwrap();
+    assert_eq!(listing.len(), 1);
+    // `git hash-object` of "hello\n".
+    assert_eq!(
+        listing["pack/0"].id,
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+    assert_eq!(listing["pack/0"].size, 6);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn indexes_the_history_of_every_commit_and_of_its_base() {
+    let dir = std::env::temp_dir().join(format!("kex-ingest-history-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    wrapper(&dir, "kex-build");
+    wrapper(&dir, "kex-history-build");
+
+    // v6.12, its stable release, the latest release and master, in one line.
+    git(&source, &["init", "-q", "-b", "master"]);
+    let base = commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12", "v6.12"]);
+    let stable = commit(&source, "kernel/a.c", "int a;\nint fix;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12.1", "v6.12.1"]);
+    let latest = commit(&source, "include/b.h", "#define B 1\n");
+    git(&source, &["tag", "-a", "-m", "v7.4", "v7.4"]);
+    let master = commit(&source, "kernel/d.c", "int d;\n");
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    std::fs::write(
+        dir.join("releases.json"),
+        r#"{"latest_stable":{"version":"7.4"},"releases":[
+            {"moniker":"mainline","version":"7.4","iseol":false},
+            {"moniker":"longterm","version":"6.12.1","iseol":false}]}"#,
+    )
+    .unwrap();
+    let rows = |state: [&str; 4]| {
+        format!(
+            "v6.12\t{base}\trefs/tags/v6.12\t{}\nv7.4\t{latest}\trefs/tags/v7.4\t{}\n\
+             master\t{master}\trefs/heads/master\t{}\n6.12\t{stable}\trefs/tags/v6.12.1\t{}\n",
+            state[0], state[1], state[2], state[3]
+        )
+    };
+    let history = |world: &World| {
+        let path = |name: &str| world.dir.join(name).to_str().unwrap().to_string();
+        world.run(
+            "update",
+            &[
+                "--history-build",
+                &path("kex-history-build"),
+                "--history-git",
+                &path("linux-history.git"),
+                "--history-mainline",
+                &world.url,
+                "--history-stable",
+                &world.url,
+                "--kex-build-arg",
+                "--text",
+            ],
+        )
+    };
+
+    // Published without indexes first, as a run that stopped half way.
+    assert_eq!(world.run("plan", &["--with-bases"]).1, rows(["new"; 4]));
+    let (code, _, err) = world.run("update", &["--with-bases"]);
+    assert_eq!(code, 0, "{err}");
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    assert!(!list.contains("history:"), "{list}");
+    assert_eq!(
+        world.run("plan", &["--with-bases"]).1,
+        rows(["published"; 4])
+    );
+
+    // The next run adds the missing indexes and uploads them.
+    let (code, out, err) = history(&world);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&rows(["unindexed"; 4])), "{out}");
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    for id in [&base, &stable, &latest, &master] {
+        let row = list.lines().find(|row| row.contains(id.as_str())).unwrap();
+        assert!(row.contains("\thistory:"), "{row}");
+    }
+    assert_eq!(world.uploads().last().unwrap(), "releases");
+    assert!(world.uploads().iter().any(|path| path.starts_with("pack/")));
+
+    // Then nothing is left to do.
+    let (code, out, _) = history(&world);
+    assert_eq!(code, 0);
+    assert_eq!(out, rows(["published"; 4]));
+    assert_eq!(world.uploads(), Vec::<String>::new());
+
+    // The history builder needs its repository.
+    let (code, _, err) = world.run("update", &["--history-build", "x"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--history-git is required"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn indexes_the_lines_of_series_and_of_the_bases_under_stable_releases() {
+    let dir = std::env::temp_dir().join(format!("kex-ingest-lines-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    wrapper(&dir, "kex-build");
+    wrapper(&dir, "kex-lines-build");
+
+    git(&source, &["init", "-q", "-b", "master"]);
+    let base = commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12", "v6.12"]);
+    let stable = commit(&source, "kernel/a.c", "int a;\nint fix;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12.1", "v6.12.1"]);
+    let latest = commit(&source, "include/b.h", "#define B 1\n");
+    git(&source, &["tag", "-a", "-m", "v7.4", "v7.4"]);
+    let master = commit(&source, "kernel/d.c", "int d;\n");
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    std::fs::write(
+        dir.join("releases.json"),
+        r#"{"latest_stable":{"version":"7.4"},"releases":[
+            {"moniker":"mainline","version":"7.4","iseol":false},
+            {"moniker":"longterm","version":"6.12.1","iseol":false}]}"#,
+    )
+    .unwrap();
+    let rows = |master: &str, state: [&str; 4]| {
+        format!(
+            "v6.12\t{base}\trefs/tags/v6.12\t{}\nv7.4\t{latest}\trefs/tags/v7.4\t{}\n\
+             master\t{master}\trefs/heads/master\t{}\n6.12\t{stable}\trefs/tags/v6.12.1\t{}\n",
+            state[0], state[1], state[2], state[3]
+        )
+    };
+    let lines = |world: &World, limit: &str| {
+        let path = |name: &str| world.dir.join(name).to_str().unwrap().to_string();
+        world.run(
+            "update",
+            &[
+                "--lines-build",
+                &path("kex-lines-build"),
+                "--lines-git",
+                &path("linux-lines.git"),
+                "--lines-limit",
+                limit,
+            ],
+        )
+    };
+    let lined = || -> Vec<bool> {
+        let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+        [&base, &stable, &latest, &master]
+            .iter()
+            .map(|id| {
+                let row = list.lines().find(|row| row.contains(id.as_str())).unwrap();
+                row.contains("\tlines:")
+            })
+            .collect()
+    };
+
+    // With no index to build from nothing, a run publishes the commits and
+    // leaves every line index for later.
+    let (code, out, err) = lines(&world, "0");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(&rows(&master, ["new"; 4])), "{out}");
+    assert!(
+        err.contains("the line indexes of master, 6.12 are left for the next run"),
+        "{err}"
+    );
+    assert_eq!(lined(), [false; 4]);
+    world.deploy();
+
+    // The release under master alone needs no line index. Master comes
+    // first, then the base of the stable release with the stable release
+    // on it.
+    let (code, out, err) = lines(&world, "1");
+    assert_eq!(code, 0, "{err}");
+    let unindexed = ["unindexed", "published", "unindexed", "unindexed"];
+    assert!(out.starts_with(&rows(&master, unindexed)), "{out}");
+    assert!(
+        err.contains("the line indexes of 6.12 are left for the next run"),
+        "{err}"
+    );
+    assert_eq!(lined(), [false, false, false, true]);
+    world.deploy();
+    let (code, out, err) = lines(&world, "1");
+    assert_eq!(code, 0, "{err}");
+    let unindexed = ["unindexed", "published", "published", "unindexed"];
+    assert!(out.starts_with(&rows(&master, unindexed)), "{out}");
+    assert!(!err.contains("left for the next run"), "{err}");
+    assert_eq!(lined(), [true, true, false, true]);
+    assert_eq!(world.uploads().last().unwrap(), "releases");
+    world.deploy();
+    let (code, out, _) = lines(&world, "0");
+    assert_eq!(code, 0);
+    assert_eq!(out, rows(&master, ["published"; 4]));
+
+    // A new master is built from the index of the one before, which then
+    // loses its index; the base keeps the one the stable release reads.
+    let next = commit(&source, "kernel/d.c", "int d;\nint e;\n");
+    let (code, out, err) = lines(&world, "0");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.starts_with(&rows(&next, ["published", "published", "new", "published"])),
+        "{out}"
+    );
+    assert_eq!(lined(), [true, true, false, false]);
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    let row = list
+        .lines()
+        .find(|row| row.contains(next.as_str()))
+        .unwrap();
+    assert!(row.contains("\tlines:"), "{row}");
+
+    let (code, _, err) = world.run("update", &["--lines-build", "x"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("--lines-git is required"), "{err}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -330,6 +330,125 @@ fn indexes_epochs_and_follows_them_as_they_grow() {
 }
 
 #[test]
+fn appends_the_index_to_a_data_directory_and_carries_it_to_new_commits() {
+    use kex_data::{Memory, Sink, Site};
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let work = Work::new("data");
+    let ada = "Ada <ada@example.org>";
+    work.commits(
+        "lkml-0.git",
+        &[
+            Step::Mail(T0, T0, &mail("one@x", None, ada, "[PATCH] one")),
+            Step::Mail(
+                T0 + 9,
+                T0 + 9,
+                &mail("re@x", Some("one@x"), ada, "Re: [PATCH] one"),
+            ),
+        ],
+    );
+    work.extract("lkml-0.git", "lkml", "0");
+
+    // A data directory as kex-build leaves it, with chunks of 64 bytes.
+    let save = |memory: &Memory| {
+        let chunks = memory
+            .objects
+            .keys()
+            .filter(|k| k.starts_with("pack/"))
+            .count();
+        for (key, bytes) in &memory.objects {
+            let path = work.0.join("data").join(key);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(
+            work.0.join("data/build/blobs"),
+            format!("end {}\n", chunks * 64),
+        )
+        .unwrap();
+    };
+    let mut memory = Memory::publish(64, &[("master", A, &[("a.c", false, b"one\n")])]);
+    memory.put("build/index", b"kex-index 1\n").unwrap();
+    std::fs::create_dir_all(work.0.join("data/build")).unwrap();
+    save(&memory);
+    let index = ["index", "--state", "state", "--data", "data"];
+    let said = work.ok(&index);
+    assert!(said.contains("mails: 2\nthreads: 1\n"), "{said}");
+    assert!(said.contains(&format!("named on {A}")), "{said}");
+
+    let data = Directory(work.0.join("data"));
+    let tagged = |commit: &str| {
+        let site = Site::open(&data).unwrap();
+        let row = site.releases().iter().find(|r| r.commit == commit).unwrap();
+        row.extra
+            .iter()
+            .find(|(tag, _)| tag == "mail")
+            .map(|(_, at)| at.offset)
+    };
+    let thread = || {
+        let site = Site::open(&data).unwrap();
+        shape(&Mail::of(&site, &data).unwrap(), "re@x")
+    };
+    assert_eq!(thread(), pairs(&[("one@x", 0), ("re@x", 1)]));
+    let first = tagged(A).expect("tagged");
+    // The index went to chunk files of its own, which the record lists.
+    let record = std::fs::read_to_string(work.0.join("data/build/index")).unwrap();
+    assert!(record.lines().count() > 1, "{record}");
+    let end = std::fs::read_to_string(work.0.join("data/build/blobs")).unwrap();
+    assert!(work.ok(&index).contains("unchanged"));
+    assert_eq!(
+        std::fs::read_to_string(work.0.join("data/build/blobs")).unwrap(),
+        end
+    );
+
+    // A new commit arrives. The same state gives the same index, which is
+    // named on the new commit without growing the pack.
+    let read = |key: &str| std::fs::read(work.0.join("data").join(key)).unwrap();
+    let list = String::from_utf8(read("releases")).unwrap();
+    let rows = list.split_once('\n').unwrap().1;
+    let row_b = rows.lines().next().unwrap().replace(A, B);
+    let row_b = row_b.split("\tmail:").next().unwrap().to_string();
+    let head = list.lines().next().unwrap();
+    std::fs::write(
+        work.0.join("data/releases"),
+        format!("{head}\n{row_b}\n{rows}"),
+    )
+    .unwrap();
+    let said = work.ok(&index);
+    assert!(
+        said.contains(&format!("carried the index from {A} to {B}")),
+        "{said}"
+    );
+    assert_eq!(tagged(B), Some(first));
+    assert_eq!(
+        std::fs::read_to_string(work.0.join("data/build/blobs")).unwrap(),
+        end
+    );
+    assert_eq!(thread(), pairs(&[("one@x", 0), ("re@x", 1)]));
+
+    // New mail gives a new index after the old one.
+    work.commits(
+        "lkml-0.git",
+        &[Step::Mail(
+            T0 + 20,
+            T0 + 20,
+            &mail("two@x", Some("re@x"), ada, "Re: [PATCH] one"),
+        )],
+    );
+    work.extract("lkml-0.git", "lkml", "0");
+    let said = work.ok(&[
+        "index", "--state", "state", "--data", "data", "--rev", "master",
+    ]);
+    assert!(said.contains("mails: 3\n"), "{said}");
+    assert!(tagged(B).expect("tagged") > first);
+    assert_eq!(thread(), pairs(&[("one@x", 0), ("re@x", 1), ("two@x", 2)]));
+    let site = Site::open(&data).unwrap();
+    let release = site.release(A).unwrap();
+    let file = release.stat("a.c").unwrap();
+    assert_eq!(release.bytes(&file).unwrap(), b"one\n");
+}
+
+#[test]
 fn refuses_a_repository_that_does_not_continue_the_state() {
     let work = Work::new("gap");
     let one = mail("one@x", None, "A <a@x>", "one");
@@ -372,6 +491,8 @@ fn reports_bad_arguments_and_bad_input() {
             "yesterday",
         ],
         &["index", "--state", "s", "--out", "o", "--more"],
+        &["index", "--state", "s", "--out", "o", "--data", "d"],
+        &["index", "--state", "s", "--out", "o", "--rev", "master"],
     ] {
         assert_eq!(work.build(args).status.code(), Some(2), "{args:?}");
     }

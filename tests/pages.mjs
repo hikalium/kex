@@ -8,32 +8,60 @@ import {chromium} from 'playwright-core';
 const root = 'target/pages';
 const rev = 'adc218676eef25575469234709c2d87185ca223a';
 
-test('Pages publishes only static assets and a byte-exact partition of the bundle', async () => {
+test('Pages publishes only static assets, the release list and the pack chunks', async () => {
   assert.deepEqual((await readdir(root)).sort(),
-    ['app.js','index.html','kex.wasm','scene.svg','style.css','v6.12']);
+    ['app.js','data','index.html','kex.wasm','scene.svg','style.css','v6.12','v6.6']);
+  assert.deepEqual((await readdir(`${root}/data`)).sort(), ['pack','releases']);
+  const list = await readFile(`${root}/data/releases`,'utf8');
+  assert.equal(list, await readFile('target/site/data/releases','utf8'));
+  const [header, row] = list.split('\n');
+  const chunk = Number(header.match(/^kex 2 (\d+)$/)[1]);
+  assert.ok(chunk > 0 && chunk <= 1024 * 1024);
+  // Every chunk is published, up to the directory table and the indexes written after it.
+  const [offset, packed] = row.split('\t')[2].split(' ').map(Number);
+  const count = (await readdir(`${root}/data/pack`)).length;
+  assert.equal(count, (await readdir('target/site/data/pack')).length);
+  assert.ok(count >= Math.ceil((offset + packed) / chunk));
+  for (let n = 0; n < count; n++) {
+    const part = await readFile(`${root}/data/pack/${n}`);
+    assert.ok(part.equals(await readFile(`target/site/data/pack/${n}`)), `mismatched chunk ${n}`);
+    // The last chunk of each build is shorter.
+    assert.ok(part.length > 0 && part.length <= chunk, `chunk ${n} has ${part.length} bytes`);
+  }
+  // The history packs are cut for hosts that serve whole files only.
   const html = await readFile(`${root}/index.html`,'utf8');
   const size = Number(html.match(/data-chunk-size="(\d+)"/)[1]);
   assert.ok(size > 0 && size <= 1024 * 1024);
-  const pack = await readFile('target/site/v6.12/source.pack');
-  assert.equal((await readdir(`${root}/v6.12`)).length, Math.ceil(pack.length/size) + 1);
-  for (let pos = 0; pos < pack.length; pos += size) {
-    const part = await readFile(`${root}/v6.12/${pos/size}.bin`);
-    assert.ok(part.equals(pack.subarray(pos, pos+size)), `mismatched chunk at ${pos}`);
+  for (const version of ['v6.12','v6.6']) {
+    const from = `target/site/${version}`, to = `${root}/${version}`;
+    assert.ok((await readFile(`${to}/history.z`)).equals(await readFile(`${from}/history.z`)));
+    const history = await readFile(`${from}/history.pack`);
+    const chunks = await readdir(`${to}/history`);
+    assert.equal(chunks.length, Math.ceil(history.length/size));
+    const parts = await Promise.all(chunks.map((_, n) => readFile(`${to}/history/${n}.bin`)));
+    assert.ok(Buffer.concat(parts).equals(history), `mismatched history chunks in ${version}`);
   }
+  assert.deepEqual((await readdir(`${root}/v6.6`)).sort(), ['history','history.z']);
+  assert.ok((await readFile(`${root}/v6.12/lines.z`)).equals(await readFile('target/site/v6.12/lines.z')));
+  const lines = await readFile('target/site/v6.12/lines.pack');
+  const chunks = await readdir(`${root}/v6.12/lines`);
+  assert.equal(chunks.length, Math.ceil(lines.length/size));
+  const parts = await Promise.all(chunks.map((_, n) => readFile(`${root}/v6.12/lines/${n}.bin`)));
+  assert.ok(Buffer.concat(parts).equals(lines), 'mismatched chunks of the line index');
+  assert.deepEqual((await readdir(`${root}/v6.12`)).sort(), ['history','history.z','lines','lines.z']);
 });
 
-test('Pages works under /kex/ with HTTP 200 only and preserves deep links', async t => {
-  const files = new Set(await readdir(root, {recursive:true}));
+test('Pages works under /kex/ on a server that ignores Range and preserves deep links', async t => {
   const requests = [];
   const server = createServer(async (req,res) => {
     const path = req.url.slice('/kex/'.length) || 'index.html';
-    if (!req.url.startsWith('/kex/') || !files.has(path) || path === 'v6.12') {
-      return res.writeHead(404).end();
-    }
+    const body = req.url.startsWith('/kex/') && /^[\w.]+(\/[\w.]+){0,2}$/.test(path) &&
+      await readFile(`${root}/${path}`).catch(() => null);
+    if (!body) return res.writeHead(404).end();
     requests.push([path,req.headers.range]);
     const types = {html:'text/html',js:'text/javascript',css:'text/css',svg:'image/svg+xml',wasm:'application/wasm'};
     res.setHeader('Content-Type', types[path.split('.').pop()] || 'application/octet-stream');
-    res.end(await readFile(`${root}/${path}`));
+    res.end(body);
   });
   server.listen(0,'127.0.0.1');
   t.after(() => server.close());
@@ -47,7 +75,18 @@ test('Pages works under /kex/ with HTTP 200 only and preserves deep links', asyn
   const base = `http://127.0.0.1:${server.address().port}/kex/`;
   await page.goto(base);
   await page.waitForSelector('[data-range=L6775] .selected');
-  assert.ok(requests.filter(([path]) => path.endsWith('.bin')).length <= 2);
+  // The directory table, the listings of three directories and one file, each in at most two chunks,
+  // and the chunk with the history index when its request has already left.
+  const chunks = requests.filter(([path]) => path.startsWith('data/pack/'));
+  assert.ok(chunks.length <= 6, `${chunks.length} chunks for the first view`);
+  assert.equal(new Set(chunks.map(([path]) => path)).size, chunks.length, 'a chunk was fetched twice');
+  await page.waitForSelector('#mails article a[href^="https://lore.kernel.org/all/"]');
+  // The history index of a published commit comes from the pack, in at most two more chunks.
+  assert.ok(!requests.some(([path]) => path.startsWith('v6.12/history')));
+  assert.ok(requests.filter(([path]) => path.startsWith('data/pack/')).length <= chunks.length + 2);
+  await page.waitForSelector('#changes article a[href^="https://lore.kernel.org/all/"]');
+  assert.ok(requests.some(([path]) => path === 'v6.12/lines.z'));
+  assert.ok(requests.filter(([path]) => path.startsWith('v6.12/lines/')).length <= 2);
   const url = `${base}#/linux/${rev}/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h:L222948`;
   await page.goto(url);
   await page.waitForSelector('[data-range=L222948] .selected');
@@ -59,6 +98,9 @@ test('Pages works under /kex/ with HTTP 200 only and preserves deep links', asyn
   await page.waitForSelector('[data-range=L222948] .selected');
   await page.goto(`${base}#/linux/${rev}/virt/lib/irqbypass.c:L1`);
   await page.waitForSelector('[data-path="virt/lib/irqbypass.c"] .selected');
-  assert.ok(requests.every(([,range]) => !range));
+  await page.fill('#query', 'irqbypass.h');
+  await page.waitForSelector('#results:not([aria-busy]) a[href$="/include/linux/irqbypass.h:L1"]');
+  // Each of the two page loads learns from its first pack request that the server sends whole chunks.
+  assert.equal(requests.filter(([,range]) => range).length, 2);
   assert.deepEqual(errors, []);
 });

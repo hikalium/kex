@@ -7,9 +7,15 @@
 //! `docs/format.md` describes the layout.
 
 pub mod history;
+pub mod lines;
 pub mod mail;
+pub mod retain;
+pub mod text;
+pub mod uses;
 
 use kex_format::checked;
+use kex_format::defs;
+use kex_format::kbuild;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;
 use std::fmt;
@@ -192,6 +198,7 @@ impl<'s> Site<'s> {
             name: row.name.clone(),
             commit: row.commit.clone(),
             dirs,
+            extra: row.extra.clone(),
         })
     }
 }
@@ -203,9 +210,98 @@ pub struct Release<'s> {
     pub name: String,
     commit: String,
     dirs: String,
+    /// Further objects of the commit by tag, such as the definition table.
+    extra: Vec<(String, Location)>,
+}
+
+/// One definition candidate of a name (see [`Release::definitions`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub name: String,
+    /// One of [`defs::KINDS`].
+    pub kind: &'static str,
+    /// Path from the root of the tree.
+    pub path: String,
+    /// Line of the name, counted from 1.
+    pub line: u64,
+    /// The `#if` condition of the line as a C preprocessor expression;
+    /// empty when the line is unconditional.
+    pub condition: String,
+}
+
+/// One way Kbuild compiles a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildRule {
+    /// One of [`kbuild::ARCHES`], or [`kbuild::EVERY_ARCH`].
+    pub arch: &'static str,
+    /// The `CONFIG_` condition, in the syntax of [`kbuild::eval`].
+    pub condition: String,
+    /// The Makefile that names the object, and the line that does.
+    pub makefile: String,
+    pub line: u64,
+}
+
+/// The Kbuild index of a commit, from [`Release::build_rules`].
+pub struct BuildRules<'a> {
+    release: &'a Release<'a>,
+    table: String,
+    /// The bucket read last, by its offset.
+    bucket: std::cell::RefCell<Option<(u64, String)>>,
+}
+
+impl BuildRules<'_> {
+    /// The rules of a source file; the file is compiled when any of them
+    /// holds. Empty for a file that Kbuild does not compile into the kernel
+    /// or a module, such as a header. Reads one bucket, unless it is the
+    /// one read last.
+    pub fn of(&self, path: &str) -> Result<Vec<BuildRule>> {
+        let name = &self.release.name;
+        let table = kbuild::parse_table(&self.table)
+            .ok_or_else(|| Error::Data(format!("malformed {name}: Kbuild table")))?;
+        let Some(at) = kbuild::bucket_of(&table, path) else {
+            return Ok(Vec::new());
+        };
+        let mut held = self.bucket.borrow_mut();
+        if held.as_ref().is_none_or(|(offset, _)| *offset != at.offset) {
+            let what = format!("{name}: Kbuild rules near {path}");
+            *held = Some((at.offset, self.release.site.text(at, &what)?));
+        }
+        let text = &held.as_ref().expect("just set").1;
+        let rows = kbuild::parse_bucket(text)
+            .ok_or_else(|| Error::Data(format!("malformed {name}: Kbuild rules near {path}")))?;
+        let first = rows.partition_point(|rule| rule.path < path);
+        Ok(rows[first..]
+            .iter()
+            .take_while(|rule| rule.path == path)
+            .map(|rule| BuildRule {
+                arch: rule.arch,
+                condition: rule.condition.into(),
+                makefile: rule.makefile.into(),
+                line: rule.line,
+            })
+            .collect())
+    }
 }
 
 impl Release<'_> {
+    /// The Kbuild index of the commit: reads its table. `None` when the
+    /// commit has no Kbuild index.
+    pub fn build_rules(&self) -> Result<Option<BuildRules<'_>>> {
+        let Some(at) = self.object(kbuild::TAG) else {
+            return Ok(None);
+        };
+        let what = format!("{}: Kbuild table", self.name);
+        let table = self.site.text(at, &what)?;
+        if kbuild::parse_table(&table).is_none() {
+            return Err(Error::Data(format!("malformed {what}")));
+        }
+        Ok(Some(BuildRules {
+            release: self,
+            table,
+            bucket: Default::default(),
+        }))
+    }
+
     /// The 40-digit commit ID.
     pub fn commit(&self) -> &str {
         &self.commit
@@ -234,6 +330,11 @@ impl Release<'_> {
         let mut children = self.listing(dir, at)?;
         children.sort_by_key(|c| matches!(c, Child::File(_)));
         Ok(children)
+    }
+
+    /// The path of every directory of the commit, sorted. The root is `""`.
+    pub fn directories(&self) -> Vec<&str> {
+        self.dirs().into_iter().map(|(path, _)| path).collect()
     }
 
     /// The listing row for an exact file path.
@@ -282,6 +383,74 @@ impl Release<'_> {
         Ok(files)
     }
 
+    /// The location of a further object of the commit, such as an index,
+    /// by its tag in the release list.
+    pub fn object(&self, tag: &str) -> Option<Location> {
+        self.extra.iter().find(|(t, _)| t == tag).map(|(_, at)| *at)
+    }
+
+    /// Every definition candidate of `name`, sorted by path and line. The
+    /// result is empty when nothing defines the name; the error is
+    /// [`Error::NotFound`] when the commit has no definition index at all.
+    /// Reads the definition table and one bucket; for an index laid over
+    /// the index of another commit, also the table and one bucket of the
+    /// files that differ, and the list of void paths.
+    pub fn definitions(&self, name: &str) -> Result<Vec<Definition>> {
+        let at = self
+            .object(defs::TAG)
+            .ok_or_else(|| Error::NotFound(format!("definition index of {}", self.name)))?;
+        let mut found = self.definitions_in(at, name, "")?;
+        if let Some(at) = self.object(defs::GONE_TAG) {
+            let what = format!("{}: void paths of the definition index", self.name);
+            let gone = self.site.text(at, &what)?;
+            let gone =
+                defs::parse_gone(&gone).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+            found.retain(|def| {
+                gone.binary_search_by(|path| path.as_bytes().cmp(def.path.as_bytes()))
+                    .is_err()
+            });
+        }
+        if let Some(at) = self.object(defs::DELTA_TAG) {
+            found.extend(self.definitions_in(at, name, "changed ")?);
+            found.sort_by(|a, b| {
+                (a.path.as_bytes(), a.line, a.kind, &a.condition).cmp(&(
+                    b.path.as_bytes(),
+                    b.line,
+                    b.kind,
+                    &b.condition,
+                ))
+            });
+        }
+        Ok(found)
+    }
+
+    /// The rows of `name` in the definition index whose table is at `at`.
+    fn definitions_in(&self, at: Location, name: &str, which: &str) -> Result<Vec<Definition>> {
+        let what = format!("{}: {which}definition table", self.name);
+        let table = self.site.text(at, &what)?;
+        let table =
+            defs::parse_table(&table).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+        let Some(at) = defs::bucket_of(&table, name) else {
+            return Ok(Vec::new());
+        };
+        let what = format!("{}: {which}definitions near {name}", self.name);
+        let bucket = self.site.text(at, &what)?;
+        let rows =
+            defs::parse_bucket(&bucket).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+        let first = rows.partition_point(|def| def.name < name);
+        Ok(rows[first..]
+            .iter()
+            .take_while(|def| def.name == name)
+            .map(|def| Definition {
+                name: def.name.into(),
+                kind: def.kind,
+                path: def.path.into(),
+                line: def.line,
+                condition: def.condition.into(),
+            })
+            .collect())
+    }
+
     /// The file's bytes exactly as Git stores them.
     pub fn bytes(&self, file: &File) -> Result<Vec<u8>> {
         self.site.read(file.at, &file.path)
@@ -319,6 +488,11 @@ pub struct Entry {
 /// The pack only grows. Chunks that are full are written at once; the last,
 /// shorter chunk is written by [`Writer::finish`], and a later build starts
 /// in a new chunk, so a chunk file never changes after it is published.
+///
+/// A chunk file holds either source (files, listings and directory tables,
+/// which stay published for good) or indexes (see [`Writer::index`]), never
+/// both, so that the chunks of an index nothing names any more can be
+/// deleted without touching source. See [`retain`].
 pub struct Writer<S: Sink> {
     sink: S,
     list: Releases,
@@ -326,7 +500,25 @@ pub struct Writer<S: Sink> {
     end: u64,
     /// The bytes of the chunk that is not full yet.
     tail: Vec<u8>,
+    /// Whether the next object appended belongs to an index.
+    index: bool,
+    /// Whether the bytes in `tail` belong to an index.
+    tail_index: bool,
+    /// The index chunks written since [`Writer::resume`], in order.
+    index_chunks: Vec<u64>,
 }
+
+/// Compresses an object for the pack and checks that it reads back.
+fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
+    if inflate(&packed, bytes.len() as u64, "compressed object")? != bytes {
+        return Err(Error::Data("compression did not round-trip".into()));
+    }
+    Ok(packed)
+}
+
+/// Buckets of an index that [`Writer`] compresses together.
+const BATCH: usize = 256;
 
 impl<S: Sink> Writer<S> {
     /// Starts an empty pack cut into chunks of `chunk` bytes.
@@ -356,7 +548,44 @@ impl<S: Sink> Writer<S> {
             list,
             end,
             tail: Vec::new(),
+            index: false,
+            tail_index: false,
+            index_chunks: Vec::new(),
         })
+    }
+
+    /// Runs `write` and stores every object it appends as part of an
+    /// index: in chunk files that hold no source, which [`retain::plan`]
+    /// may delete once no kept commit reaches them. Everything a tag of the
+    /// release list leads to must be written this way, and nothing else.
+    pub fn index<T>(&mut self, write: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = std::mem::replace(&mut self.index, true);
+        // Now, not at the first object: a writer may note where it starts.
+        let result = self.part(true).and_then(|()| write(self));
+        // The chunk file ends when source follows, so that indexes written
+        // one after another share their chunk files.
+        self.index = before;
+        result
+    }
+
+    /// Ends the chunk file in progress unless it holds the kind of bytes
+    /// that come next: source and indexes do not share a chunk file.
+    fn part(&mut self, index: bool) -> Result<()> {
+        if self.tail_index != index {
+            self.flush()?;
+            self.tail_index = index;
+        }
+        Ok(())
+    }
+
+    /// Stores the first `len` bytes of the tail as the chunk they belong to.
+    fn put_chunk(&mut self, len: usize) -> Result<()> {
+        let number = (self.end - self.tail.len() as u64) / self.list.chunk;
+        self.sink.put(&site::chunk_key(number), &self.tail[..len])?;
+        if self.tail_index {
+            self.index_chunks.push(number);
+        }
+        Ok(())
     }
 
     /// The commits published so far.
@@ -369,30 +598,247 @@ impl<S: Sink> Writer<S> {
         self.end
     }
 
+    /// Where the next object goes: [`Writer::end`], after ending the chunk
+    /// file in progress when it holds indexes and source comes next, or
+    /// the other way round. For measuring what a step appends.
+    pub fn next_offset(&mut self) -> Result<u64> {
+        self.part(self.index)?;
+        Ok(self.end)
+    }
+
     /// Compresses `bytes`, appends them to the pack and says where they are.
     pub fn append(&mut self, bytes: &[u8]) -> Result<Location> {
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
+        let packed = pack(bytes)?;
+        self.append_packed(&packed, bytes.len() as u64)
+    }
+
+    /// Appends each of `objects` like [`Writer::append`], in their order,
+    /// and compresses them on every available processor. The pack is the
+    /// same as when they are appended one by one.
+    pub fn append_all<B: AsRef<[u8]> + Sync>(&mut self, objects: &[B]) -> Result<Vec<Location>> {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(objects.len());
+        if threads < 2 {
+            return objects.iter().map(|o| self.append(o.as_ref())).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut packed: Vec<Option<Result<Vec<u8>>>> = Vec::new();
+        packed.resize_with(objects.len(), || None);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(object) = objects.get(i) else { break };
+                            done.push((i, pack(object.as_ref())));
+                        }
+                        done
+                    })
+                })
+                .collect();
+            for worker in workers {
+                for (i, result) in worker.join().expect("compression does not panic") {
+                    packed[i] = Some(result);
+                }
+            }
+        });
+        let mut at = Vec::with_capacity(objects.len());
+        for (object, packed) in objects.iter().zip(packed) {
+            let packed = packed.expect("every object is compressed")?;
+            at.push(self.append_packed(&packed, object.as_ref().len() as u64)?);
+        }
+        Ok(at)
+    }
+
+    /// Appends what [`pack`] made of an object of `size` bytes.
+    fn append_packed(&mut self, packed: &[u8], size: u64) -> Result<Location> {
+        self.part(self.index)?;
         let at = Location {
             offset: self.end,
             packed: packed.len() as u64,
-            size: bytes.len() as u64,
+            size,
         };
-        let end = checked::location_end(at.offset, at.packed, at.size, 1).ok_or_else(|| {
-            Error::Data(format!("cannot store an object of {} bytes", bytes.len()))
-        })?;
-        if inflate(&packed, at.size, "compressed object")? != bytes {
-            return Err(Error::Data("compression did not round-trip".into()));
-        }
+        let end = checked::location_end(at.offset, at.packed, at.size, 1)
+            .ok_or_else(|| Error::Data(format!("cannot store an object of {size} bytes")))?;
         self.tail.extend(packed);
         self.end = end;
         let chunk = self.list.chunk as usize;
         while self.tail.len() >= chunk {
-            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
-            self.sink
-                .put(&site::chunk_key(number), &self.tail[..chunk])?;
+            self.put_chunk(chunk)?;
             self.tail.drain(..chunk);
         }
         Ok(at)
+    }
+
+    /// Appends a Kbuild index and returns the location of its table, to be
+    /// handed to [`Writer::release`] under the tag [`kbuild::TAG`].
+    /// `sorted` must be in the order of [`kbuild::Rule`] without repeats.
+    pub fn build_rules<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = kbuild::Rule<'a>>,
+    ) -> Result<Location> {
+        self.index(|writer| writer.build_rules_in_index(sorted))
+    }
+
+    fn build_rules_in_index<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = kbuild::Rule<'a>>,
+    ) -> Result<Location> {
+        let mut table = String::new();
+        let mut bucket = String::new();
+        let mut first = "";
+        let mut before: Option<kbuild::Rule> = None;
+        for rule in sorted {
+            if before.is_some_and(|b| b >= rule) {
+                return Err(Error::Data(format!(
+                    "Kbuild rules of {} are not sorted",
+                    rule.path
+                )));
+            }
+            let new_path = before.is_none_or(|b| b.path != rule.path);
+            if new_path && !bucket.is_empty() && kbuild::starts_bucket(rule.path) {
+                if kbuild::parse_bucket(&bucket).is_none() {
+                    return Err(Error::Data(format!(
+                        "Kbuild rules before {} cannot be published",
+                        rule.path
+                    )));
+                }
+                let at = self.append(bucket.as_bytes())?;
+                table.push_str(&kbuild::format_table_row(first, at));
+                bucket.clear();
+                first = rule.path;
+            }
+            bucket.push_str(&kbuild::format_rule(&rule));
+            if bucket.len() as u64 > checked::MAX_FILE {
+                return Err(Error::Data(format!(
+                    "too many Kbuild rules near {}",
+                    rule.path
+                )));
+            }
+            before = Some(rule);
+        }
+        if bucket.is_empty() {
+            return Err(Error::Data("a Kbuild index needs a rule".into()));
+        }
+        if kbuild::parse_bucket(&bucket).is_none() {
+            return Err(Error::Data("Kbuild rules cannot be published".into()));
+        }
+        let at = self.append(bucket.as_bytes())?;
+        table.push_str(&kbuild::format_table_row(first, at));
+        if kbuild::parse_table(&table).is_none() {
+            return Err(Error::Data("the Kbuild table cannot be published".into()));
+        }
+        self.append(table.as_bytes())
+    }
+
+    /// Appends a definition index and returns the location of its table,
+    /// to be handed to [`Writer::release`] under the tag [`defs::TAG`].
+    /// `sorted` must be in the order of [`defs::Def`] without repeats.
+    pub fn definitions<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Location> {
+        self.index(|writer| writer.definitions_in_index(sorted))
+    }
+
+    fn definitions_in_index<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Location> {
+        let mut table = String::new();
+        let mut bucket = String::new();
+        let mut first = "";
+        let mut before: Option<defs::Def> = None;
+        // Finished buckets with their first names, compressed together.
+        let mut batch: Vec<(&str, String)> = Vec::new();
+        for def in sorted {
+            if before.is_some_and(|b| b >= def) {
+                return Err(Error::Data(format!(
+                    "definitions of {} are not sorted",
+                    def.name
+                )));
+            }
+            let new_name = before.is_none_or(|b| b.name != def.name);
+            if new_name && !bucket.is_empty() && defs::starts_bucket(def.name) {
+                batch.push((first, std::mem::take(&mut bucket)));
+                first = def.name;
+                if batch.len() == BATCH {
+                    self.definition_buckets(&mut batch, &mut table)?;
+                }
+            }
+            bucket.push_str(&defs::format_def(&def));
+            if bucket.len() as u64 > checked::MAX_FILE {
+                return Err(Error::Data(format!(
+                    "too many definitions near {}",
+                    def.name
+                )));
+            }
+            before = Some(def);
+        }
+        if bucket.is_empty() {
+            return Err(Error::Data("a definition index needs a definition".into()));
+        }
+        batch.push((first, bucket));
+        self.definition_buckets(&mut batch, &mut table)?;
+        if defs::parse_table(&table).is_none() {
+            return Err(Error::Data(
+                "the definition table cannot be published".into(),
+            ));
+        }
+        self.append(table.as_bytes())
+    }
+
+    /// Appends what lays a definition index over the index of another
+    /// commit, and returns the tags for [`Writer::release`]: the table of
+    /// that commit at `base` under [`defs::TAG`], the list `gone` of paths
+    /// whose rows in it are void (ascending), and the index of `sorted`,
+    /// the definitions of the files that changed or were added.
+    pub fn definitions_over<'a>(
+        &mut self,
+        base: Location,
+        gone: &[&str],
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Vec<(&'static str, Location)>> {
+        let mut tags = vec![(defs::TAG, base)];
+        let mut sorted = sorted.into_iter().peekable();
+        if sorted.peek().is_some() {
+            tags.push((defs::DELTA_TAG, self.definitions(sorted)?));
+        }
+        if !gone.is_empty() {
+            let text: String = gone.iter().map(|path| format!("{path}\n")).collect();
+            if defs::parse_gone(&text).is_none() {
+                return Err(Error::Data(
+                    "the void paths of a definition index cannot be published".into(),
+                ));
+            }
+            let gone = self.index(|writer| writer.append(text.as_bytes()))?;
+            tags.push((defs::GONE_TAG, gone));
+        }
+        Ok(tags)
+    }
+
+    /// Appends the buckets of `batch` and adds their rows to `table`.
+    fn definition_buckets(
+        &mut self,
+        batch: &mut Vec<(&str, String)>,
+        table: &mut String,
+    ) -> Result<()> {
+        let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
+        if let Some(bad) = texts.iter().find(|text| defs::parse_bucket(text).is_none()) {
+            let near = bad.split('\t').next().unwrap_or_default();
+            return Err(Error::Data(format!(
+                "definitions near {near} cannot be published"
+            )));
+        }
+        let at = self.append_all(&texts)?;
+        for ((first, _), at) in batch.iter().zip(at) {
+            table.push_str(&defs::format_table_row(first, at));
+        }
+        batch.clear();
+        Ok(())
     }
 
     /// Publishes a tree as the latest commit of `name`: writes its listings
@@ -470,8 +916,7 @@ impl<S: Sink> Writer<S> {
     /// chunk, so that everything appended so far is stored.
     pub fn flush(&mut self) -> Result<()> {
         if !self.tail.is_empty() {
-            let number = (self.end - self.tail.len() as u64) / self.list.chunk;
-            self.sink.put(&site::chunk_key(number), &self.tail)?;
+            self.put_chunk(self.tail.len())?;
             self.tail.clear();
             self.end = checked::sealed_end(self.end, self.list.chunk)
                 .ok_or_else(|| Error::Data("the pack is full".into()))?;
@@ -483,11 +928,25 @@ impl<S: Sink> Writer<S> {
     pub fn sink(&mut self) -> &mut S {
         &mut self.sink
     }
+}
 
-    /// Stores everything appended and then writes the release list. Until
+impl<S: Sink + Store> Writer<S> {
+    /// Stores everything appended, adds the index chunks written to the
+    /// record [`retain::RECORD`], and then writes the release list. Until
     /// the list is written, readers see the previous state.
     pub fn finish(mut self) -> Result<S> {
         self.flush()?;
+        if !self.index_chunks.is_empty() {
+            // No record yet means that no chunk may be deleted so far.
+            let mut chunks = match self.sink.get(retain::RECORD) {
+                Ok(bytes) => retain::parse_record(&bytes)
+                    .ok_or_else(|| Error::Data(format!("malformed {}", retain::RECORD)))?,
+                Err(_) => Default::default(),
+            };
+            chunks.extend(self.index_chunks.iter().copied());
+            self.sink
+                .put(retain::RECORD, retain::format_record(&chunks).as_bytes())?;
+        }
         self.sink
             .put(site::RELEASES, site::format_releases(&self.list).as_bytes())?;
         Ok(self.sink)
@@ -570,6 +1029,7 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "aaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
     type Files = &'static [(&'static str, bool, &'static [u8])];
     const V1: Files = &[
@@ -591,6 +1051,218 @@ mod tests {
                 ("v1", C, &V1[..2]),
             ],
         )
+    }
+
+    #[test]
+    fn appending_together_gives_the_pack_of_appending_one_by_one() {
+        let objects: Vec<Vec<u8>> = (0..300u32)
+            .map(|n| (0..n * 7).map(|i| (i * n % 251) as u8).collect())
+            .collect();
+        let mut one = Writer::create(Memory::default(), 64).unwrap();
+        let single: Vec<Location> = objects.iter().map(|o| one.append(o).unwrap()).collect();
+        let mut all = Writer::create(Memory::default(), 64).unwrap();
+        assert_eq!(all.append_all(&objects).unwrap(), single);
+        assert_eq!(all.append_all::<&[u8]>(&[]).unwrap(), []);
+        assert_eq!(all.end(), one.end());
+        assert_eq!(all.finish().unwrap().objects, one.finish().unwrap().objects);
+    }
+
+    #[test]
+    fn finds_build_rules_through_the_table_and_one_bucket() {
+        use kex_format::kbuild::Rule;
+        let paths: Vec<String> = (0..2000)
+            .map(|n| format!("d{}/f{n:04}.c", n / 50))
+            .collect();
+        let mut rows: Vec<Rule> = paths
+            .iter()
+            .map(|path| Rule {
+                path,
+                arch: "*",
+                condition: "CONFIG_A",
+                makefile: "Makefile",
+                line: 3,
+            })
+            .collect();
+        rows.push(Rule {
+            path: "d0/f0007.c",
+            arch: "arm64",
+            condition: "1",
+            makefile: "arch/arm64/Makefile",
+            line: 9,
+        });
+        rows.sort();
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let table = writer.build_rules(rows.iter().copied()).unwrap();
+        assert!(writer.build_rules(rows.iter().rev().copied()).is_err());
+        assert!(writer.build_rules([]).is_err());
+        let files = [Entry {
+            path: "a/b.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer
+            .release("v1", A, &files, &[("kbuild", table)])
+            .unwrap();
+        writer.release("v2", B, &files, &[]).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        assert!(site.release("v2").unwrap().build_rules().unwrap().is_none());
+        let release = site.release("v1").unwrap();
+        let rules = release.build_rules().unwrap().unwrap();
+        assert!(kbuild::parse_table(&rules.table).unwrap().len() > 1);
+        let found = rules.of("d0/f0007.c").unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[1],
+            BuildRule {
+                arch: "arm64",
+                condition: "1".into(),
+                makefile: "arch/arm64/Makefile".into(),
+                line: 9
+            }
+        );
+        for path in &paths {
+            assert_eq!(rules.of(path).unwrap()[0].condition, "CONFIG_A", "{path}");
+        }
+        assert_eq!(rules.of("a/b.h").unwrap(), []);
+        assert_eq!(rules.of("zz.c").unwrap(), []);
+    }
+
+    #[test]
+    fn lays_definitions_of_changed_files_over_a_base_index() {
+        use kex_format::defs::Def;
+        let def = |name, path, line| Def {
+            name,
+            path,
+            line,
+            kind: "function",
+            condition: "",
+        };
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let base = writer
+            .definitions([
+                def("f", "a.c", 1),
+                def("f", "b.c", 2),
+                def("f", "c.c", 3),
+                def("g", "b.c", 9),
+                def("h", "c.c", 5),
+            ])
+            .unwrap();
+        // b.c changed, c.c is gone, 0.c is new.
+        let over = writer
+            .definitions_over(
+                base,
+                &["b.c", "c.c"],
+                [def("f", "0.c", 7), def("f", "b.c", 4), def("i", "b.c", 1)],
+            )
+            .unwrap();
+        assert_eq!(over[0], ("defs", base));
+        assert_eq!((over[1].0, over[2].0), ("defs.d", "defs.d.gone"));
+        // Nothing differs: the index is the base index.
+        let same = writer.definitions_over(base, &[], []).unwrap();
+        assert_eq!(same, [("defs", base)]);
+        // Only removals.
+        let less = writer.definitions_over(base, &["a.c"], []).unwrap();
+        assert_eq!(less.len(), 2);
+        assert!(writer.definitions_over(base, &["b.c", "a.c"], []).is_err());
+        let files = [Entry {
+            path: "a.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer.release("v1", A, &files, &[("defs", base)]).unwrap();
+        writer.release("v2", B, &files, &over).unwrap();
+        writer.release("v3", C, &files, &same).unwrap();
+        writer.release("v4", D, &files, &less).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        let find = |release: &str, name: &str| -> Vec<(String, u64)> {
+            let found = site.release(release).unwrap().definitions(name).unwrap();
+            found.into_iter().map(|d| (d.path, d.line)).collect()
+        };
+        let at = |path: &str, line| (path.to_string(), line);
+        assert_eq!(find("v1", "f"), [at("a.c", 1), at("b.c", 2), at("c.c", 3)]);
+        assert_eq!(find("v2", "f"), [at("0.c", 7), at("a.c", 1), at("b.c", 4)]);
+        assert_eq!(find("v2", "g"), []);
+        assert_eq!(find("v2", "h"), []);
+        assert_eq!(find("v2", "i"), [at("b.c", 1)]);
+        assert_eq!(find("v2", "zz"), []);
+        assert_eq!(find("v3", "f"), find("v1", "f"));
+        assert_eq!(find("v4", "f"), [at("b.c", 2), at("c.c", 3)]);
+        assert_eq!(find("v4", "g"), [at("b.c", 9)]);
+    }
+
+    #[test]
+    fn finds_definitions_through_the_table_and_one_bucket() {
+        use kex_format::defs::Def;
+        // Enough names that the index has several buckets.
+        let names: Vec<String> = (0..5000).map(|n| format!("name_{n:04}")).collect();
+        let mut rows: Vec<Def> = names
+            .iter()
+            .map(|name| Def {
+                name,
+                path: "a/b.c",
+                line: 7,
+                kind: "function",
+                condition: "",
+            })
+            .collect();
+        rows.push(Def {
+            name: "name_0042",
+            path: "a/b.h",
+            line: 1,
+            kind: "macro",
+            condition: "defined(CONFIG_X)",
+        });
+        rows.sort();
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let table = writer.definitions(rows.iter().copied()).unwrap();
+        assert_eq!(
+            writer.definitions(rows.iter().rev().copied()),
+            Err(Error::Data(
+                "definitions of name_4998 are not sorted".into()
+            ))
+        );
+        assert!(writer.definitions([]).is_err());
+        let files = [Entry {
+            path: "a/b.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer.release("v1", A, &files, &[("defs", table)]).unwrap();
+        writer.release("v2", B, &files, &[]).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        let r = site.release("v1").unwrap();
+        let text = String::from_utf8(site.read(table, "table").unwrap()).unwrap();
+        assert!(text.lines().count() > 1, "{text}");
+        for name in ["name_0000", "name_2500", "name_4999"] {
+            let found = r.definitions(name).unwrap();
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!((found[0].name.as_str(), found[0].line), (name, 7));
+        }
+        let found = r.definitions("name_0042").unwrap();
+        let rows: Vec<_> = found
+            .iter()
+            .map(|d| (d.path.as_str(), d.line, d.kind, d.condition.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a/b.c", 7, "function", ""),
+                ("a/b.h", 1, "macro", "defined(CONFIG_X)")
+            ]
+        );
+        for missing in ["name_", "name_00420", "a", "zzz", ""] {
+            assert_eq!(r.definitions(missing), Ok(Vec::new()), "{missing}");
+        }
+        assert_eq!(
+            site.release("v2").unwrap().definitions("name_0042"),
+            Err(Error::NotFound("definition index of v2".into()))
+        );
     }
 
     #[test]

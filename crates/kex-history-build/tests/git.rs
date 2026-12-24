@@ -2,7 +2,7 @@
 //! the data layer.
 
 use kex_data::history::History;
-use kex_data::{Directory, Error};
+use kex_data::{Directory, Error, Sink, Site, Store, Writer};
 use kex_history::index::Kind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -273,6 +273,37 @@ fn rejects_bad_arguments_and_unknown_commits() {
             "{args:?}: {text}"
         );
     }
+    // Commits can also come from a text file, as the bundled samples do.
+    let list = repo.dir.join("commits.txt");
+    let id = "ab".repeat(20);
+    std::fs::write(
+        &list,
+        format!("C {id} 7 A\tsubject\nL m@example.org\nT M a/b.c\n"),
+    )
+    .unwrap();
+    let from_file = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kex-history-build"))
+            .arg("--commits")
+            .arg(&list)
+            .arg("--out")
+            .arg(out.join("fixture"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(from_file(&["--rev", &id]).status.success());
+    let store = Directory(out.clone());
+    let h = History::open(&store, "fixture").unwrap();
+    assert_eq!(
+        h.log("a/b.c").unwrap().commits[0].mails(),
+        ["m@example.org"]
+    );
+    assert_eq!(h.mail("m@example.org").unwrap()[0].subject, "subject");
+    assert!(!from_file(&["--rev", "main"]).status.success());
+    assert!(!from_file(&["--rev", &id, "--base", &id]).status.success());
+    std::fs::write(&list, "P 1 0 a\n").unwrap();
+    assert!(!from_file(&["--rev", &id]).status.success());
+
     for args in [
         &[][..],
         &["--rev"],
@@ -282,5 +313,94 @@ fn rejects_bad_arguments_and_unknown_commits() {
         let (ok, text) = build(&repo, &out, args);
         assert!(!ok && text.contains("Usage:"), "{args:?}: {text}");
     }
+    let _ = std::fs::remove_dir_all(&repo.dir);
+}
+
+#[test]
+fn stores_indexes_in_the_pack_of_a_data_directory() {
+    let mut repo = Repo::new("data");
+    let first = repo.commit(
+        &[("a.c", Some("1\n"))],
+        "a: start\n\nLink: https://lore.kernel.org/r/first@example.org\n",
+    );
+    let base = repo.commit(&[("a.c", Some("2\n")), ("b.c", Some("b\n"))], "a: second\n");
+    let stable = repo.commit(
+        &[("a.c", Some("3\n"))],
+        &format!("a: third\n\nFixes: {} (\"a: start\")\n", &first[..12]),
+    );
+
+    // A data directory as kex-build leaves it: two releases, a sealed pack
+    // and the builder's record.
+    let data = repo.dir.join("data");
+    let mut writer = Writer::create(Directory(data.clone()), 256).unwrap();
+    let at = writer.append(b"1\n").unwrap();
+    let files = [kex_data::Entry {
+        path: "a.c".into(),
+        at,
+        lines: 1,
+        kind: "text",
+    }];
+    writer.release("v1", &base, &files, &[]).unwrap();
+    writer.release("v1.y", &stable, &files, &[]).unwrap();
+    writer.flush().unwrap();
+    let blobs = "0123 0 0 9 1 1 text\n";
+    let state = format!("end {}\n{blobs}", writer.end());
+    writer.sink().put("build/blobs", state.as_bytes()).unwrap();
+    writer.finish().unwrap();
+
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_kex-history-build"))
+            .arg("--repo")
+            .arg(repo.dir.join(".git"))
+            .arg("--data")
+            .arg(&data)
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            result.status.success(),
+            String::from_utf8_lossy(&result.stderr).to_string(),
+        )
+    };
+    let (ok, text) = run(&["--rev", &first]);
+    assert!(!ok && text.contains("does not publish"), "{text}");
+    let (ok, text) = run(&["--rev", &base]);
+    assert!(ok, "{text}");
+    let (ok, text) = run(&["--rev", &stable, "--base", &base]);
+    assert!(ok, "{text}");
+
+    let store = Directory(data.clone());
+    let site = Site::open(&store).unwrap();
+    let row = site.releases().iter().find(|r| r.name == "v1.y").unwrap();
+    let h = History::of(&site, &store, row).unwrap();
+    assert_eq!(h.root.commits, 1);
+    assert_eq!(h.base().unwrap().root.commits, 2);
+    let log = h.log("a.c").unwrap();
+    let ids: Vec<&str> = log.commits.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, [&stable, &base, &first]);
+    assert_eq!(h.mail("first@example.org").unwrap()[0].id, first);
+    // A relation into the base keeps the ID as the message wrote it; the
+    // chained index resolves it.
+    let fixes = h.commit(&stable).unwrap().refs[0].target.clone();
+    assert_eq!(fixes, first[..12]);
+    assert_eq!(h.commit(&fixes).unwrap().id, first);
+    assert!(!data.join("v1").exists());
+
+    // kex-build finds its record with the new end, at a chunk boundary.
+    let state = String::from_utf8(store.get("build/blobs").unwrap()).unwrap();
+    let (end, rest) = state.split_once('\n').unwrap();
+    let end: u64 = end.strip_prefix("end ").unwrap().parse().unwrap();
+    assert_eq!(rest, blobs);
+    assert_eq!(end % 256, 0);
+    assert!(!data.join(format!("pack/{}", end / 256)).exists());
+    assert!(data.join(format!("pack/{}", end / 256 - 1)).exists());
+
+    // Building again replaces the tag and keeps the release readable.
+    let (ok, text) = run(&["--rev", &base]);
+    assert!(ok, "{text}");
+    let site = Site::open(&store).unwrap();
+    let row = site.releases().iter().find(|r| r.name == "v1").unwrap();
+    assert_eq!(row.extra.len(), 1);
+    assert_eq!(History::of(&site, &store, row).unwrap().root.commits, 2);
     let _ = std::fs::remove_dir_all(&repo.dir);
 }

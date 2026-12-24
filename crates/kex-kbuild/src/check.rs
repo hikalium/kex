@@ -1,5 +1,6 @@
 //! Compares the index with the files a real build compiled.
 
+use crate::tree::normalize;
 use crate::{Arch, Config, Index, Tree};
 use std::collections::BTreeSet;
 use std::io::{self, Write};
@@ -101,10 +102,10 @@ impl Known {
 /// `scripts/` and `tools/`) and generated sources are left out.
 pub fn built_sources<'a>(tree: &Tree, sources: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
     sources
-        .map(|path| path.trim().trim_start_matches("./"))
+        // Kbuild records paths such as arch/powerpc/kvm/../../../virt/kvm/x.c.
+        .map(|path| normalize(path.trim()))
         .filter(|path| !path.starts_with("scripts/") && !path.starts_with("tools/"))
         .filter(|path| tree.has(path))
-        .map(str::to_string)
         .collect()
 }
 

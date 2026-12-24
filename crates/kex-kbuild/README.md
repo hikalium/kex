@@ -57,6 +57,7 @@ GNU make を実行する代わりに、Makefile の全分岐を同時に評価�
 - `hostprogs` と `userprogs`（ビルドする機械やユーザー空間で動くプログラム）
 - `scripts/link-vmlinux.sh` がコンパイルする `init/version-timestamp.c`
 - ビルド中に生成されるソース（ツリーにないため）
+- `targets` に載るオブジェクトが既定のビルドで作られるかどうか。`make loader` のように、明示したときだけ作られるものも条件 `1` になります（v6.12 の 4 アーキテクチャの照合では `arch/riscv/boot/loader.S` の 1 件）
 - `CONFIG_` 以外のコマンドライン変数（`LLVM=1`、`W=1` など）。未設定として評価します
 
 ## 正当性の検証
@@ -67,5 +68,18 @@ GNU make を実行する代わりに、Makefile の全分岐を同時に評価�
 2. 記録済みのビルドとの照合。`verify/v6.12/<arch>.config` と `<arch>.built` は、Linux v6.12 の defconfig を clang 18 でビルドしたときの `.config` と、実際にコンパイルされたソースの一覧です。`verify/check.sh target/linux.git` が索引と比べ、`verify/known.tsv` で説明していない差が 1 件でもあれば失敗します。数秒で終わるので、PR ごとに CI で実行します。
 3. ビルドのやり直し。`verify/build.sh <linux> <arch> <out>` が defconfig を clang でビルドし、各オブジェクトの `.cmd` ファイルにある `source_<object> := <path>` から一覧を作ります。CI では週 1 回実行します。
 
+このほかに `verify/scan-series.sh <git-dir>` が、Linus の master と保守中の各 longterm の最新を走査し、60 秒以内に終わること、途中で打ち切ったディレクトリがないこと、ルールが 2 万件以上あることを見ます。新しいカーネルが持ち込む Makefile の書き方に追従できているかの確認で、PR ごとと週 1 回実行します。評価器は 1 ディレクトリあたりの作業量に上限を持ち、上限に達したディレクトリは `Index::incomplete()` と標準エラー出力で報告します。
+
 照合では、ビルドがコンパイルしたファイルのうち索引の条件が真になる割合（再現率）と、条件が真になるファイルのうちビルドがコンパイルした割合（適合率）を出します。`scripts/` と `tools/` 以下はホスト用のプログラムなので対象外です。
 
+Linux v6.12 の結果は次のとおりです（clang 18、`verify/known.tsv` を適用する前の数）。
+
+| アーキテクチャ | コンパイルされたファイル | 条件が真になったファイル | 両方 | 再現率 | 適合率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| x86_64（`defconfig`） | 2,927 | 2,923 | 2,923 | 99.86% | 100% |
+| arm64（`defconfig`） | 8,181 | 8,180 | 8,180 | 99.99% | 100% |
+| riscv64（`defconfig`） | 3,869 | 3,869 | 3,868 | 99.97% | 99.97% |
+| ppc64（`ppc64_defconfig`） | 3,551 | 3,550 | 3,550 | 99.97% | 100% |
+
+一致しない 6 件は、全アーキテクチャの `init/version-timestamp.c`、x86_64 のホスト用ツール `arch/x86/tools/relocs*` の 3 件、riscv64 の `arch/riscv/boot/loader.S` です。
+defconfig が有効にしない設定の分岐は、この照合では確かめられません。
