@@ -7,6 +7,7 @@
 //! `docs/format.md` describes the layout.
 
 pub mod history;
+pub mod mail;
 
 use kex_format::checked;
 use kex_format::site::{self, Location, Releases};

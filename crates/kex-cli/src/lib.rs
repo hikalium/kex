@@ -9,6 +9,7 @@ use std::io::{self, Write};
 
 mod history;
 mod http;
+mod mail;
 
 pub const USAGE: &str = "\
 kex - read published kex data
@@ -24,6 +25,7 @@ Commands:
   log <rev>:<path>          list the commits that changed a file, with mails
   commit [<rev>] <commit>   describe a commit and what it relates to
   mail [<rev>] <mail>       find the commits that link to a mail
+  thread <mail>             show the thread of a mail and the versions of its series
 
 <mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
 mail search every release that has a history index.
@@ -391,6 +393,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["commit", _, _]
             | ["mail", _]
             | ["mail", _, _]
+            | ["thread", _]
     );
     if !known {
         return usage(format!(
@@ -413,6 +416,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
+        ["thread", arg] => mail::thread(out, &o, store.as_ref(), arg),
         _ => unreachable!("checked above"),
     }
 }
