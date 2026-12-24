@@ -13,6 +13,7 @@ path = "src/main.rs"
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
 kex-history = { path = "../kex-history" }
+kex-lines = { path = "../kex-lines" }
 kex-mail = { path = "../kex-mail" }
 kex-scan = { path = "../kex-scan" }
 ureq = { version = "3.6", default-features = false }

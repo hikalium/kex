@@ -10,6 +10,7 @@ use std::io::{self, Write};
 mod def;
 mod history;
 mod http;
+mod lines;
 mod mail;
 mod uses;
 
@@ -25,6 +26,7 @@ Commands:
   stat <position>           describe a file
   verify [<rev>]            read every file and check it against its listing
   log <rev>:<path>          list the commits that changed a file, with mails
+  log <position>            with lines: list the commits that last changed them
   commit [<rev>] <commit>   describe a commit and what it relates to
   mail [<rev>] <mail>       find the commits that link to a mail
   thread <mail>             show the thread of a mail and the versions of its series

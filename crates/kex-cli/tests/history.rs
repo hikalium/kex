@@ -111,7 +111,8 @@ fn log_lists_commits_newest_first_with_their_mails() {
         )
     );
     let link = format!("https://example.org/#/linux/{SHA}/kernel/a%20b.c:L1");
-    assert_eq!(kex(&dir, &["log", &link]).0, 2);
+    // Lines are answered from the line index, which this site lacks.
+    assert_eq!(kex(&dir, &["log", &link]).0, 3);
     let json = kex(&dir, &["--json", "log", "0123456:kernel/a b.c"]).1;
     let lines: Vec<&str> = json.lines().collect();
     assert_eq!(lines.len(), 3);
@@ -234,7 +235,6 @@ fn separates_no_match_usage_and_data_errors() {
     for args in [
         &["log"][..],
         &["log", "v1"],
-        &["log", "v1:kernel/a b.c:L1"],
         &["commit"],
         &["commit", "v1", "0202020", "extra"],
         &["mail"],

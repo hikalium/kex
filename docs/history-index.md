@@ -104,6 +104,6 @@ A <mainline の ID> <コミット ID>   backported-as
 
 ## まだないもの
 
-- 選択した行を変更したコミット（blame に相当する事前計算）。blob を含む履歴が要るため別に作る。
+- 選択した行を変更したコミットは、別の索引にある。[行の索引](line-index.md) を参照。
 - ブラウザが pack の中の索引を読むこと、stable から元のリリースへ続けて読むこと。ブラウザはまだ pack の外の 2 ファイルを読み、公開中の版に stable の系列がない。
 - stable から元のリリースへの `fixed-by` と `reverted-by`。

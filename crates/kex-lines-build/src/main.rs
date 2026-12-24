@@ -1,0 +1,776 @@
+//! Builds the line index of one release from a Git repository, as
+//! `lines.z` and `lines.pack` or inside the pack of a data directory.
+//!
+//! The repository needs the complete history with file contents. Git is
+//! called as a child process, once per file for `git blame`; no source file
+//! is run.
+
+use kex_data::lines::{Lines, TAG};
+use kex_data::{Directory, Sink, Site, Store, Writer};
+use kex_format::site;
+use kex_history::index::full_id;
+use kex_lines::blame;
+use kex_lines::index::{self, Blamed, Built, By, Root, Shard};
+use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "\
+kex-lines-build - index the commit that last changed each line
+
+Usage: kex-lines-build --repo <git dir> --rev <commit> (--out <dir> | --data <dir>)
+                       [--base <commit>] [--jobs <n>] [--journal <file>]
+       kex-lines-build --from <file> --rev <commit ID> (--out <dir> | --data <dir>)
+
+--out   write <dir>/lines.z and <dir>/lines.pack
+--data  a data directory that kex-build wrote and that publishes --rev:
+        append the index to its pack and name it in the release list
+
+--from     read the result from a text file in the shard format (C and F
+           lines) instead of running git blame; --rev is then the 40-digit
+           commit ID the index is published for
+
+--base     stop at this commit: index only files changed since then, and
+           for lines that are older record where they are in this commit
+           instead of who changed them
+--jobs     git blame processes to run at once (default: one per CPU)
+--journal  append every finished file to this file, and on the next run
+           skip the files it already holds
+";
+
+struct Args {
+    /// A Git directory, or with `from` a text file in the shard format.
+    repo: PathBuf,
+    from: bool,
+    rev: String,
+    /// Where the index goes, and whether that is a data directory.
+    out: PathBuf,
+    data: bool,
+    base: Option<String>,
+    jobs: usize,
+    journal: Option<PathBuf>,
+}
+
+fn args() -> Result<Args, String> {
+    let names = [
+        "--repo",
+        "--rev",
+        "--out",
+        "--base",
+        "--jobs",
+        "--journal",
+        "--from",
+        "--data",
+    ];
+    let mut found: [Option<String>; 8] = Default::default();
+    let mut words = std::env::args().skip(1);
+    while let Some(word) = words.next() {
+        let at = names
+            .iter()
+            .position(|n| *n == word)
+            .ok_or_else(|| format!("unknown argument {word}"))?;
+        found[at] = Some(
+            words
+                .next()
+                .ok_or_else(|| format!("{word} needs a value"))?,
+        );
+    }
+    let [repo, rev, out, base, jobs, journal, from, data] = found;
+    if out.is_some() && data.is_some() {
+        return Err("--out and --data cannot be combined".into());
+    }
+    let into_data = data.is_some();
+    let out = data.or(out);
+    if from.is_some() && (repo.is_some() || base.is_some() || jobs.is_some() || journal.is_some()) {
+        return Err("--from cannot be combined with --repo, --base, --jobs or --journal".into());
+    }
+    let from_file = from.is_some();
+    let need =
+        |value: Option<String>, name: &str| value.ok_or_else(|| format!("{name} is required"));
+    let jobs = match jobs {
+        Some(n) => n
+            .parse()
+            .ok()
+            .filter(|&n: &usize| n > 0)
+            .ok_or("--jobs needs a positive number")?,
+        None => thread::available_parallelism().map_or(1, |n| n.get()),
+    };
+    Ok(Args {
+        repo: need(from.or(repo), "--repo")?.into(),
+        from: from_file,
+        rev: need(rev, "--rev")?,
+        out: need(out, "--out or --data")?.into(),
+        data: into_data,
+        base,
+        jobs,
+        journal: journal.map(PathBuf::from),
+    })
+}
+
+fn other(message: impl Into<String>) -> io::Error {
+    io::Error::other(message.into())
+}
+
+fn git(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-replace-objects").arg("--git-dir").arg(repo);
+    // A path is a name, never a pattern.
+    cmd.env("GIT_LITERAL_PATHSPECS", "1");
+    cmd
+}
+
+/// Runs a Git command and returns what it printed.
+fn output(mut cmd: Command) -> io::Result<Vec<u8>> {
+    let out = cmd.stderr(Stdio::inherit()).output()?;
+    if !out.status.success() {
+        return Err(other(format!("{cmd:?} failed")));
+    }
+    Ok(out.stdout)
+}
+
+fn text(cmd: Command) -> io::Result<String> {
+    String::from_utf8(output(cmd)?).map_err(|_| other("Git printed text that is not UTF-8"))
+}
+
+fn commit_id(repo: &Path, rev: &str) -> io::Result<String> {
+    let mut cmd = git(repo);
+    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"));
+    let id = text(cmd)
+        .map_err(|_| other(format!("{rev} does not name a commit")))?
+        .trim()
+        .to_string();
+    if !full_id(&id) {
+        return Err(other(format!("{rev} resolves to {id:?}")));
+    }
+    Ok(id)
+}
+
+/// A path the index can hold: one line of UTF-8.
+fn printable(path: &[u8]) -> Option<String> {
+    let path = std::str::from_utf8(path).ok()?;
+    (!path.is_empty() && !path.contains(['\n', '\r'])).then(|| path.to_string())
+}
+
+/// The regular files of `commit`, and how many were skipped because their
+/// path cannot be written. Symbolic links and submodules are not files with
+/// lines.
+fn files(repo: &Path, commit: &str) -> io::Result<(Vec<String>, usize)> {
+    let mut cmd = git(repo);
+    cmd.args(["ls-tree", "-r", "-z", commit]);
+    let (mut paths, mut skipped) = (Vec::new(), 0);
+    for row in output(cmd)?.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+        let tab = row.iter().position(|&b| b == b'\t');
+        let tab = tab.ok_or_else(|| other("unexpected ls-tree output"))?;
+        if !row.starts_with(b"100") {
+            continue;
+        }
+        match printable(&row[tab + 1..]) {
+            Some(path) => paths.push(path),
+            None => skipped += 1,
+        }
+    }
+    Ok((paths, skipped))
+}
+
+/// The paths that commits after `base` up to `commit` changed. For a merge
+/// these are the paths that differ from every parent.
+fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>> {
+    let mut list = git(repo);
+    list.args(["rev-list", &format!("{base}..{commit}")]);
+    let ids = output(list)?;
+    let mut cmd = git(repo);
+    cmd.args([
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "-r",
+        "-c",
+        "--name-only",
+        "--no-commit-id",
+        "--no-renames",
+        "-z",
+    ]);
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let writer = thread::spawn(move || stdin.write_all(&ids));
+    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
+    let mut paths = HashSet::new();
+    let mut name = Vec::new();
+    while out.read_until(0, &mut name)? > 0 {
+        if name.last() == Some(&0) {
+            name.pop();
+        }
+        if let Some(path) = printable(&name) {
+            paths.insert(path);
+        }
+        name.clear();
+    }
+    let status = child.wait()?;
+    writer
+        .join()
+        .map_err(|_| other("writer panicked"))?
+        .or_else(|e| match e.kind() {
+            io::ErrorKind::BrokenPipe => Ok(()),
+            _ => Err(e),
+        })?;
+    if !status.success() {
+        return Err(other("git diff-tree failed"));
+    }
+    Ok(paths)
+}
+
+/// What the workers share.
+struct Job<'a> {
+    repo: &'a Path,
+    commit: &'a str,
+    base: Option<&'a str>,
+    /// Whether a commit Git stopped at is reachable from the base.
+    older: Mutex<HashMap<String, bool>>,
+}
+
+impl Job<'_> {
+    /// Whether `commit`, at which a blame stopped, is the base or older.
+    /// Git also stops at a commit without parents, which may be newer.
+    fn is_older(&self, commit: &str) -> io::Result<bool> {
+        let Some(base) = self.base else {
+            return Ok(false);
+        };
+        if let Some(&known) = self.older.lock().expect("lock").get(commit) {
+            return Ok(known);
+        }
+        let mut cmd = git(self.repo);
+        cmd.args(["merge-base", "--is-ancestor", commit, base]);
+        let status = cmd.status()?;
+        let older = match status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            _ => return Err(other(format!("{cmd:?} failed"))),
+        };
+        self.older
+            .lock()
+            .expect("lock")
+            .insert(commit.to_string(), older);
+        Ok(older)
+    }
+
+    /// Runs `git blame` on one file.
+    fn blame(&self, path: &str) -> io::Result<Blamed> {
+        let mut cmd = git(self.repo);
+        // An empty value clears any list of commits to ignore.
+        cmd.args(["-c", "blame.ignoreRevsFile=", "blame"])
+            .args(["--incremental", "--no-textconv"]);
+        match self.base {
+            Some(base) => cmd.arg(format!("{base}..{}", self.commit)),
+            None => cmd.arg(self.commit),
+        };
+        cmd.arg("--").arg(path);
+        let entries = blame::parse(&output(cmd)?)
+            .and_then(blame::runs)
+            .ok_or_else(|| other(format!("{path}: cannot read what git blame printed")))?;
+        let mut runs: Vec<(usize, By<String>)> = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let by = if entry.boundary && self.is_older(&entry.commit)? {
+                // Git stopped at the base itself: the lines are where it
+                // says in that commit, unless the file had another name.
+                let at_base = self.base == Some(entry.commit.as_str()) && entry.file == path;
+                By::Older(at_base.then_some(entry.source))
+            } else {
+                By::Commit(entry.commit)
+            };
+            runs.push((entry.len, by));
+        }
+        Ok(Blamed {
+            path: path.to_string(),
+            runs,
+        })
+    }
+}
+
+/// The runs of a file of a parsed shard, with commit IDs.
+fn blamed(shard: &Shard, file: &index::File) -> Blamed {
+    let runs = (file.runs.iter())
+        .map(|r| {
+            let by = match r.by {
+                By::Commit(n) => By::Commit(shard.commits[n].clone()),
+                By::Older(line) => By::Older(line),
+            };
+            (r.len, by)
+        })
+        .collect();
+    Blamed {
+        path: file.path.clone(),
+        runs,
+    }
+}
+
+/// One file as a shard of its own, which is how the journal stores it.
+fn record(file: &Blamed) -> io::Result<String> {
+    if file.runs.is_empty() {
+        // The format has no file without lines.
+        return Ok(format!("E {}\n", file.path));
+    }
+    let built = index::build(vec![file.clone()], usize::MAX)
+        .ok_or_else(|| other(format!("{}: cannot write its lines", file.path)))?;
+    Ok(built.shards[0].1.clone())
+}
+
+/// Reads a journal written for `head`. Text after the last complete record
+/// is ignored: the run that wrote it was interrupted there.
+fn read_journal(text: &str, head: &str) -> io::Result<Vec<Blamed>> {
+    let Some(rest) = text.strip_prefix(head) else {
+        return Err(other("the journal was written for another commit or base"));
+    };
+    let mut files = Vec::new();
+    let mut pending = String::new();
+    for line in rest.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        if let Some(path) = line.strip_prefix("E ") {
+            files.push(Blamed {
+                path: path.trim_end_matches('\n').to_string(),
+                runs: Vec::new(),
+            });
+            pending.clear();
+            continue;
+        }
+        pending.push_str(line);
+        if !line.starts_with("F ") {
+            continue;
+        }
+        let shard = Shard::parse(&pending)
+            .filter(|s| s.files.len() == 1)
+            .ok_or_else(|| other("the journal is damaged"))?;
+        files.push(blamed(&shard, &shard.files[0]));
+        pending.clear();
+    }
+    Ok(files)
+}
+
+/// Blames every path of `todo` on `jobs` threads and hands each result to
+/// `done` as it arrives.
+fn blame_all(
+    job: &Job,
+    todo: &[String],
+    jobs: usize,
+    mut done: impl FnMut(Blamed) -> io::Result<()>,
+) -> io::Result<()> {
+    let next = AtomicUsize::new(0);
+    let (send, receive) = mpsc::channel::<io::Result<Blamed>>();
+    thread::scope(|scope| {
+        for _ in 0..jobs.min(todo.len()) {
+            let send = send.clone();
+            let next = &next;
+            scope.spawn(move || {
+                while let Some(path) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let result = job.blame(path);
+                    let failed = result.is_err();
+                    if send.send(result).is_err() || failed {
+                        // Stop every worker after the first failure.
+                        next.store(todo.len(), Ordering::Relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        let start = Instant::now();
+        let mut shown = Duration::ZERO;
+        let mut count = 0usize;
+        let mut first_error = None;
+        for result in receive {
+            match result.and_then(&mut done) {
+                Ok(()) => count += 1,
+                Err(e) => {
+                    next.store(todo.len(), Ordering::Relaxed);
+                    first_error.get_or_insert(e);
+                }
+            }
+            let elapsed = start.elapsed();
+            if elapsed - shown >= Duration::from_secs(60) {
+                shown = elapsed;
+                println!(
+                    "{count} of {} files ({:.0}s)",
+                    todo.len(),
+                    elapsed.as_secs_f64()
+                );
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    })
+}
+
+/// Compresses every text on all CPUs and checks that each one reads back.
+fn compress(texts: &[&str]) -> io::Result<Vec<Vec<u8>>> {
+    let workers = thread::available_parallelism().map_or(1, |n| n.get());
+    let chunk = texts.len().div_ceil(workers).max(1);
+    let packed: Vec<io::Result<Vec<Vec<u8>>>> = thread::scope(|scope| {
+        let handles: Vec<_> = texts
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|text| {
+                            let packed = compress_to_vec_zlib(text.as_bytes(), 9);
+                            let back = decompress_to_vec_zlib_with_limit(&packed, text.len());
+                            if back.ok().as_deref() != Some(text.as_bytes()) {
+                                return Err(other("a shard does not decompress to its text"));
+                            }
+                            Ok(packed)
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(other("worker panicked"))))
+            .collect()
+    });
+    let mut all = Vec::with_capacity(texts.len());
+    for part in packed {
+        all.extend(part?);
+    }
+    Ok(all)
+}
+
+/// kex-build's record of the data directory; its first line is the end of
+/// the pack.
+const STATE: &str = "build/blobs";
+
+fn data_error(e: kex_data::Error) -> io::Error {
+    other(e.to_string())
+}
+
+/// Appends the index to the pack of the data directory `out`, names it in
+/// the release list and reads it back. Returns the bytes of the root and of
+/// the shards in the pack.
+fn publish_in_data(
+    out: &Path,
+    commit: &str,
+    base: Option<&str>,
+    built: &Built,
+) -> io::Result<(usize, usize)> {
+    let dir = Directory(out.to_path_buf());
+    let list = String::from_utf8(dir.get(site::RELEASES).map_err(data_error)?)
+        .ok()
+        .and_then(|text| site::parse_releases(&text))
+        .ok_or_else(|| other("malformed release list"))?;
+    if !list.rows.iter().any(|r| r.commit == commit) {
+        return Err(other(format!(
+            "{} does not publish commit {commit}",
+            out.display()
+        )));
+    }
+    let state = String::from_utf8(dir.get(STATE).map_err(data_error)?)
+        .map_err(|_| other(format!("{STATE} is not UTF-8")))?;
+    let (first, blobs) = state.split_once('\n').unwrap_or((&state, ""));
+    let end: u64 = first
+        .strip_prefix("end ")
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| other(format!("malformed {STATE}")))?;
+
+    let texts: Vec<&str> = built.shards.iter().map(|(_, text)| text.as_str()).collect();
+    let root = built
+        .root(commit, base, &vec![1; texts.len()])
+        .ok_or_else(|| other("cannot describe the shards"))?;
+    let mut writer = Writer::resume(dir, list, end).map_err(data_error)?;
+    let at = writer.lines(&root, &texts).map_err(data_error)?;
+    writer.attach(commit, TAG, at).map_err(data_error)?;
+    writer.flush().map_err(data_error)?;
+    // kex-build continues the pack where this record says it ends.
+    let state = format!("end {}\n{blobs}", writer.end());
+    writer
+        .sink()
+        .put(STATE, state.as_bytes())
+        .map_err(data_error)?;
+    let dir = writer.finish().map_err(data_error)?;
+
+    // Read back what a reader will see.
+    let site = Site::open(&dir).map_err(data_error)?;
+    let row = (site.releases().iter())
+        .find(|r| r.commit == commit)
+        .ok_or_else(|| other("the release list lost the commit"))?;
+    let read = Lines::alone(&site, &dir, row).map_err(data_error)?;
+    let same = (read.root.files, read.root.lines) == (built.files, built.lines)
+        && read.root.base.as_deref() == base;
+    if !same {
+        return Err(other("the stored index is not the one that was built"));
+    }
+    for (path, _) in &read.root.shards {
+        read.changed_by(path, 1, 1).map_err(data_error)?;
+    }
+    Ok((at.packed as usize, read.root.pack_len()))
+}
+
+/// Writes the pack and the root, then reads both back from disk.
+fn publish(
+    out: &Path,
+    commit: &str,
+    base: Option<&str>,
+    built: &Built,
+    data: bool,
+) -> io::Result<(usize, usize)> {
+    if data {
+        return publish_in_data(out, commit, base, built);
+    }
+    let texts: Vec<&str> = built.shards.iter().map(|(_, text)| text.as_str()).collect();
+    let packed = compress(&texts)?;
+    let lens: Vec<usize> = packed.iter().map(Vec::len).collect();
+    let root = built
+        .root(commit, base, &lens)
+        .ok_or_else(|| other("cannot describe the shards"))?;
+    let text = root.write().ok_or_else(|| other("cannot write the root"))?;
+    let root_packed = compress_to_vec_zlib(text.as_bytes(), 9);
+    fs::create_dir_all(out)?;
+    let pack_path = out.join("lines.pack");
+    let mut pack = io::BufWriter::new(fs::File::create(&pack_path)?);
+    for bytes in &packed {
+        pack.write_all(bytes)?;
+    }
+    pack.flush()?;
+    drop(pack);
+    fs::write(out.join("lines.z"), &root_packed)?;
+
+    // Read back what a reader will see.
+    let stored = fs::read(out.join("lines.z"))?;
+    let stored = decompress_to_vec_zlib_with_limit(&stored, text.len())
+        .map_err(|_| other("lines.z does not decompress"))?;
+    let read = std::str::from_utf8(&stored)
+        .ok()
+        .and_then(Root::parse)
+        .ok_or_else(|| other("lines.z does not parse"))?;
+    let pack = fs::read(&pack_path)?;
+    if read.pack_len() != pack.len() {
+        return Err(other("lines.pack has the wrong length"));
+    }
+    let (mut files, mut lines) = (0, 0);
+    for (n, (first, span)) in read.shards.iter().enumerate() {
+        let bytes = &pack[span.offset..span.offset + span.packed];
+        let raw = decompress_to_vec_zlib_with_limit(bytes, span.size)
+            .map_err(|_| other(format!("shard {n} does not decompress")))?;
+        let shard = std::str::from_utf8(&raw)
+            .ok()
+            .and_then(Shard::parse)
+            .ok_or_else(|| other(format!("shard {n} does not parse")))?;
+        if shard.files.first().map(|f| &f.path) != Some(first) {
+            return Err(other(format!("shard {n} does not start with {first}")));
+        }
+        files += shard.files.len();
+        lines += shard.files.iter().map(index::File::lines).sum::<usize>();
+    }
+    if (files, lines) != (built.files, built.lines) {
+        return Err(other(format!(
+            "the pack holds {files} files and {lines} lines, expected {} and {}",
+            built.files, built.lines
+        )));
+    }
+    Ok((root_packed.len(), pack.len()))
+}
+
+/// Builds an index from a text file in the shard format.
+fn run_from_file(a: &Args) -> io::Result<()> {
+    let text = fs::read_to_string(&a.repo)?;
+    let shard = Shard::parse(&text)
+        .ok_or_else(|| other(format!("{}: not in the shard format", a.repo.display())))?;
+    if !full_id(&a.rev) {
+        return Err(other("--rev must be a 40-digit commit ID with --from"));
+    }
+    let files = shard.files.iter().map(|f| blamed(&shard, f)).collect();
+    let built = index::build(files, SHARD_BYTES).ok_or_else(|| other("cannot build shards"))?;
+    let (root_len, pack_len) = publish(&a.out, &a.rev, None, &built, a.data)?;
+    println!(
+        "{} files, {} lines: root ({root_len} bytes) and shards ({pack_len} bytes) in {}",
+        built.files,
+        built.lines,
+        a.out.display()
+    );
+    Ok(())
+}
+
+/// A shard is closed once its text reaches this many bytes.
+const SHARD_BYTES: usize = 128 * 1024;
+
+fn run(a: &Args) -> io::Result<()> {
+    if a.from {
+        return run_from_file(a);
+    }
+    let start = Instant::now();
+    let mut shallow = git(&a.repo);
+    shallow.args(["rev-parse", "--is-shallow-repository"]);
+    if text(shallow)?.trim() != "false" {
+        // A shallow boundary looks like a commit that wrote every line.
+        return Err(other(format!(
+            "{} is a shallow repository; the index needs complete history",
+            a.repo.display()
+        )));
+    }
+    let commit = commit_id(&a.repo, &a.rev)?;
+    let base = match &a.base {
+        Some(base) => Some(commit_id(&a.repo, base)?),
+        None => None,
+    };
+    let (mut paths, skipped) = files(&a.repo, &commit)?;
+    let all = paths.len();
+    if let Some(base) = &base {
+        let changed = changed(&a.repo, base, &commit)?;
+        paths.retain(|p| changed.contains(p));
+    }
+    println!(
+        "{} of {all} files to index at {commit}; skipped {skipped} unprintable paths ({:.1}s)",
+        paths.len(),
+        start.elapsed().as_secs_f64()
+    );
+
+    let head = format!(
+        "kex-lines-journal {commit} {}\n",
+        base.as_deref().unwrap_or("-")
+    );
+    let mut blamed: Vec<Blamed> = Vec::new();
+    let mut journal = None;
+    if let Some(path) = &a.journal {
+        match fs::read_to_string(path) {
+            Ok(text) => blamed = read_journal(&text, &head)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // Start over from the complete records, without a torn last one.
+        let mut file = io::BufWriter::new(fs::File::create(path)?);
+        file.write_all(head.as_bytes())?;
+        for f in &blamed {
+            file.write_all(record(f)?.as_bytes())?;
+        }
+        file.flush()?;
+        journal = Some(file);
+    }
+    let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    blamed.retain(|f| wanted.contains(f.path.as_str()));
+    let have: HashSet<&str> = blamed.iter().map(|f| f.path.as_str()).collect();
+    let todo: Vec<String> = (paths.iter())
+        .filter(|p| !have.contains(p.as_str()))
+        .cloned()
+        .collect();
+    if !blamed.is_empty() {
+        println!("{} files are in the journal already", blamed.len());
+    }
+
+    let job = Job {
+        repo: &a.repo,
+        commit: &commit,
+        base: base.as_deref(),
+        older: Mutex::new(HashMap::new()),
+    };
+    let mut fresh = Vec::with_capacity(todo.len());
+    blame_all(&job, &todo, a.jobs, |file| {
+        if let Some(journal) = &mut journal {
+            journal.write_all(record(&file)?.as_bytes())?;
+            journal.flush()?;
+        }
+        fresh.push(file);
+        Ok(())
+    })?;
+    blamed.extend(fresh);
+    println!(
+        "Blamed {} files with {} processes ({:.1}s)",
+        todo.len(),
+        a.jobs,
+        start.elapsed().as_secs_f64()
+    );
+
+    let runs: usize = blamed.iter().map(|f| f.runs.len()).sum();
+    let commits: HashSet<&str> = (blamed.iter())
+        .flat_map(|f| &f.runs)
+        .filter_map(|(_, by)| match by {
+            By::Commit(id) => Some(id.as_str()),
+            By::Older(_) => None,
+        })
+        .collect();
+    let (runs, commits) = (runs, commits.len());
+    let built = index::build(blamed, SHARD_BYTES).ok_or_else(|| other("cannot build shards"))?;
+    let (root_len, pack_len) = publish(&a.out, &commit, base.as_deref(), &built, a.data)?;
+    let size: usize = built.shards.iter().map(|(_, text)| text.len()).sum();
+    println!(
+        "{} files, {} lines, {runs} runs, {commits} commits",
+        built.files, built.lines
+    );
+    println!("{} shards, {size} bytes uncompressed", built.shards.len());
+    println!(
+        "Wrote the root ({root_len} bytes) and the shards ({pack_len} bytes) to {} in {:.1}s",
+        a.out.display(),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn main() {
+    let args = match args() {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("kex-lines-build: {message}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(&args) {
+        eprintln!("kex-lines-build: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn the_journal_reads_back_and_drops_a_torn_record() {
+        let files = vec![
+            Blamed {
+                path: "b c".into(),
+                runs: vec![
+                    (2, By::Commit(A.into())),
+                    (1, By::Older(None)),
+                    (2, By::Older(Some(7))),
+                    (3, By::Commit(B.into())),
+                ],
+            },
+            Blamed {
+                path: "empty".into(),
+                runs: Vec::new(),
+            },
+            Blamed {
+                path: "a".into(),
+                runs: vec![(1, By::Commit(B.into()))],
+            },
+        ];
+        let head = format!("kex-lines-journal {A} -\n");
+        let mut text = head.clone();
+        for f in &files {
+            text.push_str(&record(f).unwrap());
+        }
+        assert_eq!(read_journal(&text, &head).unwrap(), files);
+        assert_eq!(read_journal(&head, &head).unwrap(), []);
+
+        // Cut anywhere, the complete records before the cut are kept.
+        let whole = text.len();
+        for cut in head.len()..whole {
+            let got = read_journal(&text[..cut], &head).unwrap();
+            assert!(got.len() < files.len());
+            assert_eq!(got, files[..got.len()]);
+        }
+        let other_head = format!("kex-lines-journal {B} -\n");
+        assert!(read_journal(&text, &other_head).is_err());
+        let damaged = text.replace("F 8", "F 7");
+        assert!(read_journal(&damaged, &head).is_err());
+    }
+}

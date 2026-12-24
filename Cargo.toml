@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli", "crates/kex-build", "crates/kex-ingest", "crates/kex-verify", "crates/kex-scan", "crates/kex-kbuild", "crates/kex-history", "crates/kex-history-build", "crates/kex-defcheck", "crates/kex-uses", "crates/kex-mail", "crates/kex-mail-build"]
+members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli", "crates/kex-build", "crates/kex-ingest", "crates/kex-verify", "crates/kex-scan", "crates/kex-kbuild", "crates/kex-history", "crates/kex-history-build", "crates/kex-defcheck", "crates/kex-uses", "crates/kex-mail", "crates/kex-mail-build", "crates/kex-lines", "crates/kex-lines-build"]
 # kex-core is its own workspace so that Charon can read it alone.
 exclude = ["crates/kex-core"]
 

@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := build
-.PHONY: build serve check bundle pages perf history
+.PHONY: build serve check bundle pages perf history lines
 
 bundle:
 	cargo run --release --locked --bin bundle
@@ -51,3 +51,12 @@ target/linux-history.git:
 
 history: target/linux-history.git target/site/data/releases
 	cargo run --release --locked -p kex-history-build -- --repo target/linux-history.git --rev v6.12 --data target/site/data
+
+# The complete history with file contents (about 5.3 GB); see docs/line-index.md.
+target/linux-full.git:
+	git init --bare -q $@
+	git --git-dir $@ fetch --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
+	git --git-dir $@ commit-graph write --reachable --changed-paths
+
+lines: target/linux-full.git target/site/data/releases
+	cargo run --release --locked -p kex-lines-build -- --repo target/linux-full.git --rev v6.12 --data target/site/data --journal target/lines-v6.12.journal

@@ -46,7 +46,7 @@ fn histories<'s>(
 }
 
 /// What a relation points at, as text and as a JSON object.
-fn target(r: &Ref) -> (String, String) {
+pub(super) fn target(r: &Ref) -> (String, String) {
     match r.kind.target() {
         Target::Mail => {
             let url = lore::url(&r.target);
@@ -86,7 +86,7 @@ fn evidence(c: &Commit, r: &Ref) -> String {
     format!("{{\"commit\":{},\"{key}\":{}}}", json(commit), json(value))
 }
 
-fn commit_json(release: &str, path: Option<&str>, c: &Commit) -> String {
+pub(super) fn commit_json(release: &str, path: Option<&str>, c: &Commit) -> String {
     let mut out = format!("{{\"v\":{SCHEMA},\"commit\":{}", json(release));
     if let Some(path) = path {
         out.push_str(&format!(",\"path\":{}", json(path)));
@@ -167,8 +167,8 @@ pub fn log(out: &mut dyn Write, o: &Options, site: &Site, store: &dyn Store, arg
     let Some(p) = position(arg).filter(|p| !p.path.is_empty()) else {
         return usage("log takes <rev>:<path>");
     };
-    if p.lines.is_some() {
-        return usage("log takes a whole file; the history of single lines is not indexed yet");
+    if let Some(range) = p.lines {
+        return super::lines::log(out, o, site, store, &p, range);
     }
     let h = open(site, store, &p.rev)?;
     let log = h.log(&p.path)?;
