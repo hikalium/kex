@@ -1,0 +1,57 @@
+name: Measure sets of lists (work branch only)
+
+on:
+  push:
+    branches: [claude/project-thread-r3el8j]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SET1: lkml
+      SET7: lkml netdev alsa-devel linux-wireless linux-arm-kernel linux-scsi bpf
+      SET14: lkml netdev alsa-devel linux-wireless linux-arm-kernel linux-scsi bpf linuxppc-dev linux-rdma linux-arm-msm linux-block linux-usb linux-renesas-soc linux-mm
+      SINCE: '2019-11-24'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build kex-mail-build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build --release --locked -p kex-mail-build
+      - name: Fetch
+        run: |
+          for list in $SET14; do
+            start=$SECONDS
+            target/release/kex-mail-build fetch --list "$list" --state "$RUNNER_TEMP/state" --work "$RUNNER_TEMP/work" --since "$SINCE"
+            echo "fetched $list in $((SECONDS - start)) s"
+          done
+          ls -l "$RUNNER_TEMP/state"
+          du -sm "$RUNNER_TEMP/state"
+      - name: Fetch again, as a daily run would
+        run: |
+          for list in $SET14; do
+            start=$SECONDS
+            target/release/kex-mail-build fetch --list "$list" --state "$RUNNER_TEMP/state" --work "$RUNNER_TEMP/work" --since "$SINCE"
+            echo "refetched $list in $((SECONDS - start)) s"
+          done
+      - name: Index each set
+        run: |
+          for set in SET1 SET7 SET14; do
+            dir="$RUNNER_TEMP/$set"
+            mkdir -p "$dir"
+            for list in ${!set}; do cp "$RUNNER_TEMP/state/$list".*.z "$dir/"; done
+            echo "== $set: $(du -sm "$dir" | cut -f1) MB of state in $(ls "$dir" | wc -l) files"
+            /usr/bin/time -f 'peak memory: %M KB' target/release/kex-mail-build index --state "$dir" --out "$RUNNER_TEMP/out" --since "$SINCE"
+            rm -rf "$RUNNER_TEMP/out"
+          done
