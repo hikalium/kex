@@ -28,10 +28,13 @@ kex-mail-build - index the mails of public-inbox archives
 Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
                               --state <dir>
        kex-mail-build index --state <dir> --out <dir> [--since <YYYY-MM-DD>]
+       kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
 extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
 index    writes <out>/mail.z and <out>/mail.pack from every file in <state>
+covers   counts how many of the Message-IDs in <file>, one per line, the
+         state files hold, and writes the others to --missing
 
 --since  leave out mails sent before this day (UTC)
 ";
@@ -510,26 +513,7 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
     };
     Ok((|| {
         let started = Instant::now();
-        let mut states = Vec::new();
-        for entry in fs::read_dir(&dir)? {
-            let path = entry?.path();
-            if path.extension().is_some_and(|e| e == "z") {
-                let state = State::read(&path)?;
-                if path != State::path(&dir, &state.list, state.epoch) {
-                    return Err(other(format!(
-                        "{}: holds {} {}",
-                        path.display(),
-                        state.list,
-                        state.epoch
-                    )));
-                }
-                states.push(state);
-            }
-        }
-        if states.is_empty() {
-            return Err(other(format!("{}: no state files", dir.display())));
-        }
-        states.sort_by(|a, b| (&a.list, a.epoch).cmp(&(&b.list, b.epoch)));
+        let states = states(&dir)?;
 
         let mut records = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
@@ -645,11 +629,77 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
     })())
 }
 
+/// Every state file in `dir`, in order of list and epoch.
+fn states(dir: &Path) -> io::Result<Vec<State>> {
+    let mut states = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "z") {
+            let state = State::read(&path)?;
+            if path != State::path(dir, &state.list, state.epoch) {
+                return Err(other(format!(
+                    "{}: holds {} {}",
+                    path.display(),
+                    state.list,
+                    state.epoch
+                )));
+            }
+            states.push(state);
+        }
+    }
+    if states.is_empty() {
+        return Err(other(format!("{}: no state files", dir.display())));
+    }
+    states.sort_by(|a, b| (&a.list, a.epoch).cmp(&(&b.list, b.epoch)));
+    Ok(states)
+}
+
+fn covers(words: &[String]) -> Result<io::Result<()>, String> {
+    let found = options(words, &["--state", "--ids", "--missing"])?;
+    let dir = PathBuf::from(need(&found[0], "--state")?);
+    let ids = PathBuf::from(need(&found[1], "--ids")?);
+    let missing = found[2].clone().map(PathBuf::from);
+    Ok((|| {
+        let text = fs::read_to_string(&ids)?;
+        let wanted: HashSet<&str> = text.lines().filter(|id| !id.is_empty()).collect();
+        let mut held: HashSet<&str> = HashSet::new();
+        let mut lists: Vec<(String, usize)> = Vec::new();
+        let mut in_list: HashSet<&str> = HashSet::new();
+        for state in states(&dir)? {
+            if lists.last().is_none_or(|(list, _)| *list != state.list) {
+                lists.push((state.list.clone(), 0));
+                in_list.clear();
+            }
+            for line in state.lines.lines() {
+                let id = line.split('\t').nth(1).unwrap_or("");
+                if let Some(&id) = wanted.get(id) {
+                    held.insert(id);
+                    if in_list.insert(id) {
+                        lists.last_mut().expect("pushed").1 += 1;
+                    }
+                }
+            }
+        }
+        println!("Message-IDs: {}", wanted.len());
+        println!("held: {}", held.len());
+        for (list, count) in &lists {
+            println!("held by {list}: {count}");
+        }
+        if let Some(path) = missing {
+            let mut rest: Vec<&str> = wanted.difference(&held).copied().collect();
+            rest.sort_unstable();
+            fs::write(path, rest.join("\n") + "\n")?;
+        }
+        Ok(())
+    })())
+}
+
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let run = match words.first().map(String::as_str) {
         Some("extract") => extract(&words[1..]),
         Some("index") => index(&words[1..]),
+        Some("covers") => covers(&words[1..]),
         Some("--help" | "-h") => {
             print!("{USAGE}");
             return;
