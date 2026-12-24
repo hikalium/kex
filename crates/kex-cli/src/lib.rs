@@ -12,6 +12,7 @@ mod history;
 mod http;
 mod lines;
 mod mail;
+mod refs;
 mod uses;
 
 pub const USAGE: &str = "\
@@ -25,6 +26,8 @@ Commands:
   cat <position> [-C <n>]   print a file, or lines with <n> lines of context
   stat <position>           describe a file
   verify [<rev>]            read every file and check it against its listing
+  refs <position> [--kind <kind>]
+                            list cross references (kind: maintained-by)
   log <rev>:<path>          list the commits that changed a file, with mails
   log <position>            with lines: list the commits that last changed them
   commit [<rev>] <commit>   describe a commit and what it relates to
@@ -165,6 +168,8 @@ struct Options {
     recursive: bool,
     context: usize,
     arch: Option<String>,
+    /// `kex refs`: the kind of cross reference to list.
+    kind: Option<String>,
     /// `kex uses`: one row per file.
     files: bool,
     /// `kex uses`: totals only.
@@ -181,6 +186,7 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         recursive: false,
         context: 0,
         arch: None,
+        kind: None,
         files: false,
         count: false,
         limit: None,
@@ -204,6 +210,10 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
             "--arch" => match args.next() {
                 Some(arch) => o.arch = Some(arch.clone()),
                 None => return usage(format!("--arch needs one of {}", def::arch_names())),
+            },
+            "--kind" => match args.next() {
+                Some(kind) => o.kind = Some(kind.clone()),
+                None => return usage("--kind needs a kind of cross reference"),
             },
             "-C" | "--context" => match args.next().and_then(|n| number(n)) {
                 Some(n) => o.context = n,
@@ -431,6 +441,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["stat", _]
             | ["verify"]
             | ["verify", _]
+            | ["refs", _]
             | ["log", _]
             | ["commit", _]
             | ["commit", _, _]
@@ -458,6 +469,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["stat", arg] => stat(out, &o, site, arg),
         ["verify"] => verify(out, &o, site, None),
         ["verify", rev] => verify(out, &o, site, Some(rev)),
+        ["refs", arg] => refs::refs(out, &o, site, arg),
         ["uses", rev, name] => uses::uses(out, &o, site, rev, name),
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),

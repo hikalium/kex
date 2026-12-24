@@ -60,3 +60,11 @@ target/linux-full.git:
 
 lines: target/linux-full.git target/site/data/releases
 	cargo run --release --locked -p kex-lines-build -- --repo target/linux-full.git --rev v6.12 --data target/site/data --journal target/lines-v6.12.journal
+
+# Compares kex-maintainers with scripts/get_maintainer.pl for every file of
+# v6.12. Takes about 50 minutes on four processors; not part of `check`.
+.PHONY: maintainers
+maintainers: target/site/v6.12/index.z
+	rm -rf target/maintainers/tree && mkdir -p target/maintainers/tree
+	git --git-dir=target/linux.git archive adc218676eef25575469234709c2d87185ca223a | tar -x -C target/maintainers/tree
+	crates/kex-maintainers/reference/compare.sh target/maintainers/tree target/maintainers/work

@@ -52,6 +52,15 @@ target/release/kex commit de1474b46d88
 target/release/kex mail https://lore.kernel.org/r/20230908162254.999499-4-bigeasy@linutronix.de
 ```
 
+`kex refs` は、ファイルを担当するメーリングリスト、メンテナ、レビュアー、ツリーを `MAINTAINERS` から引きます。各行の最後は、根拠になった `MAINTAINERS` の行番号です。
+
+```sh
+target/release/kex refs v6.12:kernel/sched/core.c
+target/release/kex --json refs --kind maintained-by v6.12:kernel/sched/core.c
+```
+
+判定の規則はカーネルの `scripts/get_maintainer.pl` と同じで、`crates/kex-maintainers` にあります。事前に作る索引はなく、同じ版の `MAINTAINERS` の本文とディレクトリの一覧から計算します。`make maintainers` は Linux v6.12 の全ファイルについて `get_maintainer.pl` の結果と照合します。4 コアで約 50 分かかるため、`make check` には含めていません。詳細は [crates/kex-maintainers/README.md](crates/kex-maintainers/README.md) にあります。
+
 形式の読み取りは `crates/kex-format`、問い合わせと書き込みは `crates/kex-data`、コマンドは `crates/kex-cli`、生成は `crates/kex-build` にあります。データの形式は [docs/format.md](docs/format.md) に書いています。版の一覧と、固定長のチャンクに分けた 1 本の pack で構成し、同じ内容のファイルは版の間で共有します。ブラウザは今のところ以前の形式（`v6.12/index.z` と `source.pack`）を読みます。
 
 別のコミットを同じデータに追加するには、次のように実行します。既存のチャンクは書き換えず、新しいファイルだけを追記します。

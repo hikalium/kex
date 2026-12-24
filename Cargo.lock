@@ -71,6 +71,7 @@ dependencies = [
  "kex-history",
  "kex-lines",
  "kex-mail",
+ "kex-maintainers",
  "kex-scan",
  "ureq",
 ]
@@ -154,6 +155,10 @@ dependencies = [
  "kex-mail",
  "miniz_oxide",
 ]
+
+[[package]]
+name = "kex-maintainers"
+version = "0.1.0"
 
 [[package]]
 name = "kex-scan"

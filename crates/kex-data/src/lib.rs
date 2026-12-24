@@ -330,6 +330,11 @@ impl Release<'_> {
         Ok(children)
     }
 
+    /// The path of every directory of the commit, sorted. The root is `""`.
+    pub fn directories(&self) -> Vec<&str> {
+        self.dirs().into_iter().map(|(path, _)| path).collect()
+    }
+
     /// The listing row for an exact file path.
     pub fn stat(&self, path: &str) -> Result<File> {
         let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
