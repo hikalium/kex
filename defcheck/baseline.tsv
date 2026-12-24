@@ -14,9 +14,9 @@ scan-vs-dwarf-riscv64	max_violations	0
 scan-vs-dwarf-ppc64	max_violations	0
 scan-vs-ctags	min_recall	0.997
 scan-vs-ctags	min_precision	0.985
-scan-vs-dwarf-arm64	min_recall	0.80
+scan-vs-dwarf-arm64	min_recall	0.805
 scan-vs-dwarf-arm64	min_precision	0.92
-scan-vs-dwarf-riscv64	min_recall	0.80
+scan-vs-dwarf-riscv64	min_recall	0.81
 scan-vs-dwarf-riscv64	min_precision	0.885
 scan-vs-dwarf-ppc64	min_recall	0.715
 scan-vs-dwarf-ppc64	min_precision	0.90
@@ -25,6 +25,6 @@ ctags-vs-dwarf-riscv64	min_recall	0.765
 ctags-vs-dwarf-ppc64	min_recall	0.59
 scan-vs-ctags	max_unclassified	20690
 scan-vs-dwarf-x86_64	max_unclassified	0
-scan-vs-dwarf-arm64	max_unclassified	6
-scan-vs-dwarf-riscv64	max_unclassified	5
+scan-vs-dwarf-arm64	max_unclassified	1
+scan-vs-dwarf-riscv64	max_unclassified	0
 scan-vs-dwarf-ppc64	max_unclassified	0
