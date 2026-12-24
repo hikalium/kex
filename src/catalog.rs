@@ -240,6 +240,7 @@ impl Catalog {
     }
 
     /// True once the path search index is loaded.
+    #[cfg(test)]
     pub fn searchable(&self) -> bool {
         self.paths.is_some()
     }
@@ -371,7 +372,10 @@ mod tests {
         assert!(c.deliver("list ", ROOT.into()));
         assert!(c.deliver("list kernel", b"sched/\n".to_vec()));
         assert_eq!(c.missing(path).unwrap(), ["0:120:10\tlist kernel/sched"]);
-        assert_eq!(c.dir_want("kernel/sched/").unwrap(), "0:120:10\tlist kernel/sched");
+        assert_eq!(
+            c.dir_want("kernel/sched/").unwrap(),
+            "0:120:10\tlist kernel/sched"
+        );
         assert!(c.deliver("list kernel/sched", SCHED.into()));
         // The same object again is accepted and changes nothing.
         assert!(c.deliver("list kernel/sched", Vec::new()));
@@ -387,7 +391,10 @@ mod tests {
         assert!(c.plausible("kernel/sched/missing.c"));
         assert!(!c.plausible("kernel/missing/core.c"));
         // A file that crosses a chunk boundary is fetched as two pieces.
-        assert_eq!(c.pieces(c.file("kernel/sched/rt.c").unwrap().at), "0:12:244,1:0:56");
+        assert_eq!(
+            c.pieces(c.file("kernel/sched/rt.c").unwrap().at),
+            "0:12:244,1:0:56"
+        );
         let Item::Dir(first) = c.items("").unwrap()[0] else {
             panic!("directories come first");
         };
@@ -454,7 +461,9 @@ mod tests {
         let other = SHA.replace('a', "b");
         assert!(Catalog::open(&format!("kex 2 256\nv6.12\t{other}\t0 1 1\n")).is_none());
         assert!(Catalog::open(&format!("kex 3 256\nv6.12\t{SHA}\t0 1 1\n")).is_none());
-        assert!(Catalog::open(&format!("kex 2 256\nv6.12\t{SHA}\t0 1 1\tpaths.1:1 1 1\n")).is_none());
+        assert!(
+            Catalog::open(&format!("kex 2 256\nv6.12\t{SHA}\t0 1 1\tpaths.1:1 1 1\n")).is_none()
+        );
         let plain = Catalog::open(&format!("kex 2 256\nv6.12\t{SHA}\t0 1 1\tdefs.0:1 1 1\n"));
         assert!(plain.unwrap().paths_missing().is_empty());
     }

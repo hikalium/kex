@@ -211,8 +211,9 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
   }
   async function search(session, target) {
     await session.page.keyboard.press('Escape');
-    await session.page.focus('#query');
     await session.settle();
+    // Focus starts the fetch of the path index. Type at once, so that the fetch is part of the search.
+    await session.page.focus('#query');
     const since = session.mark();
     await session.arm({...target, results:true, event:'input'});
     await session.page.keyboard.insertText(target.symbol);
