@@ -1,13 +1,14 @@
 use crate::catalog::{Document, PAGE, encode};
+use crate::mail::{View, section};
 use crate::source::{Location, Text, Tree, tokens};
 use std::fmt::Write;
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-fn icon(id: &str) -> String {
+pub(crate) fn icon(id: &str) -> String {
     format!("<svg aria-hidden='true'><use href='#{id}'/></svg>")
 }
 fn file_icon(path: &str) -> String {
@@ -408,38 +409,7 @@ pub fn search(t: &Tree, q: &str, doc: Option<&Document>) -> String {
     html
 }
 
-// Subjects, authors and dates refer to commits. Message-IDs come from their Link trailers.
-const MAIL: &[(&str, &str, &str, &str, &str)] = &[
-    (
-        "sched: Extract __schedule_loop()",
-        "Thomas Gleixner",
-        "Sep 8, 2023",
-        "20230908162254.999499-4-bigeasy@linutronix.de",
-        "de1474b46d889ee0367f6e71d9adfeb0711e4a8d",
-    ),
-    (
-        "sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()",
-        "Peter Zijlstra",
-        "Aug 9, 2024",
-        "20240809092240.6921-1-kprateek.nayak@amd.com",
-        "3dcac251b066b60dba6d44c97d76faeb00bf19c5",
-    ),
-    (
-        "sched: Rework pick_next_task()",
-        "Peter Zijlstra",
-        "Aug 13, 2024",
-        "20240813224016.051225657@infradead.org",
-        "fd03c5b8585562d60f8b597b4332d28f48abfe7d",
-    ),
-    (
-        "sched: Simplify try_steal_cookie()",
-        "Peter Zijlstra",
-        "Aug 1, 2023",
-        "20230801211812.304154828@infradead.org",
-        "b4e1fa1e14286f7a825b10d8ebb2e9c0f77c241b",
-    ),
-];
-fn context(t: &Tree, loc: Location) -> String {
+fn context(t: &Tree, loc: Location, mail: &View) -> String {
     let mut html = String::new();
     if let Some(name) = t.nearest(loc) {
         let refs = t.refs.get(name).map_or(&[][..], Vec::as_slice);
@@ -463,47 +433,27 @@ fn context(t: &Tree, loc: Location) -> String {
         }
         html.push_str("</details>");
     }
-    let links = match (loc.path, t.version) {
-        ("kernel/sched/core.c", "v6.12") => &MAIL[..3],
-        ("kernel/sched/core.c", _) => &MAIL[3..],
-        (
-            "kernel/sched/fair.c"
-            | "kernel/sched/sched.h"
-            | "kernel/sched/rt.c"
-            | "kernel/sched/idle.c"
-            | "kernel/sched/deadline.c",
-            "v6.12",
-        ) => &MAIL[2..3],
-        _ => &MAIL[..0],
-    };
-    write!(
-        html,
-        "<details open><summary title='Discussions linked from changes to this file'>{}Mailing list <span class='count'>{}</span>{}</summary>",
-        icon("mail"),
-        links.len(),
-        icon("right")
-    )
-    .unwrap();
-    for (title, author, date, id, sha) in links {
-        write!(html,"<article><a target='_blank' rel='noreferrer' href='https://lore.kernel.org/all/{id}/'>{title}{}</a><a class='meta' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{sha}' title='Commit author and date · {sha}'>Commit: {author} · {date}</a></article>",icon("external")).unwrap();
-    }
-    let query = encode(t.nearest(loc).unwrap_or(loc.path)).replace('/', "%2F");
-    write!(html,"<a class='lore' href='https://lore.kernel.org/all/?q={query}' target='_blank' rel='noreferrer'>Search lore.kernel.org {}</a></details>",icon("external")).unwrap();
+    html.push_str(&section(t, loc, mail));
     html
 }
 
+#[cfg(test)]
 pub fn workspace(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
-    frame(t, loc, &code(t, loc, doc), true)
+    frame(t, loc, &code(t, loc, doc), true, &View::Unindexed)
+}
+/// The whole page for `loc`, with the Mailing list panel showing `mail`.
+pub fn workspace_with(t: &Tree, loc: Location, doc: Option<&Document>, mail: &View) -> String {
+    frame(t, loc, &code(t, loc, doc), true, mail)
 }
 /// The source and context panels for a page that already shows this version's file tree.
-pub fn panels(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
-    frame(t, loc, &code(t, loc, doc), false)
+pub fn panels(t: &Tree, loc: Location, doc: Option<&Document>, mail: &View) -> String {
+    frame(t, loc, &code(t, loc, doc), false, mail)
 }
 /// The same panels without source lines, for when the page already shows them.
-pub fn shell(t: &Tree, loc: Location) -> String {
-    frame(t, loc, "", false)
+pub fn shell(t: &Tree, loc: Location, mail: &View) -> String {
+    frame(t, loc, "", false, mail)
 }
-fn frame(t: &Tree, loc: Location, lines: &str, tree: bool) -> String {
+fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> String {
     let mut options = String::new();
     let nearest = t.nearest(loc);
     for &(name, n) in t.file(loc.path).flat_map(|p| &p.names) {
@@ -590,6 +540,6 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool) -> String {
         lines,
         icon("panel"),
         icon("x"),
-        context(t, loc)
+        context(t, loc, mail)
     )
 }

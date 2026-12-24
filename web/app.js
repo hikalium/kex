@@ -43,14 +43,19 @@ function remember(slice, bytes) {
     total -= kept.length;
   }
 }
-async function sourceBytes(slice, signal) {
+function sourceBytes(slice, signal) {
+  return packBytes('v6.12/source.pack', 'v6.12', slice, signal);
+}
+// Bytes `slice` of a pack: by Range from `pack`, or from the fixed-size
+// chunks in `chunkDir/` where the host serves whole files only.
+async function packBytes(pack, chunkDir, slice, signal) {
   const size = Number(document.documentElement.dataset.chunkSize);
   if (size) {
     const [start, end] = slice.split('-').map(Number);
     const first = Math.floor(start / size);
     const count = Math.floor(end / size) - first + 1;
     const chunks = await Promise.all(Array.from({length:count}, async (_, i) => {
-      const part = await fetch(`v6.12/${first + i}.bin`, {signal});
+      const part = await fetch(`${chunkDir}/${first + i}.bin`, {signal});
       if (!part.ok) throw new Error('Source chunk unavailable');
       return part.arrayBuffer();
     }));
@@ -58,7 +63,7 @@ async function sourceBytes(slice, signal) {
     const file = new Blob(chunks).slice(offset, offset + end - start + 1);
     return inflate(new Response(file));
   }
-  const response = await fetch('v6.12/source.pack', {headers:{Range:'bytes=' + slice}, signal});
+  const response = await fetch(pack, {headers:{Range:'bytes=' + slice}, signal});
   if (response.status !== 206 || !response.headers.get('Content-Range')?.startsWith('bytes ' + slice + '/')) {
     await response.body?.cancel();
     throw new Error('Server must support byte ranges');
@@ -68,6 +73,58 @@ async function sourceBytes(slice, signal) {
 function upload(bytes) {
   const ptr = wasm.buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
+}
+// Shards of the history pack fetched recently, so that going back to a file
+// or repeating a lookup needs no request.
+const shards = new Map();
+// A fetch is not cancelled when the person moves on: it is small, and the next
+// visit to the same directory then finds it here.
+async function historyBytes(version, slice) {
+  const key = version + ':' + slice;
+  let bytes = shards.get(key);
+  if (!bytes) bytes = await packBytes(`${version}/history.pack`, `${version}/history`, slice);
+  shards.delete(key);
+  shards.set(key, bytes);
+  if (shards.size > 24) shards.delete(shards.keys().next().value);
+  return bytes;
+}
+// Resolves to whether `version` has a history index. A release without one
+// answers 404; any other failure rejects and is tried again next time.
+const roots = new Map();
+function historyRoot(version) {
+  if (!roots.has(version)) {
+    roots.set(version, (async () => {
+      const response = await fetch(`${version}/history.z`);
+      if (response.status === 404) return false;
+      upload(await inflate(response));
+      if (run(20, version) !== 'ready') throw new Error('Invalid history index');
+      return true;
+    })().catch(error => { roots.delete(version); throw error; }));
+  }
+  return roots.get(version);
+}
+// Fills the Mailing list panel of the selection `hash` once its commits arrive.
+async function showMail(hash, version, signal) {
+  try {
+    if (!await historyRoot(version) || signal.aborted) return;
+    const slice = run(21, hash);
+    if (slice) {
+      $('#mails').outerHTML = run(23, hash);
+      const bytes = await historyBytes(version, slice);
+      if (signal.aborted) return;
+      upload(bytes);
+      if (run(22, hash) !== 'ready') throw new Error('Invalid history data');
+    }
+    $('#mails').outerHTML = run(23, hash);
+  } catch (error) {
+    if (signal.aborted || !$('#mails')) return;
+    const status = $('#mails .status') || $('#mails summary').insertAdjacentElement('afterend', document.createElement('p'));
+    status.className = 'status';
+    status.removeAttribute('aria-busy');
+    status.setAttribute('role', 'alert');
+    status.textContent = 'Could not load the commits for this file.';
+    console.error(error);
+  }
 }
 function expand(folder) {
   const container = folder.lastElementChild;
@@ -157,6 +214,7 @@ async function draw() {
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
+  showMail(canonical, version, signal);
   const code = $('#code');
   if (slice !== 'ready') {
     code.setAttribute('aria-busy', 'true');
@@ -214,12 +272,47 @@ function complete(lines, signal) {
     });
   }));
 }
+let lookups = 0, pause;
 function search() {
   saved.hidden = true;
   results.innerHTML = run(1, query.value);
   results.hidden = false;
   results.scrollTop = index = 0;
   results.querySelector('a')?.classList.add('chosen');
+  // Wait for a pause in typing: every prefix of a Message-ID is one too.
+  const turn = ++lookups, text = query.value;
+  clearTimeout(pause);
+  pause = setTimeout(() => lookup(text, turn), 150);
+}
+// A commit ID, Message-ID or lore URL in the search box: show the commits
+// and the files they changed above the ordinary matches.
+async function lookup(text, turn) {
+  const version = $('#source')?.dataset.version;
+  if (!version) return;
+  const note = document.createElement('h3');
+  try {
+    let step = run(24, text);
+    if (!step) return;
+    note.textContent = 'Looking up commits…';
+    results.prepend(note);
+    while (step !== 'html') {
+      const bytes = await historyBytes(version, step);
+      if (turn !== lookups) return;
+      upload(bytes);
+      step = run(25);
+      if (!step) throw new Error('Invalid history data');
+    }
+    note.remove();
+    results.querySelector('.chosen')?.classList.remove('chosen');
+    results.insertAdjacentHTML('afterbegin', run(26));
+    results.scrollTop = index = 0;
+    results.querySelector('a')?.classList.add('chosen');
+  } catch (error) {
+    if (turn !== lookups) return;
+    note.textContent = 'Could not load the commit index.';
+    note.setAttribute('role', 'alert');
+    console.error(error);
+  }
 }
 query.onfocus = query.oninput = search;
 document.addEventListener('keydown', e => {

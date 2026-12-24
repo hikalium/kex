@@ -4,10 +4,12 @@ import {pipeline} from 'node:stream/promises';
 
 const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
   ['/scene.svg', 'image/svg+xml'], ['/app.js', 'text/javascript'], ['/kex.wasm', 'application/wasm'],
-  ['/v6.12/index.z', 'application/octet-stream']]);
+  ['/v6.12/index.z', 'application/octet-stream'], ['/v6.12/history.z', 'application/octet-stream'],
+  ['/v6.6/history.z', 'application/octet-stream']]);
+const packs = new Set(['/v6.12/source.pack', '/v6.12/history.pack', '/v6.6/history.pack']);
 
-async function serveSlice(req, res) {
-  const file = await open('target/site/v6.12/source.pack');
+async function serveSlice(path, req, res) {
+  const file = await open(`target/site${path}`);
   try {
     const {size} = await file.stat();
     const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range || '');
@@ -27,12 +29,12 @@ export const server = createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   res.setHeader('Cache-Control', 'no-store');
   try {
-    if (path === '/v6.12/source.pack') return await serveSlice(req, res);
+    if (packs.has(path)) return await serveSlice(path, req, res);
     if (!files.has(path)) return res.writeHead(404).end();
     const body = await readFile(`target/site${path === '/' ? '/index.html' : path}`);
     res.writeHead(200, {'Content-Type': files.get(path)}).end(body);
-  } catch {
-    if (!res.headersSent) res.writeHead(500).end();
+  } catch (error) {
+    if (!res.headersSent) res.writeHead(error.code === 'ENOENT' ? 404 : 500).end();
     else res.destroy();
   }
 });

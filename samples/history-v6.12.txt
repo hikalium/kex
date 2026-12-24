@@ -1,0 +1,15 @@
+C fd03c5b8585562d60f8b597b4332d28f48abfe7d 1723587953 Peter Zijlstra	sched: Rework pick_next_task()
+L 20240813224016.051225657@infradead.org
+T M kernel/sched/core.c
+T M kernel/sched/deadline.c
+T M kernel/sched/fair.c
+T M kernel/sched/idle.c
+T M kernel/sched/rt.c
+T M kernel/sched/sched.h
+T M kernel/sched/stop_task.c
+C 3dcac251b066b60dba6d44c97d76faeb00bf19c5 1723195360 Peter Zijlstra	sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()
+L 20240809092240.6921-1-kprateek.nayak@amd.com
+T M kernel/sched/core.c
+C de1474b46d889ee0367f6e71d9adfeb0711e4a8d 1694190170 Thomas Gleixner	sched: Extract __schedule_loop()
+L 20230908162254.999499-4-bigeasy@linutronix.de
+T M kernel/sched/core.c

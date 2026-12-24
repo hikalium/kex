@@ -12,7 +12,16 @@ for (const asset of ['app.js', 'style.css', 'scene.svg', 'kex.wasm', 'v6.12/inde
 const html = await readFile(`${from}/index.html`, 'utf8');
 await writeFile(`${to}/index.html`, html.replace('<html ', `<html data-chunk-size="${chunkSize}" `));
 
-const pack = await readFile(`${from}/v6.12/source.pack`);
-for (let pos = 0; pos < pack.length; pos += chunkSize) {
-  await writeFile(`${to}/v6.12/${pos / chunkSize}.bin`, pack.subarray(pos, pos + chunkSize));
+async function split(source, dir) {
+  const pack = await readFile(source);
+  await mkdir(dir, {recursive:true});
+  for (let pos = 0; pos < pack.length; pos += chunkSize) {
+    await writeFile(`${dir}/${pos / chunkSize}.bin`, pack.subarray(pos, pos + chunkSize));
+  }
+}
+await split(`${from}/v6.12/source.pack`, `${to}/v6.12`);
+for (const version of ['v6.12', 'v6.6']) {
+  await mkdir(`${to}/${version}`, {recursive:true});
+  await copyFile(`${from}/${version}/history.z`, `${to}/${version}/history.z`);
+  await split(`${from}/${version}/history.pack`, `${to}/${version}/history`);
 }

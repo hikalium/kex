@@ -24,8 +24,13 @@ kex-history-build - index commits, mail links and commit relations
 Usage: kex-history-build --repo <git dir> --rev <commit> --out <dir>
                          [--base <commit>] [--upstream <commit>]
                          [--per-path <n>]
+       kex-history-build --commits <file> --rev <commit ID> --out <dir>
 
 Writes <dir>/history.z and <dir>/history.pack for the history of --rev.
+
+--commits   read commits from a text file in the shard format (C, relation
+            and T lines, newest first) instead of from Git; --rev is then
+            the 40-digit commit ID the index is published for
 
 --base      leave out commits reachable from this commit
 --upstream  a mainline commit; backports copy the Link: of the mainline
@@ -34,7 +39,9 @@ Writes <dir>/history.z and <dir>/history.pack for the history of --rev.
 ";
 
 struct Args {
+    /// A Git directory, or with `commits` a text file of commits.
     repo: PathBuf,
+    commits: bool,
     rev: String,
     out: PathBuf,
     base: Option<String>,
@@ -43,7 +50,7 @@ struct Args {
 }
 
 fn args() -> Result<Args, String> {
-    let mut found: [Option<String>; 6] = Default::default();
+    let mut found: [Option<String>; 7] = Default::default();
     let names = [
         "--repo",
         "--rev",
@@ -51,6 +58,7 @@ fn args() -> Result<Args, String> {
         "--base",
         "--upstream",
         "--per-path",
+        "--commits",
     ];
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
@@ -64,7 +72,12 @@ fn args() -> Result<Args, String> {
                 .ok_or_else(|| format!("{word} needs a value"))?,
         );
     }
-    let [repo, rev, out, base, upstream, per_path] = found;
+    let [repo, rev, out, base, upstream, per_path, commits] = found;
+    if commits.is_some() && (repo.is_some() || base.is_some() || upstream.is_some()) {
+        return Err("--commits cannot be combined with --repo, --base or --upstream".into());
+    }
+    let from_file = commits.is_some();
+    let repo = commits.or(repo);
     let need =
         |value: Option<String>, name: &str| value.ok_or_else(|| format!("{name} is required"));
     let per_path = match per_path {
@@ -77,6 +90,7 @@ fn args() -> Result<Args, String> {
     };
     Ok(Args {
         repo: need(repo, "--repo")?.into(),
+        commits: from_file,
         rev: need(rev, "--rev")?,
         out: need(out, "--out")?.into(),
         base,
@@ -436,7 +450,35 @@ fn publish(
     Ok((root_packed.len(), pack.len()))
 }
 
+/// Builds an index from commits written in the shard format. Every path
+/// they change gets a log.
+fn run_from_file(a: &Args) -> io::Result<()> {
+    let text = fs::read_to_string(&a.repo)?;
+    let shard = Shard::parse(&text)
+        .filter(|s| s.paths.is_empty() && s.aliases.is_empty())
+        .ok_or_else(|| other(format!("{}: not a list of commits", a.repo.display())))?;
+    if !full_id(&a.rev) {
+        return Err(other("--rev must be a 40-digit commit ID with --commits"));
+    }
+    let options = Options {
+        per_path: a.per_path,
+        ..Options::default()
+    };
+    let built = build::build(shard.commits, &|_| true, options).map_err(other_from)?;
+    let (root_len, pack_len) = publish(&a.out, &a.rev, None, a.per_path, &built)?;
+    println!(
+        "{} commits, {} Message-IDs: history.z ({root_len} bytes) and history.pack ({pack_len} bytes) in {}",
+        built.commits,
+        built.mails,
+        a.out.display()
+    );
+    Ok(())
+}
+
 fn run(a: &Args) -> io::Result<()> {
+    if a.commits {
+        return run_from_file(a);
+    }
     let start = Instant::now();
     let mut shallow = git(&a.repo);
     shallow.args(["rev-parse", "--is-shallow-repository"]);

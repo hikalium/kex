@@ -52,7 +52,7 @@ async function serve(root) {
   const server = createServer(async (req, res) => {
     const path = req.url.split('?')[0].slice('/kex/'.length) || 'index.html';
     try {
-      if (!req.url.startsWith('/kex/') || !/^[\w.]+(\/[\w.]+)?$/.test(path)) throw new Error('not found');
+      if (!req.url.startsWith('/kex/') || !/^[\w.]+(\/[\w.]+){0,2}$/.test(path)) throw new Error('not found');
       const {type, raw, packed} = await load(path);
       const zip = packed && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
       res.writeHead(200, {'Content-Type':type || 'application/octet-stream', 'Cache-Control':'max-age=600',

@@ -1,0 +1,520 @@
+//! The history index in the browser: the Mailing list panel, and looking up
+//! a commit or a mail from the search box.
+//!
+//! JavaScript fetches bytes; everything here decides which bytes are needed
+//! and turns them into HTML.
+
+use crate::catalog::encode;
+use crate::render::{bookmark, escape, icon};
+use crate::source::{Location, Tree};
+use kex_history::index::{Commit, PathLog, Root, Shard, Span, find_mail, hex};
+use kex_history::{iso_date, lore};
+use std::fmt::Write;
+
+/// Commits shown before the rest are folded away.
+const SHOWN: usize = 20;
+/// Shortest commit ID the search box looks up. Shorter hex words are far
+/// more often numbers or identifiers.
+const MIN_QUERY_ID: usize = 12;
+
+fn text(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok()
+}
+
+fn slice(span: Span) -> String {
+    format!("{}-{}", span.offset, span.offset + span.packed - 1)
+}
+
+/// The history index of one release, as far as it has been fetched.
+#[derive(Default)]
+pub struct History {
+    root: Option<Root>,
+    /// The path shard fetched last, with its offset in the pack.
+    shard: Option<(usize, Shard)>,
+}
+
+/// What the Mailing list panel can show for a file.
+pub enum View<'a> {
+    /// The release has no history index, or it has not arrived yet.
+    Unindexed,
+    /// The index has a shard for the file that has not been fetched.
+    Loading,
+    /// No indexed commit changed the file.
+    Empty,
+    Log(&'a Shard, &'a PathLog),
+}
+
+impl History {
+    /// Installs the root. `sha` is the commit the release is published at.
+    pub fn install(&mut self, sha: &str, bytes: Vec<u8>) -> bool {
+        let root = text(bytes).and_then(|t| Root::parse(&t));
+        self.root = root.filter(|r| r.commit == sha);
+        self.shard = None;
+        self.root.is_some()
+    }
+
+    /// The byte range of the pack to fetch before `path` can be shown, or
+    /// an empty string when nothing is missing.
+    pub fn need(&self, path: &str) -> String {
+        let span = self.root.as_ref().and_then(|r| r.path_shard(path));
+        match (span, &self.shard) {
+            (Some(span), Some((offset, _))) if span.offset == *offset => String::new(),
+            (Some(span), _) => slice(span),
+            (None, _) => String::new(),
+        }
+    }
+
+    /// Takes the bytes [`History::need`] asked for.
+    pub fn feed(&mut self, path: &str, bytes: Vec<u8>) -> bool {
+        let span = self.root.as_ref().and_then(|r| r.path_shard(path));
+        let shard = text(bytes)
+            .filter(|t| span.is_some_and(|s| s.size == t.len()))
+            .and_then(|t| Shard::parse(&t));
+        match (span, shard) {
+            (Some(span), Some(shard)) => {
+                self.shard = Some((span.offset, shard));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn view(&self, path: &str) -> View<'_> {
+        let Some(root) = &self.root else {
+            return View::Unindexed;
+        };
+        let Some(span) = root.path_shard(path) else {
+            return View::Empty;
+        };
+        match &self.shard {
+            Some((offset, shard)) if *offset == span.offset => shard
+                .path(path)
+                .map_or(View::Empty, |log| View::Log(shard, log)),
+            _ => View::Loading,
+        }
+    }
+}
+
+fn commit_url(id: &str) -> String {
+    format!("https://github.com/torvalds/linux/commit/{id}")
+}
+
+/// A lore search for `words`, as a URL that is safe in a quoted attribute.
+fn search_url(words: &str) -> String {
+    format!("https://lore.kernel.org/all/?q={}", lore::escape(words))
+}
+
+fn entry(html: &mut String, c: &Commit) {
+    let subject = escape(&c.subject);
+    let mails = c.mails();
+    let (href, title) = match mails.first() {
+        Some(id) => (lore::url(id), "Mail linked from the commit"),
+        None => (
+            search_url(&c.subject),
+            "No Link: in the commit; search lore for the subject",
+        ),
+    };
+    let mark = if mails.is_empty() {
+        "searchIcon"
+    } else {
+        "external"
+    };
+    write!(
+        html,
+        "<article><a target='_blank' rel='noreferrer' title='{title}' href='{href}'>{subject}{}</a>",
+        icon(mark)
+    )
+    .unwrap();
+    for (n, id) in mails.iter().enumerate().skip(1) {
+        write!(
+            html,
+            "<a class='meta' target='_blank' rel='noreferrer' href='{}'>Mail {}</a>",
+            lore::url(id),
+            n + 1
+        )
+        .unwrap();
+    }
+    write!(
+        html,
+        "<a class='meta' target='_blank' rel='noreferrer' href='{}' title='Commit author and date · {}'>Commit: {} · {}</a></article>",
+        commit_url(&c.id),
+        c.id,
+        escape(&c.author),
+        iso_date(c.time)
+    )
+    .unwrap();
+}
+
+/// The Mailing list panel for the file at `loc`.
+pub fn section(t: &Tree, loc: Location, view: &View) -> String {
+    let count = match view {
+        View::Log(_, log) => format!("<span class='count'>{}</span>", log.total),
+        View::Empty => "<span class='count'>0</span>".into(),
+        _ => String::new(),
+    };
+    let mut html = format!(
+        "<details open id='mails'><summary title='Commits that changed this file, and the mails they link to'>{}Mailing list {count}{}</summary>",
+        icon("mail"),
+        icon("right")
+    );
+    match view {
+        View::Unindexed => {}
+        View::Loading => html.push_str("<p class='status' aria-busy='true'>Loading commits…</p>"),
+        View::Empty => html.push_str("<p class='status'>No indexed commit changed this file.</p>"),
+        View::Log(shard, log) => {
+            for (n, &at) in log.commits.iter().enumerate() {
+                if n == SHOWN {
+                    write!(
+                        html,
+                        "<details class='more'><summary>{} more commits</summary>",
+                        log.commits.len() - SHOWN
+                    )
+                    .unwrap();
+                }
+                entry(&mut html, &shard.commits[at]);
+            }
+            if log.commits.len() > SHOWN {
+                html.push_str("</details>");
+            }
+            if log.total > log.commits.len() {
+                write!(
+                    html,
+                    "<p class='status'>{} older commits are not listed.</p>",
+                    log.total - log.commits.len()
+                )
+                .unwrap();
+            }
+        }
+    }
+    let query = encode(t.nearest(loc).unwrap_or(loc.path)).replace('/', "%2F");
+    write!(html,"<a class='lore' href='https://lore.kernel.org/all/?q={query}' target='_blank' rel='noreferrer'>Search lore.kernel.org {}</a></details>",icon("external")).unwrap();
+    html
+}
+
+/// A commit or mail lookup started from the search box.
+pub struct Lookup {
+    /// What the person asked for, for the heading.
+    label: String,
+    /// The Message-ID, while its mail shard is still to be read.
+    mail: Option<String>,
+    /// Commit IDs or prefixes still to be read.
+    want: Vec<String>,
+    /// Whether a prefix that matches no commit may still name a backport.
+    backports: bool,
+    found: Vec<Commit>,
+}
+
+/// What a lookup needs next.
+pub enum Step {
+    /// These bytes of the pack.
+    Fetch(Span),
+    Done,
+}
+
+impl History {
+    /// Starts a lookup when `query` is a Message-ID, an archive URL or a
+    /// commit ID, and the release has an index.
+    pub fn lookup(&self, query: &str) -> Option<Lookup> {
+        self.root.as_ref()?;
+        let query = query.trim();
+        let lower = query.to_ascii_lowercase();
+        let is_commit = (MIN_QUERY_ID..=40).contains(&lower.len()) && hex(&lower);
+        let mail = if is_commit {
+            None
+        } else {
+            Some(lore::from_input(query)?)
+        };
+        Some(Lookup {
+            label: mail.clone().unwrap_or_else(|| lower.clone()),
+            want: if is_commit { vec![lower] } else { Vec::new() },
+            backports: is_commit,
+            mail,
+            found: Vec::new(),
+        })
+    }
+
+    pub fn step(&self, lookup: &mut Lookup) -> Step {
+        let Some(root) = &self.root else {
+            return Step::Done;
+        };
+        if let Some(id) = &lookup.mail {
+            return root.mail_shard(id).map_or(Step::Done, Step::Fetch);
+        }
+        while let Some(id) = lookup.want.first() {
+            if let Some(span) = root.commit_shard(id) {
+                return Step::Fetch(span);
+            }
+            lookup.want.remove(0);
+        }
+        Step::Done
+    }
+
+    /// Takes the bytes the last [`Step::Fetch`] asked for. Returns `false`
+    /// when they are not the shard that was asked for.
+    pub fn advance(&self, lookup: &mut Lookup, bytes: Vec<u8>) -> bool {
+        let (Some(root), Some(text)) = (&self.root, text(bytes)) else {
+            return false;
+        };
+        if let Some(id) = lookup.mail.take() {
+            let Some(commits) = find_mail(&text, &id) else {
+                return false;
+            };
+            lookup.want = commits.into_iter().map(String::from).collect();
+            return true;
+        }
+        let Some(span) = lookup.want.first().and_then(|id| root.commit_shard(id)) else {
+            return false;
+        };
+        let Some(shard) = Shard::parse(&text).filter(|_| text.len() == span.size) else {
+            return false;
+        };
+        let (here, later): (Vec<String>, Vec<String>) = std::mem::take(&mut lookup.want)
+            .into_iter()
+            .partition(|id| root.commit_shard(id) == Some(span));
+        lookup.want = later;
+        for id in here {
+            let commits = shard.commits_with_prefix(&id);
+            if commits.is_empty() && lookup.backports {
+                for (_, backport) in shard.backports_of(&id) {
+                    lookup.want.push(backport.to_string());
+                }
+            }
+            lookup.found.extend(commits.into_iter().cloned());
+        }
+        lookup.backports = false;
+        true
+    }
+}
+
+/// The byte range a step asks for, `html` when the lookup is finished.
+pub fn step_text(step: Step) -> String {
+    match step {
+        Step::Fetch(span) => slice(span),
+        Step::Done => "html".into(),
+    }
+}
+
+/// Search results for a finished lookup: each commit, its mails, and the
+/// files it changed that the release still has.
+pub fn results(t: &Tree, lookup: &Lookup) -> String {
+    let label = escape(&lookup.label);
+    let what = if lookup.label.contains('@') {
+        "mail"
+    } else {
+        "commit"
+    };
+    if lookup.found.is_empty() {
+        return format!(
+            "<h3>No indexed commit for {what} {label} · {}</h3>",
+            t.version
+        );
+    }
+    let mut html = format!(
+        "<h3>{} commits for {what} {label} · {}</h3>",
+        lookup.found.len(),
+        t.version
+    );
+    for c in &lookup.found {
+        write!(
+            html,
+            "<a target='_blank' rel='noreferrer' href='{}'>{}<span>{}<small>{} · {} · {}</small></span></a>",
+            commit_url(&c.id),
+            icon("commit"),
+            escape(&c.subject),
+            &c.id[..12],
+            escape(&c.author),
+            iso_date(c.time)
+        )
+        .unwrap();
+        for id in c.mails() {
+            write!(
+                html,
+                "<a target='_blank' rel='noreferrer' href='{}'>{}<span>{}<small>lore.kernel.org</small></span></a>",
+                lore::url(id),
+                icon("mail"),
+                escape(id)
+            )
+            .unwrap();
+        }
+        let mut missing = c.more_paths;
+        for touch in &c.paths {
+            let known = match &t.catalog {
+                Some(index) => index.files.get(touch.path.as_str()).map(|e| e.path),
+                None => t.parts.iter().map(|p| p.path).find(|p| *p == touch.path),
+            };
+            match known {
+                Some(path) => html.push_str(&bookmark(t, t.open(path))),
+                None => missing += 1,
+            }
+        }
+        if missing > 0 {
+            write!(
+                html,
+                "<p>{missing} changed paths are not in {}.</p>",
+                t.version
+            )
+            .unwrap();
+        }
+    }
+    html
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kex_history::build::{Options, build};
+    use kex_history::index::{Kind, Ref, Touch};
+
+    const SHA: &str = "id";
+
+    fn id(n: u8) -> String {
+        format!("{n:02x}").repeat(20)
+    }
+
+    fn commit(n: u8, mails: &[&str], paths: &[&str]) -> Commit {
+        Commit {
+            id: id(n),
+            time: 1_694_190_170,
+            author: "A <b>".into(),
+            subject: format!("subject {n} <&>"),
+            refs: mails
+                .iter()
+                .map(|m| Ref {
+                    kind: Kind::Link,
+                    target: m.to_string(),
+                })
+                .collect(),
+            paths: paths
+                .iter()
+                .map(|p| Touch {
+                    status: 'M',
+                    path: p.to_string(),
+                })
+                .collect(),
+            more_paths: 0,
+        }
+    }
+
+    /// An uncompressed index: the pack is the shard texts end to end.
+    fn index(commits: Vec<Commit>) -> (Vec<u8>, String) {
+        let release = "ab".repeat(20);
+        let built = build(commits, &|_| true, Options::default()).unwrap();
+        let lens: Vec<usize> = built.texts().iter().map(|t| t.len()).collect();
+        let root = built.root(&release, None, 200, &lens).unwrap();
+        (root.write().unwrap().into_bytes(), built.texts().concat())
+    }
+
+    fn fetch(pack: &str, range: &str) -> Vec<u8> {
+        let (a, b) = range.split_once('-').unwrap();
+        pack.as_bytes()[a.parse().unwrap()..=b.parse().unwrap()].to_vec()
+    }
+
+    fn tree() -> Tree {
+        Tree::parse("vX", SHA, "@@ a.c 1 foo:1\nvoid foo() {}\n")
+    }
+
+    #[test]
+    fn the_panel_follows_the_index_as_it_arrives() {
+        let t = tree();
+        let loc = t.open("a.c");
+        let commits: Vec<Commit> = (0..30)
+            .rev()
+            .map(|n| {
+                commit(
+                    n,
+                    if n % 2 == 0 { &["m'1@x", "m2@x"] } else { &[] },
+                    &["a.c"],
+                )
+            })
+            .collect();
+        let (root, pack) = index(commits);
+        let mut h = History::default();
+        assert!(matches!(h.view("a.c"), View::Unindexed));
+        let bare = section(&t, loc, &h.view("a.c"));
+        assert!(bare.contains("Search lore.kernel.org") && !bare.contains("count"));
+        assert_eq!(h.need("a.c"), "");
+
+        assert!(!h.install("wrong", root.clone()));
+        assert!(h.install(&"ab".repeat(20), root));
+        assert!(matches!(h.view("a.c"), View::Loading));
+        assert!(section(&t, loc, &h.view("a.c")).contains("aria-busy"));
+        assert!(matches!(h.view("0"), View::Empty));
+        let range = h.need("a.c");
+        assert!(!h.feed("a.c", b"C broken".to_vec()));
+        assert!(h.feed("a.c", fetch(&pack, &range)));
+        assert_eq!(h.need("a.c"), "");
+        assert!(matches!(h.view("zzz"), View::Empty));
+
+        let html = section(&t, loc, &h.view("a.c"));
+        assert!(html.contains("<span class='count'>30</span>"));
+        assert_eq!(html.matches("<article>").count(), 30);
+        assert!(html.contains("<details class='more'><summary>10 more commits</summary>"));
+        // Linked mails open on lore; commits without one search for the subject.
+        assert!(
+            html.contains("href='https://lore.kernel.org/all/m%271@x/'>subject 28 &lt;&amp;&gt;")
+        );
+        assert!(html.contains("href='https://lore.kernel.org/all/m2@x/'>Mail 2</a>"));
+        assert!(html.contains("href='https://lore.kernel.org/all/?q=subject%2029%20%3C%26%3E'"));
+        assert!(html.contains("Commit: A &lt;b&gt; · 2023-09-08"));
+        assert!(!html.contains("<b>") && !html.contains("m'1"));
+    }
+
+    #[test]
+    fn lookups_walk_from_a_mail_or_an_id_to_commits_and_files() {
+        let t = tree();
+        let upstream = "f".repeat(40);
+        let mut backport = commit(3, &[], &["a.c"]);
+        backport.refs.push(Ref {
+            kind: Kind::BackportOf,
+            target: upstream.clone(),
+        });
+        let (root, pack) = index(vec![
+            backport,
+            commit(2, &["m@x"], &["a.c", "gone.c"]),
+            commit(1, &["m@x"], &["b.c"]),
+        ]);
+        let mut h = History::default();
+        assert!(h.lookup("m@x").is_none());
+        assert!(h.install(&"ab".repeat(20), root));
+        let run = |query: &str| {
+            let mut lookup = h.lookup(query)?;
+            let mut fetches = 0;
+            while let Step::Fetch(span) = h.step(&mut lookup) {
+                assert!(h.advance(&mut lookup, fetch(&pack, &slice(span))));
+                fetches += 1;
+                assert!(fetches < 10);
+            }
+            Some(results(&t, &lookup))
+        };
+        for query in ["m@x", " <m@x> ", "https://lore.kernel.org/r/m@x"] {
+            let html = run(query).unwrap();
+            assert!(
+                html.starts_with("<h3>2 commits for mail m@x · vX</h3>"),
+                "{html}"
+            );
+            assert!(html.contains("subject 1 &lt;&amp;&gt;") && html.contains("subject 2"));
+            assert_eq!(html.matches("href='#/linux/id/a.c:L1'").count(), 1);
+            assert_eq!(html.matches("changed paths are not in vX").count(), 2);
+        }
+        assert!(
+            run("none@x")
+                .unwrap()
+                .starts_with("<h3>No indexed commit for mail none@x")
+        );
+        let by_id = run(&id(2).to_uppercase()[..12]).unwrap();
+        assert!(by_id.starts_with("<h3>1 commits for commit 020202020202 · vX</h3>"));
+        assert!(by_id.contains("https://lore.kernel.org/all/m@x/"));
+        assert!(run(&upstream).unwrap().contains("subject 3"));
+        assert!(
+            run(&"e".repeat(40))
+                .unwrap()
+                .starts_with("<h3>No indexed commit for commit")
+        );
+        for plain in ["schedule", "deadbeef", "0202020", "a b@c", ""] {
+            assert!(run(plain).is_none(), "{plain}");
+        }
+        let mut lookup = h.lookup(&id(2)).unwrap();
+        assert!(matches!(h.step(&mut lookup), Step::Fetch(_)));
+        assert!(!h.advance(&mut lookup, b"C broken".to_vec()));
+    }
+}

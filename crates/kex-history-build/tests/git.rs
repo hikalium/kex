@@ -273,6 +273,37 @@ fn rejects_bad_arguments_and_unknown_commits() {
             "{args:?}: {text}"
         );
     }
+    // Commits can also come from a text file, as the bundled samples do.
+    let list = repo.dir.join("commits.txt");
+    let id = "ab".repeat(20);
+    std::fs::write(
+        &list,
+        format!("C {id} 7 A\tsubject\nL m@example.org\nT M a/b.c\n"),
+    )
+    .unwrap();
+    let from_file = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kex-history-build"))
+            .arg("--commits")
+            .arg(&list)
+            .arg("--out")
+            .arg(out.join("fixture"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(from_file(&["--rev", &id]).status.success());
+    let store = Directory(out.clone());
+    let h = History::open(&store, "fixture").unwrap();
+    assert_eq!(
+        h.log("a/b.c").unwrap().commits[0].mails(),
+        ["m@example.org"]
+    );
+    assert_eq!(h.mail("m@example.org").unwrap()[0].subject, "subject");
+    assert!(!from_file(&["--rev", "main"]).status.success());
+    assert!(!from_file(&["--rev", &id, "--base", &id]).status.success());
+    std::fs::write(&list, "P 1 0 a\n").unwrap();
+    assert!(!from_file(&["--rev", &id]).status.success());
+
     for args in [
         &[][..],
         &["--rev"],

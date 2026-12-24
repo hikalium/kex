@@ -12,7 +12,14 @@ target/site/data/releases: target/site/v6.12/index.z crates/kex-build/src/main.r
 	rm -rf target/site/data
 	cargo run --release --locked -p kex-build -- --git target/linux.git --out target/site/data v6.12=adc218676eef25575469234709c2d87185ca223a
 
-build: target/site/v6.12/index.z target/site/v6.12/source.pack target/site/data/releases
+# The bundled sample commits, unless `make history` already built the full index.
+target/site/v6.12/history.z: | samples/history-v6.12.txt
+	cargo run --release --locked -p kex-history-build -- --commits samples/history-v6.12.txt --rev adc218676eef25575469234709c2d87185ca223a --out target/site/v6.12
+
+target/site/v6.6/history.z: | samples/history-v6.6.txt
+	cargo run --release --locked -p kex-history-build -- --commits samples/history-v6.6.txt --rev ffc253263a1375a65fa6c9f62a893e9767fbebfa --out target/site/v6.6
+
+build: target/site/v6.12/index.z target/site/v6.12/source.pack target/site/data/releases target/site/v6.12/history.z target/site/v6.6/history.z
 	cargo build --lib --release --target wasm32-unknown-unknown
 	mkdir -p target/site
 	cp target/wasm32-unknown-unknown/release/kex.wasm web/index.html web/style.css web/scene.svg web/app.js target/site/

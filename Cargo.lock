@@ -47,6 +47,7 @@ name = "kex"
 version = "0.1.0"
 dependencies = [
  "kex-format",
+ "kex-history",
  "miniz_oxide",
 ]
 

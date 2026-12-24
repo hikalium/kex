@@ -1,5 +1,6 @@
 mod catalog;
 use catalog::{Catalog, Document, SHA};
+mod mail;
 mod render;
 mod source;
 use source::{Location, Tree};
@@ -7,6 +8,9 @@ use std::cell::RefCell;
 
 struct Explorer {
     trees: [Tree; 2],
+    /// The history index of each tree, as far as it has been fetched.
+    histories: [mail::History; 2],
+    lookup: Option<mail::Lookup>,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -16,6 +20,8 @@ struct Explorer {
 impl Explorer {
     fn new() -> Self {
         Self {
+            histories: Default::default(),
+            lookup: None,
             document: None,
             buffer: Vec::new(),
             trees: [
@@ -80,25 +86,70 @@ impl Explorer {
             }
             return String::new();
         }
+        if action == 20 {
+            // Install the history root in the buffer for the version in the input.
+            let bytes = std::mem::take(&mut self.buffer);
+            let at = self.trees.iter().position(|t| t.version == input);
+            let ok = at.is_some_and(|at| self.histories[at].install(self.trees[at].sha, bytes));
+            return if ok { "ready".into() } else { String::new() };
+        }
+        if (21..=23).contains(&action) {
+            // The Mailing list panel of the selection in the input: 21 says
+            // which bytes of the history pack it still needs, 22 takes
+            // them, 23 renders the panel.
+            let Some(loc) = self.resolve(&input) else {
+                return String::new();
+            };
+            let at = self.trees.iter().position(|t| t.sha == loc.sha).unwrap();
+            let history = &mut self.histories[at];
+            return match action {
+                21 => history.need(loc.path),
+                22 if history.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
+                23 => mail::section(&self.trees[at], loc, &history.view(loc.path)),
+                _ => String::new(),
+            };
+        }
         if matches!(action, 0 | 9 | 10) {
             self.current = self.resolve(&input);
         }
         let Some(loc) = self.current else {
             return String::new();
         };
-        let tree = self.trees.iter().find(|t| t.sha == loc.sha).unwrap();
+        let at = self.trees.iter().position(|t| t.sha == loc.sha).unwrap();
+        let tree = &self.trees[at];
+        if (24..=26).contains(&action) {
+            // A commit or mail typed into the search box: 24 starts the
+            // lookup, 25 takes the bytes it asked for, 26 renders the result.
+            // 24 and 25 answer with a byte range of the history pack, with
+            // `html` when the result is ready, or with nothing.
+            let history = &self.histories[at];
+            if action == 24 {
+                self.lookup = history.lookup(&input);
+            }
+            let Some(lookup) = &mut self.lookup else {
+                return String::new();
+            };
+            if action == 26 {
+                return mail::results(tree, lookup);
+            }
+            if action == 25 && !history.advance(lookup, std::mem::take(&mut self.buffer)) {
+                self.lookup = None;
+                return String::new();
+            }
+            return mail::step_text(history.step(lookup));
+        }
         let doc = self
             .document
             .as_ref()
             .filter(|d| tree.catalog.is_some() && d.path == loc.path);
         match action {
-            0 => render::workspace(tree, loc, doc),
+            0 => render::workspace_with(tree, loc, doc, &self.histories[at].view(loc.path)),
             7 if doc.is_some() => render::code(tree, loc, doc),
             8 => doc
                 .map(|doc| render::rest(tree, loc, doc))
                 .unwrap_or_default(),
-            9 => render::shell(tree, loc),
-            10 => render::panels(tree, loc, doc),
+            9 => render::shell(tree, loc, &self.histories[at].view(loc.path)),
+            10 => render::panels(tree, loc, doc, &self.histories[at].view(loc.path)),
             6 => render::directory(tree, loc.path, &input),
             1 => render::search(tree, input.trim(), doc),
             2 => self
