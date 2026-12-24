@@ -7,6 +7,7 @@ pub mod address;
 /// The decisions proved in Lean, shared with `crates/kex-core`.
 #[path = "../../kex-core/src/lib.rs"]
 pub mod checked;
+pub mod defs;
 pub mod index;
 pub mod site;
 pub mod text;

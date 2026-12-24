@@ -9,6 +9,7 @@
 pub mod history;
 
 use kex_format::checked;
+use kex_format::defs;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;
 use std::fmt;
@@ -191,6 +192,7 @@ impl<'s> Site<'s> {
             name: row.name.clone(),
             commit: row.commit.clone(),
             dirs,
+            extra: row.extra.clone(),
         })
     }
 }
@@ -202,6 +204,23 @@ pub struct Release<'s> {
     pub name: String,
     commit: String,
     dirs: String,
+    /// Further objects of the commit by tag, such as the definition table.
+    extra: Vec<(String, Location)>,
+}
+
+/// One definition candidate of a name (see [`Release::definitions`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub name: String,
+    /// One of [`defs::KINDS`].
+    pub kind: &'static str,
+    /// Path from the root of the tree.
+    pub path: String,
+    /// Line of the name, counted from 1.
+    pub line: u64,
+    /// The `#if` condition of the line as a C preprocessor expression;
+    /// empty when the line is unconditional.
+    pub condition: String,
 }
 
 impl Release<'_> {
@@ -279,6 +298,45 @@ impl Release<'_> {
             return Err(Error::NotFound(format!("{}:{dir}", self.name)));
         }
         Ok(files)
+    }
+
+    /// The location of a further object of the commit, such as an index,
+    /// by its tag in the release list.
+    pub fn object(&self, tag: &str) -> Option<Location> {
+        self.extra.iter().find(|(t, _)| t == tag).map(|(_, at)| *at)
+    }
+
+    /// Every definition candidate of `name`, sorted by path and line. The
+    /// result is empty when nothing defines the name; the error is
+    /// [`Error::NotFound`] when the commit has no definition index at all.
+    /// Reads the definition table and one bucket.
+    pub fn definitions(&self, name: &str) -> Result<Vec<Definition>> {
+        let at = self
+            .object(defs::TAG)
+            .ok_or_else(|| Error::NotFound(format!("definition index of {}", self.name)))?;
+        let what = format!("{}: definition table", self.name);
+        let table = self.site.text(at, &what)?;
+        let table =
+            defs::parse_table(&table).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+        let Some(at) = defs::bucket_of(&table, name) else {
+            return Ok(Vec::new());
+        };
+        let what = format!("{}: definitions near {name}", self.name);
+        let bucket = self.site.text(at, &what)?;
+        let rows =
+            defs::parse_bucket(&bucket).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+        let first = rows.partition_point(|def| def.name < name);
+        Ok(rows[first..]
+            .iter()
+            .take_while(|def| def.name == name)
+            .map(|def| Definition {
+                name: def.name.into(),
+                kind: def.kind,
+                path: def.path.into(),
+                line: def.line,
+                condition: def.condition.into(),
+            })
+            .collect())
     }
 
     /// The file's bytes exactly as Git stores them.
@@ -392,6 +450,56 @@ impl<S: Sink> Writer<S> {
             self.tail.drain(..chunk);
         }
         Ok(at)
+    }
+
+    /// Appends a definition index and returns the location of its table,
+    /// to be handed to [`Writer::release`] under the tag [`defs::TAG`].
+    /// `sorted` must be in the order of [`defs::Def`] without repeats.
+    pub fn definitions<'a>(
+        &mut self,
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Location> {
+        let mut table = String::new();
+        let mut bucket = String::new();
+        let mut first = "";
+        let mut before: Option<defs::Def> = None;
+        for def in sorted {
+            if before.is_some_and(|b| b >= def) {
+                return Err(Error::Data(format!(
+                    "definitions of {} are not sorted",
+                    def.name
+                )));
+            }
+            let new_name = before.is_none_or(|b| b.name != def.name);
+            if new_name && !bucket.is_empty() && defs::starts_bucket(def.name) {
+                let at = self.append(bucket.as_bytes())?;
+                table.push_str(&defs::format_table_row(first, at));
+                bucket.clear();
+                first = def.name;
+            }
+            bucket.push_str(&defs::format_def(&def));
+            if bucket.len() as u64 > checked::MAX_FILE {
+                return Err(Error::Data(format!(
+                    "too many definitions near {}",
+                    def.name
+                )));
+            }
+            before = Some(def);
+        }
+        if bucket.is_empty() {
+            return Err(Error::Data("a definition index needs a definition".into()));
+        }
+        if defs::parse_bucket(&bucket).is_none() {
+            return Err(Error::Data("definitions cannot be published".into()));
+        }
+        let at = self.append(bucket.as_bytes())?;
+        table.push_str(&defs::format_table_row(first, at));
+        if defs::parse_table(&table).is_none() {
+            return Err(Error::Data(
+                "the definition table cannot be published".into(),
+            ));
+        }
+        self.append(table.as_bytes())
     }
 
     /// Publishes a tree as the latest commit of `name`: writes its listings
@@ -590,6 +698,77 @@ mod tests {
                 ("v1", C, &V1[..2]),
             ],
         )
+    }
+
+    #[test]
+    fn finds_definitions_through_the_table_and_one_bucket() {
+        use kex_format::defs::Def;
+        // Enough names that the index has several buckets.
+        let names: Vec<String> = (0..5000).map(|n| format!("name_{n:04}")).collect();
+        let mut rows: Vec<Def> = names
+            .iter()
+            .map(|name| Def {
+                name,
+                path: "a/b.c",
+                line: 7,
+                kind: "function",
+                condition: "",
+            })
+            .collect();
+        rows.push(Def {
+            name: "name_0042",
+            path: "a/b.h",
+            line: 1,
+            kind: "macro",
+            condition: "defined(CONFIG_X)",
+        });
+        rows.sort();
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let table = writer.definitions(rows.iter().copied()).unwrap();
+        assert_eq!(
+            writer.definitions(rows.iter().rev().copied()),
+            Err(Error::Data(
+                "definitions of name_4998 are not sorted".into()
+            ))
+        );
+        assert!(writer.definitions([]).is_err());
+        let files = [Entry {
+            path: "a/b.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer.release("v1", A, &files, &[("defs", table)]).unwrap();
+        writer.release("v2", B, &files, &[]).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        let r = site.release("v1").unwrap();
+        let text = String::from_utf8(site.read(table, "table").unwrap()).unwrap();
+        assert!(text.lines().count() > 1, "{text}");
+        for name in ["name_0000", "name_2500", "name_4999"] {
+            let found = r.definitions(name).unwrap();
+            assert_eq!(found.len(), 1, "{name}");
+            assert_eq!((found[0].name.as_str(), found[0].line), (name, 7));
+        }
+        let found = r.definitions("name_0042").unwrap();
+        let rows: Vec<_> = found
+            .iter()
+            .map(|d| (d.path.as_str(), d.line, d.kind, d.condition.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a/b.c", 7, "function", ""),
+                ("a/b.h", 1, "macro", "defined(CONFIG_X)")
+            ]
+        );
+        for missing in ["name_", "name_00420", "a", "zzz", ""] {
+            assert_eq!(r.definitions(missing), Ok(Vec::new()), "{missing}");
+        }
+        assert_eq!(
+            site.release("v2").unwrap().definitions("name_0042"),
+            Err(Error::NotFound("definition index of v2".into()))
+        );
     }
 
     #[test]
