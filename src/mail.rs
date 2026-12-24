@@ -31,6 +31,9 @@ pub struct History {
     root: Option<Root>,
     /// The path shard fetched last, with its offset in the pack.
     shard: Option<(usize, Shard)>,
+    /// Where the first shard is in the pack of the published data, when
+    /// the index is stored there and not in a pack of its own.
+    first: Option<u64>,
 }
 
 /// What the Mailing list panel can show for a file.
@@ -50,7 +53,28 @@ impl History {
         let root = text(bytes).and_then(|t| Root::parse(&t));
         self.root = root.filter(|r| r.commit == sha);
         self.shard = None;
+        self.first = None;
         self.root.is_some()
+    }
+
+    /// Installs a root that was read from the pack of the published data
+    /// at `offset`. Its shards lie right before it.
+    pub fn install_at(&mut self, sha: &str, bytes: Vec<u8>, offset: u64) -> bool {
+        if !self.install(sha, bytes) {
+            return false;
+        }
+        let len = self.root.as_ref().map_or(0, |r| r.pack_len() as u64);
+        self.first = offset.checked_sub(len);
+        if self.first.is_none() {
+            self.root = None;
+        }
+        self.root.is_some()
+    }
+
+    /// The offset in the pack of the published data that the byte ranges
+    /// of this index count from, when the index is stored there.
+    pub fn first(&self) -> Option<u64> {
+        self.first
     }
 
     /// The byte range of the pack to fetch before `path` can be shown, or

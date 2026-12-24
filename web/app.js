@@ -118,7 +118,8 @@ const shards = new Map();
 async function historyBytes(version, slice, index = 'history') {
   const key = version + ':' + index + ':' + slice;
   let bytes = shards.get(key);
-  if (!bytes) bytes = await packBytes(`${version}/${index}.pack`, `${version}/${index}`, slice);
+  // An index in the pack of the published data names its bytes as pieces.
+  if (!bytes) bytes = slice.startsWith('pack ') ? await object(slice.slice(5)) : await packBytes(`${version}/${index}.pack`, `${version}/${index}`, slice);
   shards.delete(key);
   shards.set(key, bytes);
   if (shards.size > 24) shards.delete(shards.keys().next().value);
@@ -131,6 +132,13 @@ function historyRoot(version, index = 'history', install = 20) {
   const key = version + ':' + index;
   if (!roots.has(key)) {
     roots.set(key, (async () => {
+      // The release list names the history index of a published commit.
+      const pieces = index === 'history' ? run(27, version) : '';
+      if (pieces) {
+        upload(await object(pieces));
+        if (run(28, version) !== 'ready') throw new Error(`Invalid ${index} index`);
+        return true;
+      }
       const response = await fetch(`${version}/${index}.z`);
       if (response.status === 404) return false;
       upload(await inflate(response));

@@ -162,3 +162,49 @@ test('all embedded samples open and rendered ids are unique', async () => {
     }
   }
 });
+
+test('Wasm reads the history index of a published commit from the data pack', async () => {
+  const size = Number((await readFile('target/site/data/releases', 'utf8')).split('\n')[0].split(' ')[2]);
+  // One object of the pack by its pieces, as the browser fetches and inflates it.
+  const object = async pieces => {
+    const parts = await Promise.all(pieces.split(',').map(async piece => {
+      const [n, skip, take] = piece.split(':').map(Number);
+      return (await readFile(`target/site/data/pack/${n}`)).subarray(skip, skip + take);
+    }));
+    return inflateSync(Buffer.concat(parts));
+  };
+  assert.ok(size > 0);
+  assert.equal(run(27, 'v6.12'), '');
+  upload(await readFile('target/site/data/releases'));
+  assert.equal(run(11), 'ok');
+  assert.equal(run(27, 'v6.6'), '');
+  const pieces = run(27, 'v6.12');
+  assert.match(pieces, /^\d+:\d+:\d+(,\d+:\d+:\d+)?$/);
+  upload(Buffer.from('not an index'));
+  assert.equal(run(28, 'v6.12'), '');
+  upload(await object(pieces));
+  assert.equal(run(28, 'v6.12'), 'ready');
+  // The listings above the file arrive first, as when the browser draws it.
+  for (;;) {
+    const answer = run(4, root);
+    if (!answer.startsWith('want\n')) break;
+    for (const row of answer.split('\n').slice(1)) {
+      const [wanted, token] = row.split('\t');
+      upload(await object(wanted));
+      assert.equal(run(12, token), 'ok');
+    }
+  }
+  const need = run(21, root);
+  assert.match(need, /^pack \d+:\d+:\d+/);
+  upload(await object(need.slice(5)));
+  assert.equal(run(22, root), 'ready');
+  assert.match(run(23, root), /20240813224016\.051225657@infradead\.org/);
+  let step = run(24, mail);
+  assert.match(step, /^pack /);
+  while (step !== 'html') {
+    upload(await object(step.slice(5)));
+    step = run(25);
+    assert.ok(step);
+  }
+  assert.match(run(26), /__schedule_loop/);
+});

@@ -41,6 +41,27 @@ impl Explorer {
             current: None,
         }
     }
+    /// A byte range of the history index of tree `at`, as the browser is
+    /// to fetch it: unchanged for an index with a pack of its own, and
+    /// `pack <pieces>` for an index in the pack of the published data.
+    fn place(&self, at: usize, slice: String) -> String {
+        let range = slice
+            .split_once('-')
+            .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)));
+        let first = self.histories[at].first();
+        match (first, &self.trees[at].catalog, range) {
+            (Some(first), Some(catalog), Some((start, end))) if end >= start => {
+                let at = kex_format::site::Location {
+                    offset: first + start,
+                    packed: end - start + 1,
+                    size: 0,
+                };
+                format!("pack {}", catalog.pieces(at))
+            }
+            _ => slice,
+        }
+    }
+
     fn resolve(&self, hash: &str) -> Option<Location> {
         if hash.is_empty() {
             return self.trees[0].definition("schedule");
@@ -158,6 +179,26 @@ impl Explorer {
             let ok = at.is_some_and(|at| self.histories[at].install(self.trees[at].sha, bytes));
             return if ok { "ready".into() } else { String::new() };
         }
+        if action == 27 || action == 28 {
+            // The history index in the pack of the published data, for the
+            // version in the input: 27 says which pieces hold its root, or
+            // nothing when the release list names no index; 28 installs
+            // the root in the buffer.
+            let bytes = std::mem::take(&mut self.buffer);
+            let Some(at) = self.trees.iter().position(|t| t.version == input) else {
+                return String::new();
+            };
+            let catalog = self.trees[at].catalog.as_ref();
+            let Some((catalog, root)) = catalog.and_then(|c| Some((c, c.object("history")?)))
+            else {
+                return String::new();
+            };
+            if action == 27 {
+                return catalog.pieces(root);
+            }
+            let ok = self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
+            return if ok { "ready".into() } else { String::new() };
+        }
         if (21..=23).contains(&action) {
             // The Mailing list panel of the selection in the input: 21 says
             // which bytes of the history pack it still needs, 22 takes
@@ -166,9 +207,11 @@ impl Explorer {
                 return String::new();
             };
             let at = self.trees.iter().position(|t| t.sha == loc.sha).unwrap();
+            if action == 21 {
+                return self.place(at, self.histories[at].need(loc.path));
+            }
             let history = &mut self.histories[at];
             return match action {
-                21 => history.need(loc.path),
                 22 if history.feed(loc.path, std::mem::take(&mut self.buffer)) => "ready".into(),
                 23 => mail::section(&self.trees[at], loc, &history.view(loc.path)),
                 _ => String::new(),
@@ -224,7 +267,8 @@ impl Explorer {
                 self.lookup = None;
                 return String::new();
             }
-            return mail::step_text(history.step(lookup));
+            let step = mail::step_text(history.step(lookup));
+            return self.place(at, step);
         }
         let doc = self
             .document

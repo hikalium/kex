@@ -43,6 +43,8 @@ pub struct Catalog {
     parts: Vec<(At, Option<Text>)>,
     /// Every path, once all parts are delivered.
     paths: Option<Paths>,
+    /// The further objects of the commit by their tag in the release list.
+    extra: Vec<(String, At)>,
 }
 
 /// Every path of the commit as one text, a path per line, for searching
@@ -69,8 +71,9 @@ impl Catalog {
         let list = site::parse_releases(releases)?;
         let row = list.rows.into_iter().find(|r| r.commit == SHA)?;
         let mut parts = Vec::new();
-        for (tag, at) in row.extra {
-            if let Some(n) = paths::part_number(&tag) {
+        for (tag, at) in &row.extra {
+            let at = *at;
+            if let Some(n) = paths::part_number(tag) {
                 if n != parts.len() {
                     return None;
                 }
@@ -83,7 +86,14 @@ impl Catalog {
             dirs: BTreeMap::new(),
             parts,
             paths: None,
+            extra: row.extra,
         })
+    }
+
+    /// Where a further object of the commit is, such as the history index
+    /// under the tag `history`.
+    pub fn object(&self, tag: &str) -> Option<At> {
+        self.extra.iter().find(|(t, _)| t == tag).map(|(_, at)| *at)
     }
 
     /// The chunk pieces that hold `at`, as `chunk:skip:take` joined by

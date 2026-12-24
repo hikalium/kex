@@ -75,13 +75,15 @@ test('Pages works under /kex/ on a server that ignores Range and preserves deep 
   const base = `http://127.0.0.1:${server.address().port}/kex/`;
   await page.goto(base);
   await page.waitForSelector('[data-range=L6775] .selected');
-  // The directory table, the listings of three directories and one file, each in at most two chunks.
+  // The directory table, the listings of three directories and one file, each in at most two chunks,
+  // and the chunk with the history index when its request has already left.
   const chunks = requests.filter(([path]) => path.startsWith('data/pack/'));
-  assert.ok(chunks.length <= 5, `${chunks.length} chunks for the first view`);
+  assert.ok(chunks.length <= 6, `${chunks.length} chunks for the first view`);
   assert.equal(new Set(chunks.map(([path]) => path)).size, chunks.length, 'a chunk was fetched twice');
   await page.waitForSelector('#mails article a[href^="https://lore.kernel.org/all/"]');
-  assert.ok(requests.some(([path]) => path === 'v6.12/history.z'));
-  assert.ok(requests.filter(([path]) => path.startsWith('v6.12/history/')).length <= 2);
+  // The history index of a published commit comes from the pack, in at most two more chunks.
+  assert.ok(!requests.some(([path]) => path.startsWith('v6.12/history')));
+  assert.ok(requests.filter(([path]) => path.startsWith('data/pack/')).length <= chunks.length + 2);
   await page.waitForSelector('#changes article a[href^="https://lore.kernel.org/all/"]');
   assert.ok(requests.some(([path]) => path === 'v6.12/lines.z'));
   assert.ok(requests.filter(([path]) => path.startsWith('v6.12/lines/')).length <= 2);
