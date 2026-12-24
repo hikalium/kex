@@ -52,6 +52,10 @@ options for update:
                           gives every commit a history index
   --history-git <dir>   bare git dir with complete history and no file contents
                         (required with --history-build)
+  --history-mainline <url>, --history-stable <url>
+                        where --history-git fetches from, when not the repositories
+                        above: mirrors that can leave file contents out of a fetch
+  --kex-build-arg <arg> an extra argument for kex-build, such as --text; repeatable
 ";
 
 #[derive(Default)]
@@ -63,6 +67,9 @@ struct Options {
     upload_list: Option<PathBuf>,
     history_build: Option<PathBuf>,
     history_git: Option<PathBuf>,
+    history_mainline: Option<String>,
+    history_stable: Option<String>,
+    kex_build_args: Vec<String>,
     with_bases: bool,
     mainline: Option<String>,
     stable: Option<String>,
@@ -100,13 +107,24 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             "--stable" => options.stable = Some(value()?),
             "--history-build" => options.history_build = Some(value()?.into()),
             "--history-git" => options.history_git = Some(value()?.into()),
+            "--history-mainline" => options.history_mainline = Some(value()?),
+            "--history-stable" => options.history_stable = Some(value()?),
+            "--kex-build-arg" => options.kex_build_args.push(value()?),
             "--with-stable" => options.with_stable = true,
             "--with-bases" => options.with_bases = true,
             "--all" => options.all = true,
             _ => return Err(Failure::Usage(format!("unknown argument {arg}"))),
         }
     }
-    for url in [&options.mainline, &options.stable].into_iter().flatten() {
+    for url in [
+        &options.mainline,
+        &options.stable,
+        &options.history_mainline,
+        &options.history_stable,
+    ]
+    .into_iter()
+    .flatten()
+    {
         if url.is_empty() || url.starts_with('-') {
             return Err(Failure::Usage(format!("bad repository {url:?}")));
         }
@@ -250,6 +268,27 @@ enum Without {
 /// arrived. `master` can move between `plan` and the fetch, so the caller
 /// publishes the commit returned here.
 fn fetch(git_dir: &Path, url: &str, refname: &str, without: Without) -> Result<String, String> {
+    fetch_refs(git_dir, url, &[refname], without)?;
+    let commit = output(
+        Command::new("git").arg("--git-dir").arg(git_dir).args([
+            "rev-parse",
+            "--verify",
+            "FETCH_HEAD^{commit}",
+        ]),
+        "git rev-parse FETCH_HEAD",
+    )?;
+    let commit = commit.trim_end().to_string();
+    if !is_commit(&commit) {
+        return Err(format!(
+            "git fetch {url} {refname}: unexpected commit {commit:?}"
+        ));
+    }
+    Ok(commit)
+}
+
+/// Fetches refs of one repository into the bare repository in one request,
+/// creating the repository when it is not there.
+fn fetch_refs(git_dir: &Path, url: &str, refs: &[&str], without: Without) -> Result<(), String> {
     let git = || {
         let mut command = Command::new("git");
         command.arg("--no-replace-objects");
@@ -265,31 +304,22 @@ fn fetch(git_dir: &Path, url: &str, refname: &str, without: Without) -> Result<S
         )?;
     }
     output(
-        git().args([
-            "fetch",
-            "-q",
-            match without {
-                Without::History => "--depth=1",
-                Without::Blobs => "--filter=blob:none",
-            },
-            "--no-tags",
-            "--",
-            url,
-            refname,
-        ]),
-        &format!("git fetch {url} {refname}"),
+        git()
+            .args([
+                "fetch",
+                "-q",
+                match without {
+                    Without::History => "--depth=1",
+                    Without::Blobs => "--filter=blob:none",
+                },
+                "--no-tags",
+                "--",
+                url,
+            ])
+            .args(refs),
+        &format!("git fetch {url} {}", refs.join(" ")),
     )?;
-    let commit = output(
-        git().args(["rev-parse", "--verify", "FETCH_HEAD^{commit}"]),
-        "git rev-parse FETCH_HEAD",
-    )?;
-    let commit = commit.trim_end().to_string();
-    if !is_commit(&commit) {
-        return Err(format!(
-            "git fetch {url} {refname}: unexpected commit {commit:?}"
-        ));
-    }
-    Ok(commit)
+    Ok(())
 }
 
 fn write_atomically(path: &Path, text: &str) -> Result<(), String> {
@@ -381,28 +411,45 @@ fn index_history(
     let master = planned
         .iter()
         .position(|p| p.target.refname.starts_with("refs/heads/"));
-    let mut fetched = vec![false; planned.len()];
-    let mut have = |at: usize| -> Result<(), String> {
-        if !std::mem::replace(&mut fetched[at], true) {
-            let p = &planned[at];
-            fetch(git_dir, &p.url, &p.target.refname, Without::Blobs)?;
-            // Also true when `master` moved on since the commit was built.
-            let exists = format!("{}^{{commit}}", commits[at]);
-            output(
-                Command::new("git")
-                    .arg("--git-dir")
-                    .arg(git_dir)
-                    .args(["cat-file", "-e", &exists]),
-                &format!("git cat-file -e {exists}"),
-            )?;
-        }
-        Ok(())
-    };
+    // What the indexes below read: the commits to index, and `master` when
+    // a stable series is among them. One request per repository.
+    let todo: Vec<usize> = (0..planned.len())
+        .filter(|&at| !indexed(&commits[at]))
+        .collect();
+    let stable = todo
+        .iter()
+        .any(|&at| planned[at].target.remote == Remote::Stable);
+    let wanted = |at: &usize| todo.contains(at) || (stable && master == Some(*at));
+    for (remote, mirror) in [
+        (Remote::Mainline, &options.history_mainline),
+        (Remote::Stable, &options.history_stable),
+    ] {
+        let from: Vec<&Planned> = (0..planned.len())
+            .filter(wanted)
+            .map(|at| &planned[at])
+            .filter(|p| p.target.remote == remote)
+            .collect();
+        let Some(first) = from.first() else { continue };
+        let url = mirror.as_deref().unwrap_or(&first.url);
+        let refs: Vec<&str> = from.iter().map(|p| p.target.refname.as_str()).collect();
+        fetch_refs(git_dir, url, &refs, Without::Blobs)?;
+    }
+    // The commits were resolved at the primary repository, so a mirror that
+    // lags behind, or a ref that moved backwards, stops the run here.
+    for at in (0..planned.len()).filter(wanted) {
+        let exists = format!("{}^{{commit}}", commits[at]);
+        output(
+            Command::new("git")
+                .arg("--git-dir")
+                .arg(git_dir)
+                .args(["cat-file", "-e", &exists]),
+            &format!("git cat-file -e {exists} in {}", git_dir.display()),
+        )?;
+    }
     for (at, p) in planned.iter().enumerate() {
         if indexed(&commits[at]) {
             continue;
         }
-        have(at)?;
         let mut command = Command::new(program);
         command.arg("--repo").arg(git_dir);
         command.args(["--rev", &commits[at]]).arg("--data").arg(out);
@@ -411,7 +458,6 @@ fn index_history(
             command.args(["--base", base]);
         }
         if let Some(master) = master.filter(|_| p.target.remote == Remote::Stable) {
-            have(master)?;
             command.args(["--upstream", &commits[master]]);
         }
         build(program, &mut command)?;
@@ -455,6 +501,7 @@ fn update(options: &Options, stdout: &mut dyn Write) -> Result<(), Failure> {
             .unwrap_or_else(|| "kex-build".into());
         let mut command = Command::new(&program);
         command.arg("--git").arg(git_dir).arg("--out").arg(out);
+        command.args(&options.kex_build_args);
         build(&program, command.args(&builds))?;
         let done = published(out)?;
         for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {

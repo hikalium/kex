@@ -313,6 +313,12 @@ fn indexes_the_history_of_every_commit_and_of_its_base() {
                 &path("kex-history-build"),
                 "--history-git",
                 &path("linux-history.git"),
+                "--history-mainline",
+                &world.url,
+                "--history-stable",
+                &world.url,
+                "--kex-build-arg",
+                "--text",
             ],
         )
     };

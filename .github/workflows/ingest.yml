@@ -39,7 +39,7 @@ jobs:
     # Scheduled runs wait for the data site; a manual run is always allowed.
     if: github.event_name != 'schedule' || vars.KEX_DATA_URL != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       DATA: ${{ github.workspace }}/target/data
       DATA_URL: ${{ vars.KEX_DATA_URL }}
@@ -65,12 +65,14 @@ jobs:
           xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
           target/release/kex-ingest verify --out "$DATA" $ALL
       # Commits and trees of the whole history, about 1.8 GB. With the cache
-      # a run fetches only what is new.
+      # a run fetches only what is new. The history comes from the GitHub
+      # mirrors because git.kernel.org ignores --filter=blob:none and sends
+      # every file of every commit; the commit IDs still come from kernel.org.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/linux-history.git
-          key: linux-history-${{ github.run_id }}
-          restore-keys: linux-history-
+          key: linux-history-blobless-${{ github.run_id }}
+          restore-keys: linux-history-blobless-
       - name: Read kernel.org's release list
         run: curl --fail --silent --show-error --retry 3 -o "$RUNNER_TEMP/releases.json" https://www.kernel.org/releases.json
       - name: Fetch and build the new commits
@@ -84,6 +86,9 @@ jobs:
             --kex-build target/release/kex-build \
             --history-build target/release/kex-history-build \
             --history-git target/linux-history.git \
+            --history-mainline https://github.com/torvalds/linux.git \
+            --history-stable https://github.com/gregkh/linux.git \
+            --kex-build-arg --text \
             --upload-list "$RUNNER_TEMP/upload" \
             ${{ inputs.with_stable && '--with-stable' || '' }} | tee "$RUNNER_TEMP/report"
       - name: Report
