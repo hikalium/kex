@@ -5,6 +5,8 @@ name: Measure the mail index
 # docs/mail-index.md. Nothing is published; the result is in the job summary.
 
 on:
+  push:
+    branches: [claude/project-thread-r3el8j]
   workflow_dispatch:
     inputs:
       list:
