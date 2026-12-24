@@ -5,6 +5,11 @@
 //! resolve each to a commit with `git ls-remote`, fetch the commits that are
 //! not published yet, hand them to `kex-build`, and compare the result with
 //! the list of published files.
+//!
+//! With `--history-build` the mainline releases under each series are
+//! published too, and every commit gets a history index (commits, mail
+//! links and commit relations) from a second repository that holds the
+//! complete history without file contents.
 
 pub mod files;
 pub mod json;
@@ -27,7 +32,8 @@ usage: kex-ingest plan    --releases <releases.json> --out <data dir> [options]
        kex-ingest verify  --out <data dir> [--all]
        kex-ingest missing --out <data dir> [--all]
 
-plan     prints one row per series: name, commit, ref, and `new` or `published`
+plan     prints one row per series: name, commit, ref, and `new`, `published`,
+         or `unindexed` (published, and --history-build would add its index)
 update   fetches the new commits, runs kex-build and stages the changed files
 verify   checks local files against ingest/files; --all also requires every file
 missing  prints the files of ingest/files that are absent locally (--all), or
@@ -35,11 +41,17 @@ missing  prints the files of ingest/files that are absent locally (--all), or
 
 options for plan and update:
   --with-stable         also take the current stable series, which is not longterm
+  --with-bases          also take the mainline release under each series (v6.12
+                        for 6.12, the latest release for master)
   --mainline <url>      repository of master (default: torvalds/linux.git on kernel.org)
   --stable <url>        repository of the vX.Y.Z tags (default: stable/linux.git on kernel.org)
 options for update:
   --kex-build <path>    the kex-build program (default: kex-build)
   --upload-list <file>  write the paths to upload, one per line, in upload order
+  --history-build <path>  the kex-history-build program; implies --with-bases and
+                          gives every commit a history index
+  --history-git <dir>   bare git dir with complete history and no file contents
+                        (required with --history-build)
 ";
 
 #[derive(Default)]
@@ -49,6 +61,9 @@ struct Options {
     git: Option<PathBuf>,
     kex_build: Option<PathBuf>,
     upload_list: Option<PathBuf>,
+    history_build: Option<PathBuf>,
+    history_git: Option<PathBuf>,
+    with_bases: bool,
     mainline: Option<String>,
     stable: Option<String>,
     with_stable: bool,
@@ -83,7 +98,10 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             "--upload-list" => options.upload_list = Some(value()?.into()),
             "--mainline" => options.mainline = Some(value()?),
             "--stable" => options.stable = Some(value()?),
+            "--history-build" => options.history_build = Some(value()?.into()),
+            "--history-git" => options.history_git = Some(value()?.into()),
             "--with-stable" => options.with_stable = true,
+            "--with-bases" => options.with_bases = true,
             "--all" => options.all = true,
             _ => return Err(Failure::Usage(format!("unknown argument {arg}"))),
         }
@@ -93,6 +111,7 @@ fn options(args: &[String]) -> Result<Options, Failure> {
             return Err(Failure::Usage(format!("bad repository {url:?}")));
         }
     }
+    options.with_bases |= options.history_build.is_some();
     Ok(options)
 }
 
@@ -139,9 +158,13 @@ fn resolve(url: &str, refname: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{url} has no {refname}"))
 }
 
-/// The commits in the data directory's `releases` file. A directory
-/// without the file has published nothing.
-fn published(out: &Path) -> Result<Vec<String>, String> {
+/// The tag of the history index in a row of the release list, as
+/// `kex-history-build` writes it.
+const HISTORY: &str = "history";
+
+/// The commits in the data directory's `releases` file, and whether each
+/// has a history index. A directory without the file has published nothing.
+fn published(out: &Path) -> Result<Vec<(String, bool)>, String> {
     let path = out.join("releases");
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -150,7 +173,14 @@ fn published(out: &Path) -> Result<Vec<String>, String> {
     };
     let site = kex_format::site::parse_releases(&text)
         .ok_or_else(|| format!("{}: not a kex release list", path.display()))?;
-    Ok(site.rows.into_iter().map(|r| r.commit).collect())
+    Ok(site
+        .rows
+        .into_iter()
+        .map(|r| {
+            let indexed = r.extra.iter().any(|(tag, _)| tag == HISTORY);
+            (r.commit, indexed)
+        })
+        .collect())
 }
 
 struct Planned {
@@ -158,6 +188,18 @@ struct Planned {
     url: String,
     commit: String,
     published: bool,
+    /// Published with a history index.
+    indexed: bool,
+}
+
+impl Planned {
+    fn state(&self, history: bool) -> &'static str {
+        match (self.published, history && !self.indexed) {
+            (false, _) => "new",
+            (true, true) => "unindexed",
+            (true, false) => "published",
+        }
+    }
 }
 
 fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
@@ -171,7 +213,7 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
     }
     let text =
         std::fs::read_to_string(releases).map_err(|e| format!("{}: {e}", releases.display()))?;
-    let targets = series::select(&text, options.with_stable)?;
+    let targets = series::select(&text, options.with_stable, options.with_bases)?;
     let done = published(out)?;
     let mut planned = Vec::new();
     for target in targets {
@@ -183,21 +225,31 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         let commit = resolve(&url, &target.refname)?;
         // The release list holds a commit once, whichever series brought
         // it in, and keeps the older commits of a series. So any row counts.
-        let published = done.contains(&commit);
+        let row = done.iter().find(|(id, _)| *id == commit);
         planned.push(Planned {
             target,
             url,
             commit,
-            published,
+            published: row.is_some(),
+            indexed: row.is_some_and(|(_, indexed)| *indexed),
         });
     }
     Ok(planned)
 }
 
-/// Fetches one ref without history into the bare repository and returns the
-/// commit that arrived. `master` can move between `plan` and the fetch, so
-/// the caller publishes the commit returned here.
-fn fetch(git_dir: &Path, url: &str, refname: &str) -> Result<String, String> {
+/// What a fetch leaves out.
+#[derive(Clone, Copy)]
+enum Without {
+    /// Everything but the one commit: its files are all `kex-build` reads.
+    History,
+    /// File contents: commits and trees are all the history index reads.
+    Blobs,
+}
+
+/// Fetches one ref into the bare repository and returns the commit that
+/// arrived. `master` can move between `plan` and the fetch, so the caller
+/// publishes the commit returned here.
+fn fetch(git_dir: &Path, url: &str, refname: &str, without: Without) -> Result<String, String> {
     let git = || {
         let mut command = Command::new("git");
         command.arg("--no-replace-objects");
@@ -213,7 +265,18 @@ fn fetch(git_dir: &Path, url: &str, refname: &str) -> Result<String, String> {
         )?;
     }
     output(
-        git().args(["fetch", "-q", "--depth=1", "--no-tags", "--", url, refname]),
+        git().args([
+            "fetch",
+            "-q",
+            match without {
+                Without::History => "--depth=1",
+                Without::Blobs => "--filter=blob:none",
+            },
+            "--no-tags",
+            "--",
+            url,
+            refname,
+        ]),
         &format!("git fetch {url} {refname}"),
     )?;
     let commit = output(
@@ -264,7 +327,7 @@ fn stage(out: &Path) -> Result<Vec<String>, String> {
     Ok(upload)
 }
 
-fn print_plan(planned: &[Planned], out: &mut dyn Write) -> Result<(), String> {
+fn print_plan(planned: &[Planned], history: bool, out: &mut dyn Write) -> Result<(), String> {
     for p in planned {
         writeln!(
             out,
@@ -272,9 +335,99 @@ fn print_plan(planned: &[Planned], out: &mut dyn Write) -> Result<(), String> {
             p.target.series,
             p.commit,
             p.target.refname,
-            if p.published { "published" } else { "new" }
+            p.state(history)
         )
         .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Runs a builder with its standard output on our standard error, which
+/// keeps ours for the plan and the upload list.
+fn build(program: &Path, command: &mut Command) -> Result<(), String> {
+    let status = command
+        .stdout(std::io::stderr())
+        .status()
+        .map_err(|e| format!("{}: {e}", program.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{} failed ({status})", program.display()))
+    }
+}
+
+/// Gives every planned commit that lacks one a history index.
+///
+/// `commits` holds the commit of each planned target, in plan order: bases
+/// come before the targets that continue into them.
+fn index_history(
+    options: &Options,
+    program: &Path,
+    planned: &[Planned],
+    commits: &[String],
+) -> Result<(), Failure> {
+    let git_dir = need(&options.history_git, "--history-git")?;
+    let out = need(&options.out, "--out")?;
+    let done = published(out)?;
+    let indexed = |commit: &String| done.iter().any(|(id, indexed)| id == commit && *indexed);
+    let commit_of = |series: &str| {
+        planned
+            .iter()
+            .position(|p| p.target.series == series)
+            .map(|at| &commits[at])
+    };
+    // A backport borrows the `Link:` of the mainline commit it names, so a
+    // stable series is indexed against the newest mainline history at hand.
+    let master = planned
+        .iter()
+        .position(|p| p.target.refname.starts_with("refs/heads/"));
+    let mut fetched = vec![false; planned.len()];
+    let mut have = |at: usize| -> Result<(), String> {
+        if !std::mem::replace(&mut fetched[at], true) {
+            let p = &planned[at];
+            fetch(git_dir, &p.url, &p.target.refname, Without::Blobs)?;
+            // Also true when `master` moved on since the commit was built.
+            let exists = format!("{}^{{commit}}", commits[at]);
+            output(
+                Command::new("git")
+                    .arg("--git-dir")
+                    .arg(git_dir)
+                    .args(["cat-file", "-e", &exists]),
+                &format!("git cat-file -e {exists}"),
+            )?;
+        }
+        Ok(())
+    };
+    for (at, p) in planned.iter().enumerate() {
+        if indexed(&commits[at]) {
+            continue;
+        }
+        have(at)?;
+        let mut command = Command::new(program);
+        command.arg("--repo").arg(git_dir);
+        command.args(["--rev", &commits[at]]).arg("--data").arg(out);
+        if let Some(base) = p.target.base.as_deref().and_then(commit_of) {
+            // The base is an ancestor, so the fetch above brought it.
+            command.args(["--base", base]);
+        }
+        if let Some(master) = master.filter(|_| p.target.remote == Remote::Stable) {
+            have(master)?;
+            command.args(["--upstream", &commits[master]]);
+        }
+        build(program, &mut command)?;
+        let done = published(out)?;
+        if !done
+            .iter()
+            .any(|(id, indexed)| *id == commits[at] && *indexed)
+        {
+            return Err(format!(
+                "{} did not index {} at {}",
+                program.display(),
+                p.target.series,
+                commits[at]
+            )
+            .into());
+        }
     }
     Ok(())
 }
@@ -282,13 +435,19 @@ fn print_plan(planned: &[Planned], out: &mut dyn Write) -> Result<(), String> {
 fn update(options: &Options, stdout: &mut dyn Write) -> Result<(), Failure> {
     let git_dir = need(&options.git, "--git")?;
     let out = need(&options.out, "--out")?;
-    let planned = plan(options)?;
-    print_plan(&planned, stdout)?;
-    let mut builds = Vec::new();
-    for p in planned.iter().filter(|p| !p.published) {
-        let commit = fetch(git_dir, &p.url, &p.target.refname)?;
-        builds.push((p.target.series.as_str(), commit));
+    if options.history_build.is_some() {
+        need(&options.history_git, "--history-git")?;
     }
+    let planned = plan(options)?;
+    print_plan(&planned, options.history_build.is_some(), stdout)?;
+    let mut commits: Vec<String> = planned.iter().map(|p| p.commit.clone()).collect();
+    let mut builds = Vec::new();
+    for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
+        commits[at] = fetch(git_dir, &p.url, &p.target.refname, Without::History)?;
+        builds.push(format!("{}={}", p.target.series, commits[at]));
+    }
+    // A branch can move between `plan` and the fetch, onto a commit that is
+    // already published under another name; kex-build then skips it.
     if !builds.is_empty() {
         let program = options
             .kex_build
@@ -296,26 +455,20 @@ fn update(options: &Options, stdout: &mut dyn Write) -> Result<(), Failure> {
             .unwrap_or_else(|| "kex-build".into());
         let mut command = Command::new(&program);
         command.arg("--git").arg(git_dir).arg("--out").arg(out);
-        command.args(
-            builds
-                .iter()
-                .map(|(series, commit)| format!("{series}={commit}")),
-        );
-        // kex-build reports on standard output; keep ours for the plan and
-        // the upload list.
-        let status = command
-            .stdout(std::io::stderr())
-            .status()
-            .map_err(|e| format!("{}: {e}", program.display()))?;
-        if !status.success() {
-            return Err(format!("{} failed ({status})", program.display()).into());
-        }
+        build(&program, command.args(&builds))?;
         let done = published(out)?;
-        for (series, commit) in &builds {
-            if !done.contains(commit) {
-                return Err(format!("kex-build did not publish {series} at {commit}").into());
+        for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
+            if !done.iter().any(|(id, _)| *id == commits[at]) {
+                return Err(format!(
+                    "kex-build did not publish {} at {}",
+                    p.target.series, commits[at]
+                )
+                .into());
             }
         }
+    }
+    if let Some(program) = &options.history_build {
+        index_history(options, program, &planned, &commits)?;
     }
     let upload = stage(out)?;
     for path in &upload {
@@ -353,7 +506,8 @@ fn check(options: &Options, print_missing: bool, stdout: &mut dyn Write) -> Resu
 pub fn run(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let result = match args.split_first() {
         Some((command, rest)) => options(rest).and_then(|options| match command.as_str() {
-            "plan" => plan(&options).and_then(|p| Ok(print_plan(&p, stdout)?)),
+            "plan" => plan(&options)
+                .and_then(|p| Ok(print_plan(&p, options.history_build.is_some(), stdout)?)),
             "update" => update(&options, stdout),
             "verify" => check(&options, false, stdout),
             "missing" => check(&options, true, stdout),

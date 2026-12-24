@@ -3,6 +3,11 @@
 //!
 //! The answer is Linus's `master` plus the newest release of every longterm
 //! series that kernel.org does not mark as end of life.
+//!
+//! On request the mainline releases those series grew from (`v6.12` for
+//! `6.12`, and the latest mainline release for `master`) are added. The
+//! history index of a series holds only the commits its base lacks, so the
+//! base has to be published as well.
 
 use crate::json::{self, Value};
 
@@ -23,6 +28,9 @@ pub struct Target {
     /// A full ref name, such as `refs/tags/v6.12.123`.
     pub refname: String,
     pub remote: Remote,
+    /// The series whose history index this one continues into. Set only
+    /// when base releases were requested.
+    pub base: Option<String>,
 }
 
 /// Splits `6.12.123` or `6.12` into the series `6.12`. Every component must
@@ -41,12 +49,53 @@ fn series_of(version: &str) -> Option<&str> {
     Some(&version[..parts[0].len() + 1 + parts[1].len()])
 }
 
+/// `6.12` as numbers, for ordering. The argument comes from [`series_of`].
+fn order(series: &str) -> (u32, u32) {
+    let (major, minor) = series.split_once('.').unwrap_or((series, "0"));
+    (major.parse().unwrap_or(0), minor.parse().unwrap_or(0))
+}
+
+/// Adds the base releases and links every target to its base.
+///
+/// The bases are `vX.Y` for each series `X.Y` in `targets` and for the
+/// latest mainline release. They come first, oldest first, each continuing
+/// into the one before it, so only the oldest carries a full history.
+fn with_bases(targets: Vec<Target>, latest: &str) -> Vec<Target> {
+    let mut series: Vec<&str> = targets
+        .iter()
+        .filter(|t| t.remote == Remote::Stable)
+        .map(|t| t.series.as_str())
+        .chain([latest])
+        .collect();
+    series.sort_by_key(|s| order(s));
+    series.dedup();
+    let mut all: Vec<Target> = Vec::new();
+    for s in &series {
+        all.push(Target {
+            series: format!("v{s}"),
+            refname: format!("refs/tags/v{s}"),
+            remote: Remote::Mainline,
+            base: all.last().map(|t| t.series.clone()),
+        });
+    }
+    let newest = all.last().map(|t| t.series.clone());
+    for mut target in targets {
+        target.base = match target.remote {
+            Remote::Mainline => newest.clone(),
+            Remote::Stable => Some(format!("v{}", target.series)),
+        };
+        all.push(target);
+    }
+    all
+}
+
 /// Chooses the targets from the text of `releases.json`.
 ///
 /// `with_stable` adds the current stable series, which is not longterm.
-/// Fails when the document has no usable longterm release, so that a change
+/// `bases` adds the mainline releases the series grew from; see
+/// [`Target::base`]. Fails when the document has no usable longterm release, so that a change
 /// in kernel.org's format cannot silently drop every series.
-pub fn select(releases: &str, with_stable: bool) -> Result<Vec<Target>, String> {
+pub fn select(releases: &str, with_stable: bool, bases: bool) -> Result<Vec<Target>, String> {
     let document =
         json::parse(releases).map_err(|at| format!("releases.json: bad JSON at byte {at}"))?;
     let list = document
@@ -57,6 +106,7 @@ pub fn select(releases: &str, with_stable: bool) -> Result<Vec<Target>, String> 
         series: "master".into(),
         refname: "refs/heads/master".into(),
         remote: Remote::Mainline,
+        base: None,
     }];
     let mut longterm = 0;
     for release in list {
@@ -95,12 +145,24 @@ pub fn select(releases: &str, with_stable: bool) -> Result<Vec<Target>, String> 
             series: series.into(),
             refname: format!("refs/tags/v{version}"),
             remote: Remote::Stable,
+            base: None,
         });
     }
     if longterm == 0 {
         return Err("releases.json: no maintained longterm release".into());
     }
-    Ok(targets)
+    if !bases {
+        return Ok(targets);
+    }
+    // The newest release of any kind, such as `7.4` or `7.3.11`: its series
+    // names the latest mainline release.
+    let latest = document
+        .get("latest_stable")
+        .and_then(|v| v.get("version"))
+        .and_then(Value::as_str)
+        .and_then(series_of)
+        .ok_or("releases.json: no usable \"latest_stable\" version")?;
+    Ok(with_bases(targets, latest))
 }
 
 #[cfg(test)]
@@ -133,7 +195,7 @@ mod tests {
 
     #[test]
     fn selects_master_and_maintained_longterm_series() {
-        let targets = select(RELEASES, false).unwrap();
+        let targets = select(RELEASES, false, false).unwrap();
         assert_eq!(
             names(&targets),
             [
@@ -150,7 +212,7 @@ mod tests {
 
     #[test]
     fn adds_the_stable_series_on_request() {
-        let targets = select(RELEASES, true).unwrap();
+        let targets = select(RELEASES, true, false).unwrap();
         assert_eq!(names(&targets)[1], ("7.3", "refs/tags/v7.3.11"));
         assert_eq!(targets.len(), 6);
     }
@@ -159,9 +221,43 @@ mod tests {
     fn accepts_a_series_before_its_first_point_release() {
         let text = r#"{"releases":[{"moniker":"longterm","version":"7.4","iseol":false}]}"#;
         assert_eq!(
-            names(&select(text, false).unwrap())[1],
+            names(&select(text, false, false).unwrap())[1],
             ("7.4", "refs/tags/v7.4")
         );
+    }
+
+    #[test]
+    fn adds_base_releases_and_chains_them() {
+        let targets = select(RELEASES, false, true).unwrap();
+        let rows: Vec<(&str, &str, Option<&str>)> = targets
+            .iter()
+            .map(|t| (t.series.as_str(), t.refname.as_str(), t.base.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("v6.1", "refs/tags/v6.1", None),
+                ("v6.6", "refs/tags/v6.6", Some("v6.1")),
+                ("v6.12", "refs/tags/v6.12", Some("v6.6")),
+                ("v6.18", "refs/tags/v6.18", Some("v6.12")),
+                ("v7.4", "refs/tags/v7.4", Some("v6.18")),
+                ("master", "refs/heads/master", Some("v7.4")),
+                ("6.18", "refs/tags/v6.18.71", Some("v6.18")),
+                ("6.12", "refs/tags/v6.12.123", Some("v6.12")),
+                ("6.6", "refs/tags/v6.6.166", Some("v6.6")),
+                ("6.1", "refs/tags/v6.1.196", Some("v6.1")),
+            ]
+        );
+        assert!(targets[..6].iter().all(|t| t.remote == Remote::Mainline));
+        // The stable series shares the base of master when it is the latest.
+        let with_stable = select(RELEASES, true, true).unwrap();
+        assert_eq!(with_stable.len(), 12);
+        assert_eq!(with_stable[4].series, "v7.3");
+        assert_eq!(with_stable[5].base.as_deref(), Some("v7.3"));
+        // Without a usable latest release there is no base for master.
+        let text = r#"{"releases":[{"moniker":"longterm","version":"6.1.1","iseol":false}]}"#;
+        assert!(select(text, false, true).is_err());
+        assert!(select(text, false, false).is_ok());
     }
 
     #[test]
@@ -183,7 +279,7 @@ mod tests {
                 r#"{"moniker":"longterm","version":"6.12.1","iseol":false},{"moniker":"longterm","version":"6.12.2","iseol":false}"#,
             ),
         ] {
-            assert!(select(&text, true).is_err(), "{text}");
+            assert!(select(&text, true, false).is_err(), "{text}");
         }
     }
 }
