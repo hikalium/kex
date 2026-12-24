@@ -3,6 +3,7 @@ mod defs;
 use catalog::{Catalog, Document, SHA};
 mod lines;
 mod mail;
+mod maintainers;
 mod render;
 mod source;
 mod text;
@@ -25,6 +26,8 @@ struct Explorer {
     text: text::Index,
     /// The index of uses, as far as it has been fetched.
     uses: uses::Index,
+    /// The MAINTAINERS files that were fetched.
+    maintainers: maintainers::Index,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -52,6 +55,7 @@ impl Explorer {
             defs: Default::default(),
             text: Default::default(),
             uses: Default::default(),
+            maintainers: Default::default(),
             document: None,
             buffer: Vec::new(),
             trees: vec![
@@ -367,6 +371,24 @@ impl Explorer {
                     .is_some_and(|(role, at)| self.defs.take(role, at, bytes));
                 return String::from(if taken { "ok" } else { "" });
             }
+            if let Some(sha) = input.strip_prefix("maintainers ") {
+                // The MAINTAINERS file of the commit, as the listing of
+                // its root directory describes it.
+                let index = self.at(sha).and_then(|at| self.trees[at].catalog.as_ref());
+                let entry = index.and_then(|i| Some((i, i.file(kex_maintainers::FILE)?)));
+                let text = String::from_utf8(bytes).ok();
+                let taken = entry
+                    .zip(text)
+                    .filter(|((_, e), text)| e.kind == "text" && e.at.size == text.len() as u64);
+                return String::from(match taken {
+                    Some(((index, _), text)) => {
+                        self.maintainers
+                            .install(index.sha, text, index.directories());
+                        "ok"
+                    }
+                    None => "",
+                });
+            }
             if let Some(token) = input.strip_prefix("uses ") {
                 return String::from(if self.uses.deliver(token, bytes) {
                     "ok"
@@ -593,6 +615,25 @@ impl Explorer {
                 None => "unavailable".into(),
             },
             56 => self.uses.section(loc),
+            // Who maintains the shown file. 57 asks for the MAINTAINERS
+            // file of the commit: `want` and what to fetch, `ready`, or
+            // `unavailable` when the commit has none. 58 renders the section.
+            57 => match &tree.catalog {
+                Some(_) if self.maintainers.has(loc.sha) => "ready".into(),
+                Some(index) => match index.missing(kex_maintainers::FILE) {
+                    Some(wants) if !wants.is_empty() => want(index, &wants),
+                    _ => match index.file(kex_maintainers::FILE) {
+                        Some(entry) if entry.kind == "text" => format!(
+                            "want\n{}\tmaintainers {}",
+                            index.pieces(entry.at),
+                            index.sha
+                        ),
+                        _ => "unavailable".into(),
+                    },
+                },
+                None => "unavailable".into(),
+            },
+            58 if tree.catalog.is_some() => self.maintainers.section(loc),
             15 => self.lacking(at),
             1 => render::search(tree, input.trim(), doc),
             // The definitions of the name in the input: `want` and the index

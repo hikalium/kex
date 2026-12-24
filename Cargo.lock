@@ -49,6 +49,7 @@ dependencies = [
  "kex-format",
  "kex-history",
  "kex-lines",
+ "kex-maintainers",
  "kex-text",
  "kex-uses",
 ]

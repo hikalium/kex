@@ -376,6 +376,42 @@ test('a click on a name counts its references, and the list leads to each line',
   assert.equal(await p.locator('#uses .ref').count(), 5);
 });
 
+test('the Maintainers section reads MAINTAINERS when it is opened and follows the file', async t => {
+  const p = await launch(t, 1440);
+  // Closed until the reader asks: the file is not fetched for every visitor.
+  assert.equal(await p.locator('#maintainers[open]').count(), 0);
+  await p.click('#maintainers summary');
+  await p.waitForSelector('#maintainers article');
+  const sections = await p.locator('#maintainers article > a:first-child').allTextContents();
+  assert.deepEqual(sections, ['SCHEDULER', 'THE REST']);
+  assert.equal(await p.textContent('#maintainers .count'), '2');
+  const people = await p.locator('#maintainers article').first().locator('.meta').allTextContents();
+  assert.ok(people.includes('maintainer: Ingo Molnar <mingo@redhat.com>'));
+  assert.ok(people.includes('list: linux-kernel@vger.kernel.org'));
+  assert.equal(await p.getAttribute('#maintainers a.meta:has-text("list: linux-kernel")', 'href'), 'https://lore.kernel.org/linux-kernel/');
+  // The section stays open for the next file, without another fetch of MAINTAINERS.
+  await p.goto(origin + '/?tracking=discard#/linux/adc218676eef25575469234709c2d87185ca223a/fs/open.c:L1438');
+  await p.reload();
+  await p.waitForSelector('[data-path="fs/open.c"] .selected');
+  await p.click('#maintainers summary');
+  await p.waitForSelector('#maintainers article');
+  await p.click('.tree a[title="README"]');
+  await p.waitForSelector('[data-path=README] .selected');
+  await p.waitForSelector('#maintainers[open] article');
+  assert.deepEqual(await p.locator('#maintainers article > a:first-child').allTextContents(), ['THE REST']);
+  // The evidence leads to the line of MAINTAINERS that matched.
+  const evidence = await p.getAttribute('#maintainers article > a:first-child', 'href');
+  assert.match(evidence, /\/MAINTAINERS:L\d+$/);
+  await p.click('#maintainers article > a:first-child');
+  await p.waitForSelector('[data-path=MAINTAINERS] .selected');
+  assert.match(await p.textContent('.selected code'), /^F:\s+\*/);
+  // Closing it stops the lookups.
+  await p.click('#maintainers summary');
+  await p.click('.tree a[title="README"]');
+  await p.waitForSelector('[data-path=README] .selected');
+  assert.equal(await p.locator('#maintainers[open]').count(), 0);
+});
+
 test('every commit of the release list opens from the version menu and by its permalink', async t => {
   const browser = await chromium.launch({executablePath});
   const errors = [];

@@ -246,6 +246,11 @@ impl Catalog {
         Some(())
     }
 
+    /// Every directory of the commit, once the directory table is loaded.
+    pub fn directories(&self) -> impl Iterator<Item = &str> {
+        self.dirs.keys().copied()
+    }
+
     /// The loaded listing of `dir` (a path ending in `/`, or the empty
     /// path), directories first.
     pub fn items(&self, dir: &str) -> Option<&[Item]> {

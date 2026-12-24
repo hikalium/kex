@@ -236,6 +236,11 @@ function expand(folder) {
   }).finally(() => folder.ariaBusy = null);
 }
 main.addEventListener('toggle', e => {
+  if (e.target.id === 'maintainers') {
+    // Once opened, the section is filled for every file that is shown.
+    maintained = e.target.open;
+    if (maintained && e.target.querySelector('[aria-busy]')) maintainers(navigation?.signal);
+  }
   if (e.target.open && e.target.dataset.dir) expand(e.target);
 }, true);
 main.onsubmit = e => {
@@ -338,6 +343,9 @@ async function draw() {
   $('.context').insertAdjacentHTML("afterbegin", run(15));
   references();
   if ($('#uses')) $('.context').scrollTop = walked;
+  $('.context').insertAdjacentHTML('beforeend', run(58));
+  if (maintained) maintainers(signal);
+  else $('#maintainers')?.removeAttribute('open');
   const {version, path, range, hash: canonical} = $('#source').dataset;
   const commit = canonical.split('/')[2];
   series.set(commit, version);
@@ -452,6 +460,24 @@ function definitions(name, signal) {
 // A click on a name opens its definition, or lists the candidates near the pointer when
 // none of them is the obvious one.
 let defining;
+// Fills the Maintainers section: fetches the MAINTAINERS file of the commit
+// when Wasm does not hold it yet.
+let maintained = false;
+async function maintainers(signal) {
+  try {
+    const answer = await settle(57, '', signal);
+    if (signal?.aborted || !$('#maintainers')) return;
+    if (answer === 'ready') $('#maintainers').outerHTML = run(58);
+    else $('#maintainers .status').textContent = 'This commit has no MAINTAINERS file.';
+  } catch (error) {
+    if (signal?.aborted || !$('#maintainers')) return;
+    const status = $('#maintainers .status');
+    status.textContent = 'Could not read MAINTAINERS.';
+    status.role = 'alert';
+    console.error(error);
+  }
+  $('#maintainers .status')?.removeAttribute('aria-busy');
+}
 // The Context section for the name whose references were asked for last,
 // below the note and the definition candidates.
 function references() {
