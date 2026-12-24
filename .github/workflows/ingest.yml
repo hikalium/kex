@@ -1,7 +1,8 @@
 name: Ingest kernel series
 
 # Brings the newest commit of Linus's master and of every maintained
-# longterm series into the kex data directory. See docs/ingest.md.
+# longterm series into the kex data directory, with the mainline release
+# under each and a history index for every commit. See docs/ingest.md.
 #
 # Until a data site exists (repository variable KEX_DATA_URL), a run starts
 # from an empty directory, builds every series and only reports what it would
@@ -47,11 +48,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Build kex-build and kex-ingest
+      - name: Build the builders and kex-ingest
         run: |
           rustup toolchain install stable --profile minimal
           rustup override set stable
-          cargo build --release --locked -p kex-build -p kex-ingest
+          cargo build --release --locked -p kex-build -p kex-history-build -p kex-ingest
       - name: Restore the published state
         if: env.DATA_URL != ''
         run: |
@@ -63,6 +64,13 @@ jobs:
           target/release/kex-ingest missing --out "$DATA" $ALL > "$RUNNER_TEMP/missing"
           xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
           target/release/kex-ingest verify --out "$DATA" $ALL
+      # Commits and trees of the whole history, about 1.8 GB. With the cache
+      # a run fetches only what is new.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/linux-history.git
+          key: linux-history-${{ github.run_id }}
+          restore-keys: linux-history-
       - name: Read kernel.org's release list
         run: curl --fail --silent --show-error --retry 3 -o "$RUNNER_TEMP/releases.json" https://www.kernel.org/releases.json
       - name: Fetch and build the new commits
@@ -74,6 +82,8 @@ jobs:
             --git target/linux.git \
             --out "$DATA" \
             --kex-build target/release/kex-build \
+            --history-build target/release/kex-history-build \
+            --history-git target/linux-history.git \
             --upload-list "$RUNNER_TEMP/upload" \
             ${{ inputs.with_stable && '--with-stable' || '' }} | tee "$RUNNER_TEMP/report"
       - name: Report

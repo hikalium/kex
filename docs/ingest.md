@@ -11,17 +11,28 @@
 
 `--with-stable` を付けると、`moniker` が `stable` の系列（longterm ではない最新の安定版）も加えます。EOL になった系列は更新を止めますが、公開済みのコミットは残ります。保守中の longterm が 1 つも読み取れない場合は、何も変更せずに失敗します。
 
+## 元のリリースと履歴の索引
+
+`--history-build` を付けると、各コミットに[履歴の索引](history-index.md)を作ります。索引は元のリリースにないコミットだけを持つため、元のリリースも公開します（`--with-bases` だけを付けた場合は公開だけを行います）。
+
+- 系列 `6.12` には `v6.12`、`master` には最新の mainline リリース（`latest_stable` の系列、たとえば `v7.4`）を、タグ名をそのまま系列名にして加えます。
+- 最も古い元のリリースだけが全履歴の索引を持ちます。それより新しい元のリリースは 1 つ前の元のリリースへの差分、`6.12.123` は `v6.12` への差分、`master` は最新のリリースへの差分です。読む側は base を順にたどります。
+- 履歴は `--history-git` のリポジトリに `git fetch --filter=blob:none` で取得します。コミットとツリーだけで約 1.8 GB あり、ワークフローは Actions のキャッシュに保存します。
+- stable の系列には `--upstream` として `master` のコミットを渡します。
+- 公開済みで索引のないコミットは `plan` が `unindexed` と表示し、次の `update` が索引だけを作ります。途中で失敗した実行はこれで回復します。
+
 ## 1 回の実行
 
 ```sh
 curl -fsS -o releases.json https://www.kernel.org/releases.json
 kex-ingest update --releases releases.json --git target/linux.git --out target/data \
-  --kex-build target/release/kex-build --upload-list upload.txt
+  --kex-build target/release/kex-build --upload-list upload.txt \
+  --history-build target/release/kex-history-build --history-git target/linux-history.git
 ```
 
 1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
 2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
-3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。
+3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。続けて、索引のない各コミットに `kex-history-build` を呼びます。
 4. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に書きます。順序は新しいチャンク、`build/` の下のファイル、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。
 
 新しいコミットがなければ、送るファイルは 0 件です。

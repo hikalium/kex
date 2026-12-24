@@ -106,5 +106,4 @@ A <mainline の ID> <コミット ID>   backported-as
 
 - 選択した行を変更したコミット（blame に相当する事前計算）。blob を含む履歴が要るため別に作る。
 - ブラウザが pack の中の索引を読むこと、stable から元のリリースへ続けて読むこと。ブラウザはまだ pack の外の 2 ファイルを読み、公開中の版に stable の系列がない。
-- 公開のワークフロー（[版の取り込み](ingest.md)）で索引を生成すること。全履歴（blob なしで約 1.8 GB）の取得と、`kex-ingest` が `kex-build` の後に `kex-history-build --data` を呼ぶ手順が要る。
 - stable から元のリリースへの `fixed-by` と `reverted-by`。
