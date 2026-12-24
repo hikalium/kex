@@ -4,6 +4,7 @@
 
 use kex_data::{Child, Directory, Error, Release, Store};
 use kex_format::address;
+use kex_format::checked;
 use kex_format::index::Entry;
 use std::io::{self, Write};
 
@@ -257,7 +258,7 @@ fn cat(out: &mut dyn Write, o: &Options, store: &dyn Store, arg: &str) -> Outcom
         return Ok(out.write_all(&r.bytes(&e)?)?);
     }
     let (start, end) = p.lines.unwrap_or((1, e.lines));
-    if start == 0 || start > end || end > e.lines {
+    if !checked::line_range_ok(start as u64, end as u64, e.lines as u64) {
         return Err(Error::NotFound(format!(
             "{}:{}:L{start}-L{end} ({} lines)",
             r.name, e.path, e.lines
@@ -265,8 +266,9 @@ fn cat(out: &mut dyn Write, o: &Options, store: &dyn Store, arg: &str) -> Outcom
         .into());
     }
     let text = r.text(&e)?;
-    let first = start.saturating_sub(o.context).max(1);
-    let last = end.saturating_add(o.context).min(text.len());
+    let window =
+        checked::context_window(start as u64, end as u64, o.context as u64, e.lines as u64);
+    let (first, last) = (window.first as usize, window.last as usize);
     for n in first..=last {
         let selected = whole || (start..=end).contains(&n);
         if o.json {

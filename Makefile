@@ -23,6 +23,7 @@ check: pages
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	cargo build --release --locked -p kex-cli
+	cargo run --locked -p kex-verify
 	node --check web/app.js
 	node --test tests/*.mjs
 

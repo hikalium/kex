@@ -37,6 +37,10 @@ name = "kex-format"
 version = "0.1.0"
 
 [[package]]
+name = "kex-verify"
+version = "0.1.0"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -24,3 +24,5 @@ rustc-ice-*.txt
 #.idea/
 
 /node_modules/
+/crates/kex-core/lean/.lake/
+/crates/kex-core/target/
