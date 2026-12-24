@@ -272,8 +272,8 @@ fn extract(words: &[String]) -> Result<io::Result<()>, String> {
 /// its state file in `dir`. Returns what to tell the caller.
 fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<String> {
     let started = Instant::now();
-    fs::create_dir_all(&dir)?;
-    let path = State::path(&dir, &list, epoch);
+    fs::create_dir_all(dir)?;
+    let path = State::path(dir, list, epoch);
     let mut state = if path.exists() {
         State::read(&path)?
     } else {
@@ -285,19 +285,19 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
         }
     };
 
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
     let head = output(cmd)
         .map_err(|_| other(format!("{}: HEAD is not a commit", repo.display())))?
         .trim()
         .to_string();
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["log", "--reverse", "--format=%H %at %ct"]);
     if state.head.is_empty() {
         cmd.arg(&head);
     } else {
         // A fetch that is too shallow lacks the commit read last time.
-        let mut check = git(&repo);
+        let mut check = git(repo);
         check.args(["merge-base", "--is-ancestor", &state.head, &head]);
         if !check.stderr(Stdio::null()).status()?.success() {
             return Err(other(format!(
@@ -331,7 +331,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
     for (id, _) in &commits {
         input.push_str(&format!("{id}:m\n{id}:d\n"));
     }
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
     let (mut added, mut removed, mut skipped) = (0usize, 0usize, 0usize);
     let lines = &mut state.lines;
@@ -365,7 +365,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
         Ok(())
     })?;
     state.head = head.clone();
-    state.write(&dir)?;
+    state.write(dir)?;
     Ok(format!(
         "{list} {epoch} {head}: {} commits, {added} mails, {removed} removals, \
          {skipped} skipped, {:.1} s",
