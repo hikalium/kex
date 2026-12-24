@@ -1,6 +1,7 @@
 //! Reading published data over HTTP.
 //!
-//! Only `http://` is supported: the client is built without TLS. A request
+//! Everything published is public, so the client carries no TLS and only
+//! `http://` is supported. A request
 //! that fails in transit, or that the origin answers with 429 or a 5xx
 //! status, is sent again up to [`ATTEMPTS`] times in total. Every other
 //! unexpected answer is a data error at once. Connections are kept open and
