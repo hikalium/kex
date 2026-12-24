@@ -145,6 +145,7 @@ jobs:
           status=0
           defcheck/run-compare.sh truth target/defcheck $SCAN || status=$?
           cat target/defcheck/report.md >> "$GITHUB_STEP_SUMMARY"
+          cat target/defcheck/summary.jsonl
           for arch in x86_64 arm64 riscv64 ppc64; do
             if [ ! -f "truth/dwarf-$arch/defs.tsv" ]; then
               echo "**Failed:** no DWARF truth for $arch." >> "$GITHUB_STEP_SUMMARY"
