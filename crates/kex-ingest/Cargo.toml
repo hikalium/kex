@@ -1,0 +1,9 @@
+[package]
+name = "kex-ingest"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Chooses the kernel series to publish, fetches them and stages the new data files"
+
+[dependencies]
+kex-format = { path = "../kex-format" }

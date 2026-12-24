@@ -1,0 +1,54 @@
+# 版の取り込み
+
+`kex-ingest` は、載せる系列を kernel.org の情報から決め、まだ公開していないコミットだけを取得して `kex-build` に渡し、配信先へ送るファイルの一覧を作ります。[GitHub Actions](../.github/workflows/ingest.yml) が 1 日 1 回これを実行します。データの形式は [format.md](format.md) を参照してください。
+
+## 対象の系列
+
+[kernel.org の releases.json](https://www.kernel.org/releases.json) を読み、次の系列を選びます。
+
+- `master`。`torvalds/linux.git` の `refs/heads/master` が指すコミット。
+- `moniker` が `longterm` で `iseol` が `false` の各リリース。`6.12.123` は系列 `6.12` のタグ `refs/tags/v6.12.123` として `stable/linux.git` から取得します。
+
+`--with-stable` を付けると、`moniker` が `stable` の系列（longterm ではない最新の安定版）も加えます。EOL になった系列は更新を止めますが、公開済みのコミットは残ります。保守中の longterm が 1 つも読み取れない場合は、何も変更せずに失敗します。
+
+## 1 回の実行
+
+```sh
+curl -fsS -o releases.json https://www.kernel.org/releases.json
+kex-ingest update --releases releases.json --git target/linux.git --out target/data \
+  --kex-build target/release/kex-build --upload-list upload.txt
+```
+
+1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
+2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
+3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。
+4. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に書きます。順序は新しいチャンク、`build/blobs`、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。
+
+新しいコミットがなければ、送るファイルは 0 件です。
+
+## 公開済みファイルの一覧
+
+`ingest/files` は、配信先にある全ファイルの Git blob ID、バイト数、パスを 1 行ずつ持ちます。ID の計算には `git hash-object` を使います。
+
+```text
+kex-files 1
+<40 桁の ID> <バイト数> <パス>
+```
+
+次のいずれかに当たると、`update` は一覧を書き換えずに失敗します。
+
+- `releases`、`build/blobs`、`_headers` 以外の公開済みファイルの内容が変わった。
+- 1 ファイルが 25 MiB を超えた。
+- ファイル数が一覧自身を含めて 20,000 を超えた。
+
+後の 2 つは Cloudflare Pages の無料プランの上限です。
+
+## 前回の状態の復元
+
+`kex-build` が前回の実行から必要とするのは `releases` と `build/blobs` だけで、チャンクは要りません。ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得して、`kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
+
+## 配信先への送信
+
+ワークフローは送るファイルの一覧を作るところまでを行い、配信先への送信はまだ行いません。リポジトリの変数 `KEX_DATA_URL` が空の間、定期実行は止まっています。手動で実行すると、空の状態から全系列を生成し、送るファイルの数とバイト数を実行結果の Summary に表示します。
+
+`deploy/data/_headers` は Cloudflare Pages 用の設定で、別オリジンからの取得と `Range` を許可し、チャンクを長期間キャッシュさせます。

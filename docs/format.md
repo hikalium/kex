@@ -14,6 +14,8 @@ uses `Range` when the server supports it.
 | `releases` | on every build | The list of published commits. Serve it with `Cache-Control: no-cache`. |
 | `pack/<n>` | never | Chunk `n` of the pack, `n` counted from 0 in decimal. May be cached forever. |
 | `build/blobs` | on every build | The builder's record. Readers do not use it. |
+| `ingest/files` | on every build | The Git blob ID, size and path of every published file (see [ingest.md](ingest.md)). Readers do not use it. |
+| `_headers` | rarely | Cloudflare Pages headers: CORS, `Range`, and caching of `pack/<n>`. |
 
 ## The pack
 

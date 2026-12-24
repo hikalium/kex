@@ -52,6 +52,8 @@ target/release/kex verify
 cargo run --release -p kex-build -- --git target/linux.git --out target/site/data v6.12=<コミット>
 ```
 
+`crates/kex-ingest` は、Linus の master と保守中の各 longterm 系列の最新を kernel.org の情報から選び、未公開のコミットだけを取得して `kex-build` に渡し、配信先へ送るファイルの一覧を作ります。手順と [GitHub Actions](.github/workflows/ingest.yml) の動作は [docs/ingest.md](docs/ingest.md) に書いています。
+
 ## kex を試す手順
 
 1. `/` を押して `schedule` と入力し、Enter で定義を開きます。`__schedule_loop` の呼び出しをクリックし、戻る操作で元の行へ戻れます。

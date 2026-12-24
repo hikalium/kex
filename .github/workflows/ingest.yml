@@ -1,0 +1,93 @@
+name: Ingest kernel series
+
+# Brings the newest commit of Linus's master and of every maintained
+# longterm series into the kex data directory. See docs/ingest.md.
+#
+# Until a data site exists (repository variable KEX_DATA_URL), a run starts
+# from an empty directory, builds every series and only reports what it would
+# upload. Nothing leaves the runner.
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+  workflow_dispatch:
+    inputs:
+      with_stable:
+        description: Also take the current stable series, which is not longterm
+        type: boolean
+        default: false
+      full_restore:
+        description: Download every published file first, not only the two that kex-build needs
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ingest
+  cancel-in-progress: false
+
+# bash with pipefail, so a failure before `tee` fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  ingest:
+    # Scheduled runs wait for the data site; a manual run is always allowed.
+    if: github.event_name != 'schedule' || vars.KEX_DATA_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      DATA: ${{ github.workspace }}/target/data
+      DATA_URL: ${{ vars.KEX_DATA_URL }}
+      ALL: ${{ inputs.full_restore && '--all' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build kex-build and kex-ingest
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build --release --locked -p kex-build -p kex-ingest
+      - name: Restore the published state
+        if: env.DATA_URL != ''
+        run: |
+          mkdir -p "$DATA/ingest"
+          get() { curl --fail --silent --show-error --retry 3 --create-dirs -o "$DATA/$1" "${DATA_URL%/}/$1"; }
+          export -f get
+          get ingest/files
+          # `missing` checks the list before it prints any path.
+          target/release/kex-ingest missing --out "$DATA" $ALL > "$RUNNER_TEMP/missing"
+          xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
+          target/release/kex-ingest verify --out "$DATA" $ALL
+      - name: Read kernel.org's release list
+        run: curl --fail --silent --show-error --retry 3 -o "$RUNNER_TEMP/releases.json" https://www.kernel.org/releases.json
+      - name: Fetch and build the new commits
+        run: |
+          mkdir -p "$DATA"
+          cp deploy/data/_headers "$DATA/_headers"
+          target/release/kex-ingest update \
+            --releases "$RUNNER_TEMP/releases.json" \
+            --git target/linux.git \
+            --out "$DATA" \
+            --kex-build target/release/kex-build \
+            --upload-list "$RUNNER_TEMP/upload" \
+            ${{ inputs.with_stable && '--with-stable' || '' }} | tee "$RUNNER_TEMP/report"
+      - name: Report
+        run: |
+          bytes=0
+          while read -r path; do bytes=$((bytes + $(stat -c %s "$DATA/$path"))); done < "$RUNNER_TEMP/upload"
+          {
+            echo '### Series'
+            echo '| series | commit | ref | state |'
+            echo '|---|---|---|---|'
+            grep -v '^upload' "$RUNNER_TEMP/report" | sed 's/\t/ | /g; s/^/| /; s/$/ |/'
+            echo
+            echo "Files to upload: $(wc -l < "$RUNNER_TEMP/upload") ($bytes bytes)."
+            echo "Files on the site after this run: $(wc -l < "$DATA/ingest/files") of 20000."
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The upload to the data site goes here. It sends the files named in
+      # $RUNNER_TEMP/upload in that order, so `releases` arrives last.

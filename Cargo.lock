@@ -80,6 +80,13 @@ name = "kex-format"
 version = "0.1.0"
 
 [[package]]
+name = "kex-ingest"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+]
+
+[[package]]
 name = "kex-verify"
 version = "0.1.0"
 

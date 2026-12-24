@@ -1,0 +1,11 @@
+# Cloudflare Pages headers for the kex data site.
+# The app is served from another origin and reads these files with fetch().
+/*
+  Access-Control-Allow-Origin: *
+  Access-Control-Allow-Headers: Range
+  Access-Control-Expose-Headers: Content-Length, Content-Range
+  Cache-Control: no-cache
+# A published chunk never changes.
+/pack/*
+  ! Cache-Control
+  Cache-Control: public, max-age=31536000, immutable
