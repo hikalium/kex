@@ -314,6 +314,9 @@ async function lookup(text, turn) {
     console.error(error);
   }
 }
+document.addEventListener('scroll', e => {
+  if (e.target.id === 'code') e.target.classList.toggle('pan', e.target.scrollLeft > 0);
+}, {capture:true, passive:true});
 query.onfocus = query.oninput = search;
 document.addEventListener('keydown', e => {
   if ($('dialog[open]') || e.isComposing || e.metaKey || e.ctrlKey || e.altKey) return;

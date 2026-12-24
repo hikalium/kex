@@ -79,7 +79,9 @@ summary::-webkit-details-marker {display:none}
 .lines {width:100%; position:relative; padding:12px 0}
 .line {display:flex; min-height:24px}
 #code:not(.wrap) .line {content-visibility:auto; contain-intrinsic-size:auto 24px; width:max-content; min-width:100%}
-.num,.gap {user-select:none; text-align:right; padding-right:15px; color:#758397; background:white; font-size:13px; position:sticky; left:0; flex:0 0 74px; border-right:1px solid #edf1f4}
+.num,.gap {user-select:none; text-align:right; padding-right:15px; color:#758397; background:white; font-size:13px; flex:0 0 74px; border-right:1px solid #edf1f4}
+/* A sticky number on every line makes each frame slow to compose, so only pin them while the code is scrolled sideways. */
+#code.pan :is(.num,.gap) {position:sticky; left:0}
 .gap {background:#f2f6f9; text-align:left; padding-left:34px}
 .line:hover,.line:hover .num {background:#f5f9fa}
 .lines .selected,.lines .selected .num {background:#def6ef}

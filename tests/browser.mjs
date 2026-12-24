@@ -222,6 +222,14 @@ test('a file shows the lines near the selection first and keeps them for later s
   assert.equal(await p.locator('.selected').count(), 14);
   assert.equal(await p.locator('.line').count(), 2048);
   assert.equal(await p.locator('.page').count(), 2);
+  await p.setViewportSize({width:700, height:860});
+  const left = (await p.locator('.selected .num').first().boundingBox()).x;
+  await p.locator('#code').evaluate(el => { el.scrollLeft = 150; });
+  await p.waitForSelector('#code.pan');
+  assert.equal(await p.locator('#code').evaluate(el => el.scrollLeft), 150);
+  assert.equal((await p.locator('.selected .num').first().boundingBox()).x, left);
+  await p.locator('#code').evaluate(el => { el.scrollLeft = 0; });
+  await p.waitForSelector('#code:not(.pan)');
 });
 
 test('tree keeps shared folders across versions and reveals a collapsed selection', async t => {
