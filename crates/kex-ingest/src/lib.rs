@@ -65,7 +65,9 @@ options for update:
                         (required with --lines-build)
   --lines-limit <n>     build at most <n> line indexes from nothing in one run
                         and leave the rest to the next run (default: no limit)
-  --kex-build-arg <arg> an extra argument for kex-build, such as --text; repeatable
+  --kex-build-arg <arg> an extra argument for kex-build, such as --text, when it
+                        builds master and the stable series; base releases are
+                        built without it; repeatable
   --delete-list <file>  write the published paths to delete after the upload
   --keep-indexes <n>    commits per series that keep their indexes (default: 1);
                         0 deletes nothing
@@ -881,7 +883,10 @@ fn update(
     let mut builds = Vec::new();
     for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
         commits[at] = fetch(git_dir, &p.url, &p.target.refname, Without::History)?;
-        builds.push(format!("{}={}", p.target.series, commits[at]));
+        builds.push((
+            series::is_base(&p.target.series),
+            format!("{}={}", p.target.series, commits[at]),
+        ));
     }
     // A branch can move between `plan` and the fetch, onto a commit that is
     // already published under another name; kex-build then skips it.
@@ -890,10 +895,24 @@ fn update(
             .kex_build
             .clone()
             .unwrap_or_else(|| "kex-build".into());
-        let mut command = Command::new(&program);
-        command.arg("--git").arg(git_dir).arg("--out").arg(out);
-        command.args(&options.kex_build_args);
-        build(&program, command.args(&builds))?;
+        // Base releases first and without the extra arguments: they are
+        // not the latest of a series, so they get no index of their own.
+        for base in [true, false] {
+            let names: Vec<&String> = builds
+                .iter()
+                .filter(|(is_base, _)| *is_base == base)
+                .map(|(_, name)| name)
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let mut command = Command::new(&program);
+            command.arg("--git").arg(git_dir).arg("--out").arg(out);
+            if !base {
+                command.args(&options.kex_build_args);
+            }
+            build(&program, command.args(names))?;
+        }
         let done = published(out)?;
         for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
             if !done.iter().any(|(id, _)| *id == commits[at]) {

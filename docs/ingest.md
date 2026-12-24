@@ -18,7 +18,7 @@
 - 系列 `6.12` には `v6.12`、`master` には最新の mainline リリース（`latest_stable` の系列、たとえば `v7.4`）を、タグ名をそのまま系列名にして加えます。
 - 最も古い元のリリースだけが全履歴の索引を持ちます。それより新しい元のリリースは 1 つ前の元のリリースへの差分、`6.12.123` は `v6.12` への差分、`master` は最新のリリースへの差分です。読む側は base を順にたどります。
 - 履歴は `--history-git` のリポジトリに `git fetch --filter=blob:none` で取得します。コミットとツリーだけで約 1.8 GB あり、ワークフローは Actions のキャッシュに保存します。git.kernel.org はこの指定を無視して全ファイルを送るため、ワークフローは `--history-mainline` と `--history-stable` で GitHub 上のミラー（`torvalds/linux`、`gregkh/linux`）から取得します。コミット ID は kernel.org で解決したものを使い、ミラーにそのコミットがなければ失敗します。
-- `--kex-build-arg` は `kex-build` に引数を足します。ワークフローは `--text` を渡し、[全文検索の索引](text-index.md)を作ります。
+- `--kex-build-arg` は、`master` と stable の系列を作る `kex-build` に引数を足します。ワークフローは `--text` を渡し、[全文検索の索引](text-index.md)を作ります。元のリリースは各系列の最新ではないため、この引数を付けずに先に別の呼び出しで作ります。stable は元のリリースと違いが大きく（6.12.123 と v6.12 で 23%）、元のリリースの索引を基準にできません。
 - stable の系列には `--upstream` として `master` のコミットを渡します。
 - 公開済みで索引のないコミットは `plan` が `unindexed` と表示し、次の `update` が索引だけを作ります。途中で失敗した実行はこれで回復します。
 
