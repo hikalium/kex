@@ -46,7 +46,8 @@ fetch    clones the epochs of a list from the archive into <work>, one at
 index    builds the index from every file in <state>. --out writes it to
          <out>/mail.z and <out>/mail.pack. --data appends it to the pack of
          a data directory that kex-build wrote and names it in the release
-         list on the commit --rev, or on the first commit of the list. When
+         list on --rev (a series name or a full commit ID), or on the first
+         commit of the list. When
          the data directory already holds the index of the same state, the
          pack does not grow.
 covers   counts how many of the Message-IDs in <file>, one per line, each
@@ -630,12 +631,17 @@ fn in_data(
     let dir = Directory(data.to_path_buf());
     let (list, commit, old) = {
         let site = Site::open(&dir).map_err(data_error)?;
-        let commit = match rev {
-            Some(rev) => site.release(rev).map_err(data_error)?.commit().to_string(),
-            None => (site.releases().first())
-                .map(|row| row.commit.clone())
-                .ok_or_else(|| other("the data directory publishes no commit"))?,
+        // Found in the list alone: the files of the commit may not be here.
+        let rows = site.releases();
+        let row = match rev {
+            Some(rev) => (rows.iter().find(|row| row.name == rev))
+                .or_else(|| rows.iter().find(|row| row.commit == rev))
+                .ok_or_else(|| other(format!("the data directory publishes no {rev}")))?,
+            None => {
+                (rows.first()).ok_or_else(|| other("the data directory publishes no commit"))?
+            }
         };
+        let commit = row.commit.clone();
         let tagged = |row: &site::Release| {
             let at = row.extra.iter().find(|(tag, _)| tag == TAG)?.1;
             Some((row.commit.clone(), at))

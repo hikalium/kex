@@ -22,6 +22,10 @@ on:
         description: Download every published file first, not only the ones kex-build needs
         type: boolean
         default: false
+      fetch_mail:
+        description: Fetch new mail from lore.kernel.org, which scheduled runs do on Sundays only
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -53,7 +57,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup override set stable
-          cargo build --release --locked -p kex-build -p kex-history-build -p kex-lines-build -p kex-ingest
+          cargo build --release --locked -p kex-build -p kex-history-build -p kex-lines-build -p kex-mail-build -p kex-ingest
       - name: Restore the published state
         if: env.DATA_URL != ''
         run: |
@@ -95,6 +99,12 @@ jobs:
       - name: Fetch and build the new commits
         run: |
           mkdir -p "$DATA"
+          # A new mail index is the size of the whole index, so mail is
+          # fetched once a week. Every run names the index on the new master.
+          MAIL_FETCH=
+          if [ "${{ inputs.fetch_mail }}" = true ] || [ "$(date -u +%u)" = 7 ]; then
+            MAIL_FETCH="--mail-work $RUNNER_TEMP/mail"
+          fi
           cp deploy/data/_headers "$DATA/_headers"
           target/release/kex-ingest update \
             --releases "$RUNNER_TEMP/releases.json" \
@@ -109,6 +119,9 @@ jobs:
             --lines-git target/linux-lines.git \
             --lines-limit 1 \
             --kex-build-arg --text \
+            --mail-build target/release/kex-mail-build \
+            --mail-since 2019-11-24 \
+            $MAIL_FETCH \
             --upload-list "$RUNNER_TEMP/upload" \
             --delete-list "$RUNNER_TEMP/delete" \
             ${{ inputs.with_stable && '--with-stable' || '' }} | tee "$RUNNER_TEMP/report"
