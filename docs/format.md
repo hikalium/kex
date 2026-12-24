@@ -130,13 +130,44 @@ it is empty when the line is unconditional, and never holds a tab.
 `docs/scanner.md` says what `kex-build` records as a candidate.
 
 A name starts a new bucket when the upper 10 bits of the 32-bit FNV-1a
-hash of its bytes are zero, about one name in 1,024. The boundaries depend
-on the names alone, so two commits share the bytes of every bucket whose
-names did not change, and the pack stores those once.
+hash of its bytes are zero, about one name in 1,024, so the boundaries
+depend on the names alone.
 
 For Linux v6.12 the index holds 7,222,843 candidates in 55 MB of the pack:
 a table of 99 kB (221 kB unpacked) and about 7,000 buckets of 8 kB each on
 average.
+
+### Laid over the index of another commit
+
+A full index for every commit would add those 55 MB each time, although
+one changed line moves the line numbers of only one file. A commit whose
+sources are nearly those of a commit published before shares that
+commit's index, the base:
+
+| Tag | Object |
+| --- | --- |
+| `defs` | The definition table of the base, at the location the base's row gives |
+| `defs.d` | A definition table, of the same form, for the sources that changed or were added |
+| `defs.d.gone` | The paths of the base whose rows are void, one per line, ascending: the sources that changed or are gone |
+
+`defs.d` is absent when no source that changed or was added defines
+anything, and `defs.d.gone` when no source changed or is gone. A reader
+finds the candidates of a name in the index of `defs`, drops the ones
+whose path is in `defs.d.gone`, adds the ones it finds in the index of
+`defs.d`, and sorts by path, line and kind. That is two tables, two
+buckets and the list of paths. A base is always a full index, never one
+laid over another.
+
+`kex-build` takes as the base the published commit with a full index whose
+sources differ least, and writes a full index when more than one source
+in eight differs or no commit can be a base. To compare, it records the
+blob ID and path of every scanned source of a commit with a full index in
+`build/defs/<commit>` (4.7 MB for v6.12), next to `build/blobs`; a reader
+does not use it. Without the record a commit is not a base.
+
+After the full index of v6.12, the index of v6.12.1 (3 sources differ)
+takes 2.8 kB, that of v6.12.20 (3,365 sources) 4.1 MB, and v6.13 gets a
+full index again.
 
 ## Kbuild index
 

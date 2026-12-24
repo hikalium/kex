@@ -16,6 +16,25 @@ use crate::site::Location;
 /// Tag of the definition table in a row of the release list.
 pub const TAG: &str = "defs";
 
+/// Tag of the definition table of the files that differ from the base, in
+/// an index laid over the index of another commit: `defs` then names the
+/// table of that commit.
+pub const DELTA_TAG: &str = "defs.d";
+
+/// Tag of the list of paths whose rows in the base index are void.
+pub const GONE_TAG: &str = "defs.d.gone";
+
+/// Reads a list of void paths: one path per line, ascending. `None` unless
+/// it is well formed and not empty.
+pub fn parse_gone(text: &str) -> Option<Vec<&str>> {
+    let paths: Vec<&str> = text.lines().collect();
+    let sorted = paths
+        .windows(2)
+        .all(|pair| pair[0].as_bytes() < pair[1].as_bytes());
+    let whole = text.ends_with('\n') && paths.iter().all(|path| valid_path(path));
+    (sorted && whole).then_some(paths)
+}
+
 /// What a definition can be, as written in a bucket.
 pub const KINDS: [&str; 9] = [
     "function",
@@ -206,6 +225,14 @@ mod tests {
             "\t00 2 9\n",
         ] {
             assert_eq!(parse_table(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn void_paths_are_valid_and_ascend() {
+        assert_eq!(parse_gone("a/b.c\nc.h\n"), Some(vec!["a/b.c", "c.h"]));
+        for bad in ["", "a.c", "b.c\na.c\n", "a.c\na.c\n", "/a.c\n", "a.c\n\n"] {
+            assert_eq!(parse_gone(bad), None, "{bad:?}");
         }
     }
 

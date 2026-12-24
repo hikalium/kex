@@ -218,9 +218,10 @@ fn build(
         // the files.
         let started = Instant::now();
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let plan = defs::plan(&Directory(out.into()), writer.releases(), &tree)?;
         let (stored, definitions, rules) = std::thread::scope(|scope| {
             let definitions =
-                scope.spawn(|| defs::scan(git_dir, &tree, threads.saturating_sub(1).max(1)));
+                scope.spawn(|| defs::scan(git_dir, &plan, threads.saturating_sub(1).max(1)));
             let rules = scope.spawn(|| defs::build_rules(git_dir, &commit));
             // Blobs are compressed a batch at a time, on every processor.
             let mut batch: Vec<(&BlobKey, Vec<u8>)> = Vec::new();
@@ -272,14 +273,22 @@ fn build(
         // Indexes of the commit, by their tag in the release list.
         let mut extra: Vec<(&str, Location)> = Vec::new();
         let scanned = started.elapsed().as_secs_f64();
-        if let Some(built) = definitions.write(&mut writer)? {
-            extra.push((kex_format::defs::TAG, built.table));
-            println!(
-                "{name}: {} definitions in {} bytes ({} left out)",
-                built.definitions,
-                writer.end() - files_end,
-                built.skipped
-            );
+        if let Some(built) = definitions.write(&plan, &commit, &mut writer)? {
+            extra.extend(built.tags);
+            match built.base {
+                Some((base, changed, gone)) => println!(
+                    "{name}: definitions based on {base}: {changed} sources differ ({gone} void), {} definitions in {} bytes ({} left out)",
+                    built.definitions,
+                    writer.end() - files_end,
+                    built.skipped
+                ),
+                None => println!(
+                    "{name}: {} definitions in {} bytes ({} left out)",
+                    built.definitions,
+                    writer.end() - files_end,
+                    built.skipped
+                ),
+            }
         }
         let defs_end = writer.end();
         if let Some(table) = defs::write_build_rules(&rules, &mut writer)? {

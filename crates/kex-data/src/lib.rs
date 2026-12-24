@@ -390,19 +390,48 @@ impl Release<'_> {
     /// Every definition candidate of `name`, sorted by path and line. The
     /// result is empty when nothing defines the name; the error is
     /// [`Error::NotFound`] when the commit has no definition index at all.
-    /// Reads the definition table and one bucket.
+    /// Reads the definition table and one bucket; for an index laid over
+    /// the index of another commit, also the table and one bucket of the
+    /// files that differ, and the list of void paths.
     pub fn definitions(&self, name: &str) -> Result<Vec<Definition>> {
         let at = self
             .object(defs::TAG)
             .ok_or_else(|| Error::NotFound(format!("definition index of {}", self.name)))?;
-        let what = format!("{}: definition table", self.name);
+        let mut found = self.definitions_in(at, name, "")?;
+        if let Some(at) = self.object(defs::GONE_TAG) {
+            let what = format!("{}: void paths of the definition index", self.name);
+            let gone = self.site.text(at, &what)?;
+            let gone =
+                defs::parse_gone(&gone).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
+            found.retain(|def| {
+                gone.binary_search_by(|path| path.as_bytes().cmp(def.path.as_bytes()))
+                    .is_err()
+            });
+        }
+        if let Some(at) = self.object(defs::DELTA_TAG) {
+            found.extend(self.definitions_in(at, name, "changed ")?);
+            found.sort_by(|a, b| {
+                (a.path.as_bytes(), a.line, a.kind, &a.condition).cmp(&(
+                    b.path.as_bytes(),
+                    b.line,
+                    b.kind,
+                    &b.condition,
+                ))
+            });
+        }
+        Ok(found)
+    }
+
+    /// The rows of `name` in the definition index whose table is at `at`.
+    fn definitions_in(&self, at: Location, name: &str, which: &str) -> Result<Vec<Definition>> {
+        let what = format!("{}: {which}definition table", self.name);
         let table = self.site.text(at, &what)?;
         let table =
             defs::parse_table(&table).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
         let Some(at) = defs::bucket_of(&table, name) else {
             return Ok(Vec::new());
         };
-        let what = format!("{}: definitions near {name}", self.name);
+        let what = format!("{}: {which}definitions near {name}", self.name);
         let bucket = self.site.text(at, &what)?;
         let rows =
             defs::parse_bucket(&bucket).ok_or_else(|| Error::Data(format!("malformed {what}")))?;
@@ -691,6 +720,34 @@ impl<S: Sink> Writer<S> {
         self.append(table.as_bytes())
     }
 
+    /// Appends what lays a definition index over the index of another
+    /// commit, and returns the tags for [`Writer::release`]: the table of
+    /// that commit at `base` under [`defs::TAG`], the list `gone` of paths
+    /// whose rows in it are void (ascending), and the index of `sorted`,
+    /// the definitions of the files that changed or were added.
+    pub fn definitions_over<'a>(
+        &mut self,
+        base: Location,
+        gone: &[&str],
+        sorted: impl IntoIterator<Item = defs::Def<'a>>,
+    ) -> Result<Vec<(&'static str, Location)>> {
+        let mut tags = vec![(defs::TAG, base)];
+        let mut sorted = sorted.into_iter().peekable();
+        if sorted.peek().is_some() {
+            tags.push((defs::DELTA_TAG, self.definitions(sorted)?));
+        }
+        if !gone.is_empty() {
+            let text: String = gone.iter().map(|path| format!("{path}\n")).collect();
+            if defs::parse_gone(&text).is_none() {
+                return Err(Error::Data(
+                    "the void paths of a definition index cannot be published".into(),
+                ));
+            }
+            tags.push((defs::GONE_TAG, self.append(text.as_bytes())?));
+        }
+        Ok(tags)
+    }
+
     /// Appends the buckets of `batch` and adds their rows to `table`.
     fn definition_buckets(
         &mut self,
@@ -887,6 +944,7 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "aaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const D: &str = "dddddddddddddddddddddddddddddddddddddddd";
 
     type Files = &'static [(&'static str, bool, &'static [u8])];
     const V1: Files = &[
@@ -984,6 +1042,71 @@ mod tests {
         }
         assert_eq!(rules.of("a/b.h").unwrap(), []);
         assert_eq!(rules.of("zz.c").unwrap(), []);
+    }
+
+    #[test]
+    fn lays_definitions_of_changed_files_over_a_base_index() {
+        use kex_format::defs::Def;
+        let def = |name, path, line| Def {
+            name,
+            path,
+            line,
+            kind: "function",
+            condition: "",
+        };
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let base = writer
+            .definitions([
+                def("f", "a.c", 1),
+                def("f", "b.c", 2),
+                def("f", "c.c", 3),
+                def("g", "b.c", 9),
+                def("h", "c.c", 5),
+            ])
+            .unwrap();
+        // b.c changed, c.c is gone, 0.c is new.
+        let over = writer
+            .definitions_over(
+                base,
+                &["b.c", "c.c"],
+                [def("f", "0.c", 7), def("f", "b.c", 4), def("i", "b.c", 1)],
+            )
+            .unwrap();
+        assert_eq!(over[0], ("defs", base));
+        assert_eq!((over[1].0, over[2].0), ("defs.d", "defs.d.gone"));
+        // Nothing differs: the index is the base index.
+        let same = writer.definitions_over(base, &[], []).unwrap();
+        assert_eq!(same, [("defs", base)]);
+        // Only removals.
+        let less = writer.definitions_over(base, &["a.c"], []).unwrap();
+        assert_eq!(less.len(), 2);
+        assert!(writer.definitions_over(base, &["b.c", "a.c"], []).is_err());
+        let files = [Entry {
+            path: "a.c".into(),
+            at: writer.append(b"x\n").unwrap(),
+            lines: 1,
+            kind: "text",
+        }];
+        writer.release("v1", A, &files, &[("defs", base)]).unwrap();
+        writer.release("v2", B, &files, &over).unwrap();
+        writer.release("v3", C, &files, &same).unwrap();
+        writer.release("v4", D, &files, &less).unwrap();
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        let find = |release: &str, name: &str| -> Vec<(String, u64)> {
+            let found = site.release(release).unwrap().definitions(name).unwrap();
+            found.into_iter().map(|d| (d.path, d.line)).collect()
+        };
+        let at = |path: &str, line| (path.to_string(), line);
+        assert_eq!(find("v1", "f"), [at("a.c", 1), at("b.c", 2), at("c.c", 3)]);
+        assert_eq!(find("v2", "f"), [at("0.c", 7), at("a.c", 1), at("b.c", 4)]);
+        assert_eq!(find("v2", "g"), []);
+        assert_eq!(find("v2", "h"), []);
+        assert_eq!(find("v2", "i"), [at("b.c", 1)]);
+        assert_eq!(find("v2", "zz"), []);
+        assert_eq!(find("v3", "f"), find("v1", "f"));
+        assert_eq!(find("v4", "f"), [at("b.c", 2), at("c.c", 3)]);
+        assert_eq!(find("v4", "g"), [at("b.c", 9)]);
     }
 
     #[test]

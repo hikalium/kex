@@ -5,7 +5,7 @@
 //! other threads while the files of the commit are stored.
 
 use crate::{BlobKey, Failure, read_blobs};
-use kex_data::{Sink, Writer};
+use kex_data::{Sink, Store, Writer};
 use kex_format::defs::{self, Def};
 use kex_format::kbuild;
 use kex_format::site::Location;
@@ -24,21 +24,136 @@ pub struct Definitions<'a> {
     scans: Vec<FileScan>,
 }
 
-/// Scans every C and assembly file of `tree`, reading the blobs from Git
-/// and scanning them on `threads` threads.
-pub fn scan<'a>(
-    git_dir: &str,
+/// A source file of a tree: its path and blob.
+type Source<'a> = (&'a str, &'a BlobKey);
+
+/// Which files of a commit to scan for its definition index.
+pub struct Plan<'a> {
+    /// Every C and assembly file of the tree, in path order.
+    sources: Vec<Source<'a>>,
+    /// The published commit whose index the new one is laid over, if any.
+    base: Option<Base<'a>>,
+}
+
+struct Base<'a> {
+    commit: String,
+    /// The definition table of the base.
+    table: Location,
+    /// Paths of the base whose files changed or are gone, ascending.
+    gone: Vec<String>,
+    /// The sources that changed or were added.
+    changed: Vec<Source<'a>>,
+}
+
+/// An index is laid over another commit's when at most one in this many of
+/// its sources differ from that commit's.
+const REBASE: usize = 8;
+
+/// Key of the builder's record of a commit with a full definition index:
+/// the blob ID and path of every scanned source, in path order.
+fn record_key(commit: &str) -> String {
+    format!("build/defs/{commit}")
+}
+
+/// Reads a record as blob ID and path. `None` unless the paths ascend.
+fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
+    let rows: Vec<(&str, &str)> = text
+        .lines()
+        .map(|row| row.split_once('\t'))
+        .collect::<Option<_>>()?;
+    rows.windows(2)
+        .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes())
+        .then_some(rows)
+}
+
+/// How `sources` differ from a recorded base: the base paths that changed
+/// or are gone, and the sources that changed or were added.
+fn compare<'a>(base: &[(&str, &str)], sources: &[Source<'a>]) -> (Vec<String>, Vec<Source<'a>>) {
+    let (mut gone, mut changed) = (Vec::new(), Vec::new());
+    let (mut b, mut s) = (0, 0);
+    while b < base.len() || s < sources.len() {
+        let order = match (base.get(b), sources.get(s)) {
+            (Some(old), Some(new)) => old.1.as_bytes().cmp(new.0.as_bytes()),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Greater,
+        };
+        let same = order.is_eq() && base[b].0 == sources[s].1.0;
+        if order.is_le() && !same {
+            gone.push(base[b].1.to_string());
+        }
+        if order.is_ge() && !same {
+            changed.push(sources[s]);
+        }
+        b += usize::from(order.is_le());
+        s += usize::from(order.is_ge());
+    }
+    (gone, changed)
+}
+
+/// Chooses what to scan for the definition index of `tree`. When a
+/// published commit with a full index has nearly the same sources, only
+/// the sources that differ are scanned and the rest of the index is shared
+/// with that commit; `records` holds what the builder recorded of such
+/// commits.
+pub fn plan<'a>(
+    records: &impl Store,
+    releases: &[kex_format::site::Release],
     tree: &'a [(&'a str, BlobKey)],
-    threads: usize,
-) -> Scanned<Definitions<'a>> {
+) -> Result<Plan<'a>, Failure> {
+    // Symbolic links are not followed: their targets are scanned under
+    // their own paths.
+    let mut sources: Vec<Source> = tree
+        .iter()
+        .filter(|(path, key)| !key.1 && kex_scan::language(path).is_some())
+        .map(|(path, key)| (*path, key))
+        .collect();
+    sources.sort_unstable_by_key(|(path, _)| path.as_bytes());
+    let mut best: Option<Base> = None;
+    for row in releases {
+        let tag = |tag: &str| row.extra.iter().find(|e| e.0 == tag).map(|e| e.1);
+        let Some(table) = tag(defs::TAG) else {
+            continue;
+        };
+        if tag(defs::DELTA_TAG).is_some() || tag(defs::GONE_TAG).is_some() {
+            continue;
+        }
+        // Without its record the commit cannot be a base.
+        let Ok(record) = records.get(&record_key(&row.commit)) else {
+            continue;
+        };
+        let record = String::from_utf8(record)?;
+        let base = parse_record(&record)
+            .ok_or_else(|| format!("malformed {}", record_key(&row.commit)))?;
+        let (gone, changed) = compare(&base, &sources);
+        if best
+            .as_ref()
+            .is_none_or(|b| changed.len() + gone.len() < b.changed.len() + b.gone.len())
+        {
+            best = Some(Base {
+                commit: row.commit.clone(),
+                table,
+                gone,
+                changed,
+            });
+        }
+    }
+    let base = best.filter(|b| (b.changed.len() + b.gone.len()) * REBASE <= sources.len());
+    Ok(Plan { sources, base })
+}
+
+/// Scans the sources that `plan` chose, reading the blobs from Git and
+/// scanning them on `threads` threads.
+pub fn scan<'a>(git_dir: &str, plan: &Plan<'a>, threads: usize) -> Scanned<Definitions<'a>> {
+    let files = match &plan.base {
+        Some(base) => &base.changed,
+        None => &plan.sources,
+    };
     let mut wanted: Vec<&BlobKey> = Vec::new();
     let mut languages: Vec<Language> = Vec::new();
     let mut slots: HashMap<(&BlobKey, bool), usize> = HashMap::new();
     let mut sources = Vec::new();
-    for (path, key) in tree {
-        // Symbolic links are not followed: their targets are scanned under
-        // their own paths.
-        let Some(language) = kex_scan::language(path).filter(|_| !key.1) else {
+    for (path, key) in files {
+        let Some(language) = kex_scan::language(path) else {
             continue;
         };
         let next = wanted.len();
@@ -92,8 +207,13 @@ pub fn scan<'a>(
 
 /// What [`Definitions::write`] wrote.
 pub struct Written {
-    /// Location of the definition table.
-    pub table: Location,
+    /// The tags of the index for the release list.
+    pub tags: Vec<(&'static str, Location)>,
+    /// The commit whose index this one is laid over, with the number of
+    /// sources that changed or were added and of base paths that are void.
+    pub base: Option<(String, usize, usize)>,
+    /// Definitions written: all of them, or with a base those of the
+    /// sources that changed or were added.
     pub definitions: usize,
     /// Candidates left out because the format cannot carry their name or
     /// condition.
@@ -101,9 +221,15 @@ pub struct Written {
 }
 
 impl Definitions<'_> {
-    /// Appends the definition index to the pack. `None` when the tree
-    /// defines nothing.
-    pub fn write<S: Sink>(&self, writer: &mut Writer<S>) -> Result<Option<Written>, Failure> {
+    /// Appends the definition index of `commit` to the pack: a full index
+    /// with its record for later commits, or what lays it over the base of
+    /// `plan`. `None` when the tree defines nothing.
+    pub fn write<S: Sink>(
+        &self,
+        plan: &Plan,
+        commit: &str,
+        writer: &mut Writer<S>,
+    ) -> Result<Option<Written>, Failure> {
         let mut skipped = 0;
         let mut rows: Vec<Def> = Vec::new();
         for (path, slot) in &self.sources {
@@ -128,13 +254,13 @@ impl Definitions<'_> {
                 }
             }
         }
-        if rows.is_empty() {
+        if rows.is_empty() && plan.base.is_none() {
             return Ok(None);
         }
         // Sorts parts on every processor; the sort of the whole then only
         // merges them.
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let part = rows.len().div_ceil(threads);
+        let part = rows.len().div_ceil(threads).max(1);
         std::thread::scope(|scope| {
             for part in rows.chunks_mut(part) {
                 scope.spawn(|| part.sort_unstable());
@@ -143,9 +269,28 @@ impl Definitions<'_> {
         rows.sort();
         rows.dedup();
         let definitions = rows.len();
-        let table = writer.definitions(rows)?;
+        let (tags, base) = match &plan.base {
+            Some(base) => {
+                let gone: Vec<&str> = base.gone.iter().map(String::as_str).collect();
+                (
+                    writer.definitions_over(base.table, &gone, rows)?,
+                    Some((base.commit.clone(), base.changed.len(), gone.len())),
+                )
+            }
+            None => {
+                let table = writer.definitions(rows)?;
+                let record: String = plan
+                    .sources
+                    .iter()
+                    .map(|(path, key)| format!("{}\t{path}\n", key.0))
+                    .collect();
+                writer.sink().put(&record_key(commit), record.as_bytes())?;
+                (vec![(defs::TAG, table)], None)
+            }
+        };
         Ok(Some(Written {
-            table,
+            tags,
+            base,
             definitions,
             skipped,
         }))
@@ -206,4 +351,32 @@ pub fn write_build_rules<S: Sink>(
     rows.sort_unstable();
     rows.dedup();
     Ok(Some(writer.build_rules(rows)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_sources_with_a_recorded_base() {
+        let key = |id: &str| (id.to_string(), false);
+        let (a, b, c, d) = (key("1"), key("2"), key("3"), key("4"));
+        let base = parse_record("1\ta.c\n2\tb.c\n3\tc.c\n4\te.c\n").unwrap();
+        assert_eq!(parse_record("1\tb.c\n2\ta.c\n"), None);
+        assert_eq!(parse_record("1 a.c\n"), None);
+        let same = [("a.c", &a), ("b.c", &b), ("c.c", &c), ("e.c", &d)];
+        assert_eq!(compare(&base, &same), (vec![], vec![]));
+        // 0.c added, b.c changed, c.c removed, f.c added.
+        let new = [
+            ("0.c", &d),
+            ("a.c", &a),
+            ("b.c", &c),
+            ("e.c", &d),
+            ("f.c", &b),
+        ];
+        let (gone, changed) = compare(&base, &new);
+        assert_eq!(gone, ["b.c", "c.c"]);
+        let changed: Vec<&str> = changed.iter().map(|source| source.0).collect();
+        assert_eq!(changed, ["0.c", "b.c", "f.c"]);
+    }
 }
