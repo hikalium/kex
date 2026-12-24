@@ -1,4 +1,5 @@
-//! Reading published data over HTTP or HTTPS.
+//! Reading published data over plain HTTP. Everything published is public,
+//! so the client carries no TLS.
 
 use kex_data::{Error, Result, Store};
 use std::cell::RefCell;
