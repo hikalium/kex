@@ -10,6 +10,7 @@ use std::io::{self, Write};
 mod def;
 mod history;
 mod http;
+mod uses;
 
 pub const USAGE: &str = "\
 kex - read published kex data
@@ -28,6 +29,10 @@ Commands:
   def <rev> <name> [--arch <arch>]
                             list where a name is defined: position, kind,
                             name and #if condition of each candidate
+  uses <rev> <name>         print the lines that mention an identifier, as
+                            path:line:text (--files: lines per file, --count:
+                            totals, both without reading sources; -n <n>:
+                            stop after <n> rows)
 
 <mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
 mail search every release that has a history index.
@@ -152,6 +157,12 @@ struct Options {
     recursive: bool,
     context: usize,
     arch: Option<String>,
+    /// `kex uses`: one row per file.
+    files: bool,
+    /// `kex uses`: totals only.
+    count: bool,
+    /// `kex uses`: the most rows to print.
+    limit: Option<usize>,
     words: Vec<String>,
 }
 
@@ -162,6 +173,9 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         recursive: false,
         context: 0,
         arch: None,
+        files: false,
+        count: false,
+        limit: None,
         words: Vec::new(),
     };
     let mut args = args.iter();
@@ -169,6 +183,12 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         match arg.as_str() {
             "--json" => o.json = true,
             "-r" | "--recursive" => o.recursive = true,
+            "--files" => o.files = true,
+            "--count" => o.count = true,
+            "-n" | "--limit" => match args.next().and_then(|n| number(n)) {
+                Some(n) => o.limit = Some(n),
+                None => return usage("-n needs a number of rows"),
+            },
             "--data" => match args.next() {
                 Some(dir) => o.data = dir.clone(),
                 None => return usage("--data needs a directory or a URL"),
@@ -409,6 +429,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["mail", _]
             | ["mail", _, _]
             | ["def", _, _]
+            | ["uses", _, _]
     );
     if !known {
         return usage(format!(
@@ -428,6 +449,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["stat", arg] => stat(out, &o, site, arg),
         ["verify"] => verify(out, &o, site, None),
         ["verify", rev] => verify(out, &o, site, Some(rev)),
+        ["uses", rev, name] => uses::uses(out, &o, site, rev, name),
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),

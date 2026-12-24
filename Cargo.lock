@@ -58,6 +58,7 @@ dependencies = [
  "kex-data",
  "kex-format",
  "kex-scan",
+ "kex-uses",
 ]
 
 [[package]]
@@ -77,6 +78,7 @@ version = "0.1.0"
 dependencies = [
  "kex-format",
  "kex-history",
+ "kex-uses",
  "miniz_oxide",
 ]
 
@@ -115,6 +117,14 @@ version = "0.1.0"
 [[package]]
 name = "kex-scan"
 version = "0.1.0"
+
+[[package]]
+name = "kex-uses"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+ "kex-scan",
+]
 
 [[package]]
 name = "kex-verify"

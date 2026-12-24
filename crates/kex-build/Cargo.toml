@@ -9,3 +9,4 @@ description = "Builds the published kex data from a Git repository"
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
 kex-scan = { path = "../kex-scan" }
+kex-uses = { path = "../kex-uses" }
