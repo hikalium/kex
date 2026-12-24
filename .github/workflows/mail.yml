@@ -62,7 +62,15 @@ jobs:
             while git ls-remote --exit-code "$ARCHIVE/$list/$((last + 1))" HEAD > /dev/null 2>&1; do
               last=$((last + 1))
             done
-            [ "$last" -ge 0 ] || { echo "$ARCHIVE/$list has no epoch 0"; exit 1; }
+            if [ "$last" -lt 0 ]; then
+              echo "| $list | | | | not on $ARCHIVE |" | tee -a "$RUNNER_TEMP/epochs"
+              continue
+            fi
+            # Leave time for the steps after this one.
+            if [ "$SECONDS" -gt 9000 ]; then
+              echo "| $list | | | | not read: out of time |" | tee -a "$RUNNER_TEMP/epochs"
+              continue
+            fi
             for epoch in $(seq "${FIRST:-$last}" "$last"); do
               repo="$RUNNER_TEMP/$list.$epoch.git"
               start=$SECONDS
@@ -97,6 +105,8 @@ jobs:
             END { for (list in n) print n[list], list }' "$RUNNER_TEMP/rest" "$RUNNER_TEMP/links" \
             | sort -rn | head -40 | tee "$RUNNER_TEMP/hints"
           {
+            cat "$RUNNER_TEMP/epochs"
+            echo
             echo "### Mails that the commits of $LINKS link to"
             echo '```'
             cat "$RUNNER_TEMP/covers"
