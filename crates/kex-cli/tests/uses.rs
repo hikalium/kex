@@ -34,7 +34,7 @@ fn site(name: &str, indexed: bool) -> PathBuf {
         });
     }
     let extra = if indexed {
-        writer.uses(&builder.finish()).unwrap().to_vec()
+        writer.uses(&builder.finish()).unwrap()
     } else {
         Vec::new()
     };

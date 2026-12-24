@@ -19,6 +19,11 @@ use std::collections::HashMap;
 pub const TAG: &str = "uses";
 /// Tag of the list of path chunks.
 pub const PATHS_TAG: &str = "uses.paths";
+/// Tags of an index that is a difference from the index of another commit:
+/// the table of its shards, its path list, and the [`Delta`] itself.
+pub const DELTA_TAG: &str = "uses.d";
+pub const DELTA_PATHS_TAG: &str = "uses.d.paths";
+pub const DELTA_FILES_TAG: &str = "uses.d.files";
 /// Paths per chunk of the path list.
 pub const PATHS_PER_CHUNK: u32 = 1024;
 
@@ -264,6 +269,115 @@ pub fn chunk_len(files: u32, chunk: u32) -> u32 {
         .min(u64::from(PATHS_PER_CHUNK)) as u32
 }
 
+/// How the index of a commit differs from the full index of another
+/// commit, its base. The files that changed between the two, or exist only
+/// in the newer, are the delta files: they have an index of their own, with
+/// shards and a path list in the same format, numbered from 0 in path
+/// order. The base answers for every other file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Delta {
+    /// Number of files in the base index.
+    pub base_files: u32,
+    /// For each delta file, the number of base paths that sort before its
+    /// path: a changed file has the number of its base file, an added file
+    /// the number of the base file it goes before. Never decreasing.
+    pub ranks: Vec<u32>,
+    /// The base files that changed or are gone, ascending. What the base
+    /// says about them does not hold.
+    pub gone: Vec<u32>,
+}
+
+fn steps(numbers: &[u32]) -> String {
+    let mut out = String::new();
+    let mut before = 0;
+    for (i, n) in numbers.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&(n - before).to_string());
+        before = *n;
+    }
+    out.push('\n');
+    out
+}
+
+fn unsteps(row: &str, expected: u32) -> Option<Vec<u32>> {
+    let mut numbers = Vec::new();
+    let mut before = 0u32;
+    for step in row.split(' ').filter(|_| !row.is_empty()) {
+        before = before.checked_add(number(step)?)?;
+        numbers.push(before);
+    }
+    (numbers.len() == expected as usize).then_some(numbers)
+}
+
+impl Delta {
+    /// The text to publish: `<base files> <delta files> <gone files>`, then
+    /// the ranks and the gone files, each on one line as steps from the
+    /// number before (from 0 for the first).
+    pub fn format(&self) -> String {
+        format!(
+            "{} {} {}\n{}{}",
+            self.base_files,
+            self.ranks.len(),
+            self.gone.len(),
+            steps(&self.ranks),
+            steps(&self.gone)
+        )
+    }
+
+    /// Reads what [`Delta::format`] wrote. `None` unless it is well formed,
+    /// the ranks are at most `base_files` and the gone files are distinct
+    /// files of the base.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut rows = text.strip_suffix('\n')?.split('\n');
+        let mut head = rows.next()?.split(' ').map(number);
+        let (base_files, files, gone) = (head.next()??, head.next()??, head.next()??);
+        let ranks = unsteps(rows.next()?, files)?;
+        let gone = unsteps(rows.next()?, gone)?;
+        let valid = head.next().is_none()
+            && rows.next().is_none()
+            && ranks.last().is_none_or(|&rank| rank <= base_files)
+            && gone.last().is_none_or(|&file| file < base_files)
+            && gone.windows(2).all(|pair| pair[0] < pair[1]);
+        valid.then_some(Self {
+            base_files,
+            ranks,
+            gone,
+        })
+    }
+
+    /// Number of files the index covers.
+    pub fn files(&self) -> u32 {
+        // Checked by `parse`: gone files are distinct and below base_files.
+        (self.base_files - self.gone.len() as u32).saturating_add(self.ranks.len() as u32)
+    }
+
+    /// The files that mention a name, in path order, from what the base
+    /// and the delta index say. A delta file `n` is numbered `base_files +
+    /// n` in the result. `None` when `delta` names a file the delta does
+    /// not have or the numbers do not fit.
+    pub fn merge(&self, base: &[FileUse], delta: &[FileUse]) -> Option<Vec<FileUse>> {
+        let mut out = Vec::with_capacity(base.len() + delta.len());
+        let mut base = base
+            .iter()
+            .filter(|u| self.gone.binary_search(&u.file).is_err())
+            .peekable();
+        for u in delta {
+            let rank = *self.ranks.get(u.file as usize)?;
+            while let Some(b) = base.next_if(|b| b.file < rank) {
+                out.push(*b);
+            }
+            out.push(FileUse {
+                file: self.base_files.checked_add(u.file)?,
+                lines: u.lines,
+            });
+        }
+        out.extend(base);
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +454,63 @@ mod tests {
         assert_eq!(path_chunk(&index.paths[0], 2), None);
         assert_eq!(path_chunk("b\na\n", 2), None);
         assert_eq!(path_chunk("a\nb", 2), None);
+    }
+
+    #[test]
+    fn a_delta_replaces_changed_files_and_keeps_path_order() {
+        // Base files 0..=5; 1 changed, 3 removed, one file added before 0,
+        // one between 4 and 5, one after 5.
+        let delta = Delta {
+            base_files: 6,
+            ranks: vec![0, 1, 5, 6],
+            gone: vec![1, 3],
+        };
+        let text = delta.format();
+        assert_eq!(text, "6 4 2\n0 1 4 1\n1 2\n");
+        assert_eq!(Delta::parse(&text), Some(delta.clone()));
+        assert_eq!(delta.files(), 8);
+        let u = |file, lines| FileUse { file, lines };
+        let base = [u(0, 1), u(1, 2), u(3, 3), u(4, 4), u(5, 5)];
+        assert_eq!(
+            delta.merge(&base, &[u(0, 9), u(1, 8), u(2, 7), u(3, 6)]),
+            Some(vec![
+                u(6, 9),
+                u(0, 1),
+                u(7, 8),
+                u(4, 4),
+                u(8, 7),
+                u(5, 5),
+                u(9, 6)
+            ])
+        );
+        assert_eq!(
+            delta.merge(&base, &[]),
+            Some(vec![u(0, 1), u(4, 4), u(5, 5)])
+        );
+        assert_eq!(delta.merge(&[], &[u(2, 1)]), Some(vec![u(8, 1)]));
+        assert_eq!(delta.merge(&base, &[u(4, 1)]), None);
+
+        let empty = Delta {
+            base_files: 3,
+            ranks: vec![],
+            gone: vec![],
+        };
+        assert_eq!(empty.format(), "3 0 0\n\n\n");
+        assert_eq!(Delta::parse("3 0 0\n\n\n"), Some(empty));
+        for bad in [
+            "",
+            "6 4 2\n0 1 4 1\n1 2",
+            "6 4 2\n0 1 4 1\n1 0\n",
+            "6 4 2\n0 1 4 2\n1 2\n",
+            "6 4 2\n0 1 4 1\n1 5\n",
+            "6 3 2\n0 1 4 1\n1 2\n",
+            "6 4 2\n0 1 4 1\n1 2\n\n",
+            "6 4 2 0\n0 1 4 1\n1 2\n",
+            "06 4 2\n0 1 4 1\n1 2\n",
+            "6 4 2\n0 1  4 1\n1 2\n",
+        ] {
+            assert_eq!(Delta::parse(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

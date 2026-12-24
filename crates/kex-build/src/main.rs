@@ -244,21 +244,15 @@ fn build(
                 scanned.elapsed().as_secs_f64()
             );
         }
-        {
-            let (uses_start, before) = (Instant::now(), writer.end());
-            let index = uses::index(git_dir, &tree, |key| blobs[key].kind)?;
-            extra.extend(writer.uses(&index)?);
-            println!(
-                "{name}: uses of {} names in {} files, {} name-file pairs, {} lines, {} bytes in {} shards, built in {:.1}s",
-                index.names,
-                index.files,
-                index.pairs,
-                index.lines,
-                writer.end() - before,
-                index.shards.len(),
-                uses_start.elapsed().as_secs_f64()
-            );
-        }
+        extra.extend(uses::add(
+            git_dir,
+            out,
+            name,
+            &commit,
+            &tree,
+            |key| blobs[key].kind,
+            &mut writer,
+        )?);
         let tables_start = writer.end();
         writer.release(name, &commit, &entries, &extra)?;
         println!(
