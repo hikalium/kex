@@ -35,13 +35,13 @@ stable のコミットは、自分のメッセージに mainline の `Link:` を
 make history
 ```
 
-`make history` は、blob を含まない Linux の履歴を `target/linux-history.git` に取得し、`kex-history-build --repo target/linux-history.git --rev v6.12 --out target/site/data/v6.12` を実行する。`--repo` はコミットとツリーだけを持つリポジトリでよい（`git fetch --filter=blob:none`）。履歴を途中で切った shallow なリポジトリは、境界のコミットが全ファイルを追加したように見えるため拒否する。生成器は `git rev-list --no-merges`、`git cat-file --batch`、`git diff-tree --stdin --raw -z`、`git ls-tree` を子プロセスとして呼び、ソースを実行しない。依存は既存の `miniz_oxide` だけである。
+`make history` は、blob を含まない Linux の履歴を `target/linux-history.git` に取得し、`kex-history-build --repo target/linux-history.git --rev v6.12 --data target/site/data` を実行する。`--data` は `kex-build` が作ったデータのディレクトリを指し、索引をその pack に追記する。`--out <ディレクトリ>` を指定すると、`history.z` と `history.pack` の 2 ファイルを書く。`--repo` はコミットとツリーだけを持つリポジトリでよい（`git fetch --filter=blob:none`）。履歴を途中で切った shallow なリポジトリは、境界のコミットが全ファイルを追加したように見えるため拒否する。生成器は `git rev-list --no-merges`、`git cat-file --batch`、`git diff-tree --stdin --raw -z`、`git ls-tree` を子プロセスとして呼び、ソースを実行しない。依存は既存の `miniz_oxide` だけである。
 
 - マージコミットは対象外とする。変更を 1 つの親との差分として示せないためである。
 - パスごとの一覧は、リリースのツリーにあるパスだけに作る。名前の変更はたどらない。
 - パスごとの一覧は新しい順に最大 200 件（`--per-path`）で、総数を併せて記録する。コミットごとの変更パスは最大 256 件で、残りは件数だけを記録する。
 - `--base <コミット>` を付けると、そのコミットから到達できるコミットを除く。stable のブランチを、元のリリースの索引への差分として作るために使う。
-- 書き出した後に、ルートと全シャードをディスクから読み直し、展開と解析ができること、コミットの総数が一致することを検査する。
+- `--out` では、書き出した後にルートと全シャードをディスクから読み直し、展開と解析ができること、コミットの総数が一致することを検査する。`--data` では、追記する各シャードの圧縮と展開が一致することを検査し、書き終えた索引をリリースの一覧から開き直す。
 
 ### 実測（2026-12-24、4 CPU）
 
@@ -56,7 +56,12 @@ blob を含まない Linux の履歴は 1.8 GB で、GitHub からの取得に�
 
 ## 形式
 
-索引はデータのルートの `<系列名>/history.z` と `<系列名>/history.pack` に置く。[公開データの形式](format.md) のチャンク化した pack にはまだ入れておらず、別のファイルである。`history.pack` は zlib で圧縮したシャードを順に並べたもので、`history.z` は zlib で圧縮したルートである。どちらも UTF-8 のテキストで、定義は `crates/kex-history/src/index.rs` にある。
+索引は、zlib で圧縮したシャードの並びと、zlib で圧縮したルートからなる。どちらも UTF-8 のテキストで、定義は `crates/kex-history/src/index.rs` にある。置き方は 2 通りある。
+
+- pack の中。[公開データの形式](format.md) のチャンク化した pack に、シャードを順に追記し、最後のシャードの直後にルートを追記する。`releases` のそのコミットの行に、タグ `history` でルートの位置を書く。最初のシャードの位置は、ルートの位置からシャードの圧縮後の長さの合計を引いた値である。ルートの内容は 2 つの置き方で同じである。`kex` コマンドはこちらを先に見る。
+- pack の外。データのルートの `<系列名>/history.z`（ルート）と `<系列名>/history.pack`（シャード）。ブラウザは今もこちらを読む。
+
+`--data` は `releases` と、`kex-build` の記録 `build/blobs` の 1 行目（pack の終端）を書き換える。既存のチャンクは書き換えない。同じコミットに作り直すとタグが新しい索引を指し、古い索引のバイトは pack に残る。全履歴の v6.12 の索引は 1 MiB のチャンク 200 個になる。
 
 ルートは、索引の対象（リリースのコミット、`base`、件数）と、各シャードの圧縮後と展開後の長さを順に並べる。位置は長さの累積で決まる。
 
@@ -81,6 +86,8 @@ A <mainline の ID> <コミット ID>   backported-as
 
 - `crates/kex-history` は依存のない純粋な関数だけで、メッセージの解析、形式の読み書き、シャードの選択を行う。ブラウザの Wasm からも同じコードを使える。
 - `crates/kex-data` の `history` モジュールが、`Store` を通してルートとシャードを取得する。
+- stable の索引（`--base` 付きで作ったもの）は、元のリリースにないコミットだけを持つ。`History::of` は、ルートの `base` が指すコミットがデータに公開されていて索引を持つとき、その索引を続けて開く。ファイルの履歴は stable のコミットの後に元のリリースのコミットを並べ、総数は両方の和になる。コミットとメールの検索は両方を見る。元のリリースが公開されていなければ stable の分だけを返す。
+- stable のコミットが元のリリースのコミットを `Fixes:` や revert で指す場合、対象の ID はメッセージに書かれた桁数のまま記録され、元のリリースの側に逆向きの関係（`fixed-by`、`reverted-by`）は付かない。省略された ID は、続けて開いた索引でコミットとして引ける。
 - `kex log <版>:<パス>`、`kex commit [<版>] <コミット>`、`kex mail [<版>] <Message-ID または lore の URL>` がその結果を表示する。`--json` の関係は `{"kind":..,"to":{..},"evidence":{..}}` の形で、`evidence` はその関係を書いたコミットと、トレーラー名か本文の決まり文句を示す。
 
 索引のないリリースへの問い合わせは、該当なし（終了コード 1）ではなくデータの取得失敗（終了コード 3）になる。
@@ -93,11 +100,11 @@ A <mainline の ID> <コミット ID>   backported-as
 - 検索欄に Message-ID、lore の URL、12 桁以上のコミット ID を入れると、対応するコミット、そのメール、変更されたファイルを通常の検索結果の上に出す。
 - 索引のない版では lore の検索へのリンクだけを出す。取得に失敗したときは、その旨を表示し、コードの表示は続ける。
 
-`make build` は、索引がなければ `samples/history-*.txt` の数件から小さな索引を作る（`kex-history-build --commits`）。公開中のサイトとテストはこの索引を使う。全履歴の索引を画面で使うには、`kex-history-build --out target/site/v6.12` で同じ場所に生成する。
+`make build` は、索引がなければ `samples/history-*.txt` の数件から小さな索引を作る（`kex-history-build --commits`）。公開中のサイトとテストはこの索引を使う。全履歴の索引を画面で使うには、`kex-history-build --out target/site/v6.12` で同じ場所に生成する。`target/site/data` の pack にも同じサンプルの索引を入れるので、`kex log` などは `make build` の直後から使える。`make history` はそれを全履歴の索引に置き換える。
 
 ## まだないもの
 
 - 選択した行を変更したコミット（blame に相当する事前計算）。blob を含む履歴が要るため別に作る。
-- stable の索引から元のリリースの索引へ続けて読むこと。ルートの `base` がそのつなぎ目になる。
-- 索引を公開データの pack に入れ、`releases` の行のタグから引くこと。
-- 公開のワークフローで索引を生成すること。全履歴の取得と 209 MB の配信が加わるため、範囲を決めてから入れる。
+- ブラウザが pack の中の索引を読むこと、stable から元のリリースへ続けて読むこと。ブラウザはまだ pack の外の 2 ファイルを読み、公開中の版に stable の系列がない。
+- 公開のワークフロー（[版の取り込み](ingest.md)）で索引を生成すること。全履歴（blob なしで約 1.8 GB）の取得と、`kex-ingest` が `kex-build` の後に `kex-history-build --data` を呼ぶ手順が要る。
+- stable から元のリリースへの `fixed-by` と `reverted-by`。

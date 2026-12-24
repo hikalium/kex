@@ -8,23 +8,20 @@ use kex_history::index::{Commit, Kind, Ref, Target};
 use kex_history::{iso_date, lore};
 use std::io::{self, Write};
 
-/// The index of the release `rev` names, checked against the release.
-fn open<'s>(site: &Site, store: &'s dyn Store, rev: &str) -> Result<History<'s>, Failure> {
+/// The index of the commit `rev` names, continued by the index of its base
+/// release when that is published too.
+fn open<'s>(site: &'s Site<'s>, store: &'s dyn Store, rev: &str) -> Result<History<'s>, Failure> {
     let release = site.release(rev)?;
-    let history = History::open(store, &release.name)?;
-    if history.root.commit != release.commit() {
-        return Err(Error::Data(format!(
-            "{}: the history index is for commit {}",
-            release.name, history.root.commit
-        ))
-        .into());
-    }
-    Ok(history)
+    let row = (site.releases().iter())
+        .find(|r| r.commit == release.commit())
+        .ok_or_else(|| Error::NotFound(format!("release {rev}")))?;
+    Ok(History::of(site, store, row)?)
 }
 
-/// The histories to search: the one `rev` names, or every published one.
+/// The histories to search: the one `rev` names, or every published one,
+/// each without its base so that no commit is found twice.
 fn histories<'s>(
-    site: &Site,
+    site: &'s Site<'s>,
     store: &'s dyn Store,
     rev: Option<&str>,
 ) -> Result<Vec<History<'s>>, Failure> {
@@ -37,7 +34,7 @@ fn histories<'s>(
         if found.iter().any(|h| h.name == row.name) {
             continue;
         }
-        match History::open(store, &row.name) {
+        match History::alone(site, store, row) {
             Ok(history) => found.push(history),
             Err(e) => failure = e,
         }
