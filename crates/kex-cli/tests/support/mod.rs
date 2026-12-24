@@ -152,12 +152,20 @@ fn serve(stream: TcpStream, state: &State) {
                     let total = object.len();
                     let label = match mode {
                         Mode::ShiftedRange => {
-                            format!("Content-Range: bytes {}-{}/{total}\r\n", first + 1, last + 1)
+                            format!(
+                                "Content-Range: bytes {}-{}/{total}\r\n",
+                                first + 1,
+                                last + 1
+                            )
                         }
                         Mode::UnlabelledRange => String::new(),
                         _ => format!("Content-Range: bytes {first}-{last}/{total}\r\n"),
                     };
-                    let end = if mode == Mode::ShortRange { last } else { last + 1 };
+                    let end = if mode == Mode::ShortRange {
+                        last
+                    } else {
+                        last + 1
+                    };
                     let body = &object[first..end];
                     (head("206 Partial Content", &label, body.len()), body)
                 }
