@@ -16,3 +16,4 @@ missing	*	variable	*	LICENSE	ctags takes an attribute macro for the variable nam
 missing	*	variable	*	__weak	ctags takes an attribute macro for the variable name
 missing	*	variable	*	__initmv	ctags takes an attribute macro for the variable name
 missing	*	variable	*	__randomize_layout	ctags takes an attribute macro for the variable name
+missing	*	function	*	BTF_ID	ctags takes the macro call for a function definition

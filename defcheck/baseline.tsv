@@ -1,11 +1,13 @@
 # Limits per comparison: label, metric, value. Metrics are min_recall,
 # min_precision, max_unclassified and max_violations. A comparison that
-# falls outside a limit fails CI. Values are a little under what was
+# falls outside a limit fails CI. The precision against DWARF falls when
+# the scanner learns names that no defconfig compiles, so its limits are
+# loose; recall, violations and unclassified differences are the strict ones. Values are a little under what was
 # measured on Linux v6.12; raise them when the numbers improve.
 ctags-vs-dwarf-x86_64	min_recall	0.66
 ctags-vs-dwarf-x86_64	min_precision	0.82
-scan-vs-dwarf-x86_64	min_recall	0.775
-scan-vs-dwarf-x86_64	min_precision	0.91
+scan-vs-dwarf-x86_64	min_recall	0.795
+scan-vs-dwarf-x86_64	min_precision	0.905
 scan-vs-dwarf-x86_64	max_violations	0
 scan-vs-dwarf-arm64	max_violations	0
 scan-vs-dwarf-riscv64	max_violations	0
@@ -13,16 +15,16 @@ scan-vs-dwarf-ppc64	max_violations	0
 scan-vs-ctags	min_recall	0.997
 scan-vs-ctags	min_precision	0.985
 scan-vs-dwarf-arm64	min_recall	0.80
-scan-vs-dwarf-arm64	min_precision	0.93
+scan-vs-dwarf-arm64	min_precision	0.92
 scan-vs-dwarf-riscv64	min_recall	0.80
-scan-vs-dwarf-riscv64	min_precision	0.895
-scan-vs-dwarf-ppc64	min_recall	0.68
-scan-vs-dwarf-ppc64	min_precision	0.91
+scan-vs-dwarf-riscv64	min_precision	0.885
+scan-vs-dwarf-ppc64	min_recall	0.715
+scan-vs-dwarf-ppc64	min_precision	0.90
 ctags-vs-dwarf-arm64	min_recall	0.775
 ctags-vs-dwarf-riscv64	min_recall	0.765
 ctags-vs-dwarf-ppc64	min_recall	0.59
-scan-vs-ctags	max_unclassified	20700
-scan-vs-dwarf-x86_64	max_unclassified	4
+scan-vs-ctags	max_unclassified	20690
+scan-vs-dwarf-x86_64	max_unclassified	0
 scan-vs-dwarf-arm64	max_unclassified	6
 scan-vs-dwarf-riscv64	max_unclassified	5
-scan-vs-dwarf-ppc64	max_unclassified	5
+scan-vs-dwarf-ppc64	max_unclassified	0
