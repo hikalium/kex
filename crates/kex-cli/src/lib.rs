@@ -494,7 +494,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
-        ["thread", arg] => mail::thread(out, &o, store.as_ref(), arg),
+        ["thread", arg] => mail::thread(out, &o, site, store.as_ref(), arg),
         ["def", rev, name] => def::def(out, &o, site, rev, name),
         _ => unreachable!("checked above"),
     }

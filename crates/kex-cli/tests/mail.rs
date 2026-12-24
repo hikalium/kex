@@ -155,9 +155,11 @@ fn separates_no_match_usage_and_data_errors() {
     ] {
         assert_eq!(kex(&dir, args).0, 2, "{args:?}");
     }
-    // A site without a mail index is missing data, not an empty answer.
+    // A site without a mail index has no answer; a broken one is an error.
     let dir = site("none", false);
     let (code, _, err) = kex(&dir, &["thread", "v2-1@example.org"]);
-    assert_eq!(code, 3);
-    assert!(err.contains("mail.z"), "{err}");
+    assert_eq!(code, 1);
+    assert!(err.contains("not found: mail index"), "{err}");
+    std::fs::write(dir.join("mail.z"), b"junk").unwrap();
+    assert_eq!(kex(&dir, &["thread", "v2-1@example.org"]).0, 3);
 }

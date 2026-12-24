@@ -10,7 +10,7 @@
 //!
 //! [`Writer::index`]: crate::Writer::index
 
-use crate::{Error, Result, Site, history, lines, text, uses};
+use crate::{Error, Result, Site, history, lines, mail, text, uses};
 use kex_format::checked;
 use kex_format::site::{self, Location, Releases};
 use kex_format::{defs, kbuild};
@@ -188,6 +188,15 @@ fn reach(site: &Site, row: &site::Release, family_name: &str) -> Result<Bytes> {
                     Ok((root.pack_len() as u64, root.base))
                 };
                 chain(site, row, tag, &parse, &mut out)?
+            }
+            // The mail index: the shards right before the root. It has no
+            // base.
+            mail::TAG => {
+                let root = mail::parse_root(site.read(*at, &what)?)?;
+                let first = (at.offset)
+                    .checked_sub(root.pack_len())
+                    .ok_or_else(|| Error::Data(format!("{what}: longer than the pack")))?;
+                out.push((first, at.offset - first + at.packed));
             }
             _ => {
                 return Err(Error::Data(format!(
@@ -829,6 +838,56 @@ mod tests {
         assert_eq!(found(&m, A, "first_name").unwrap(), 1);
         assert_eq!(tags(&m, B), Vec::<String>::new());
         assert!(!stale_record(&format!("build/text/{A}"), &plan.list));
+    }
+
+    fn letter(time: i64, id: &str, parent: Option<&str>) -> kex_mail::index::Record {
+        kex_mail::index::Record {
+            time,
+            id: id.into(),
+            parent: parent.map(str::to_string),
+            from: "A <a@example.org>".into(),
+            subject: "[PATCH] thing".into(),
+        }
+    }
+
+    #[test]
+    fn the_mail_index_stays_on_the_latest_commit_and_goes_from_an_older_one() {
+        let mut m = store();
+        // Far more than a chunk, so that the old index has chunks of its own.
+        let old: Vec<_> = (0..400)
+            .map(|n| letter(n * 86_400, &format!("old{n}@example.org"), None))
+            .collect();
+        m.pack_mail(A, old);
+        m.pack_mail(
+            B,
+            vec![
+                letter(1, "new@example.org", None),
+                letter(2, "re@example.org", Some("new@example.org")),
+            ],
+        );
+        let before = source(&m);
+        let thread = |m: &Memory| {
+            let site = Site::open(m).unwrap();
+            let index = mail::Mail::of(&site, m).unwrap();
+            index.thread("re@example.org").unwrap()
+        };
+        // B is first in the list, so its index is the one of the site.
+        let asked = thread(&m);
+        assert_eq!(asked.len(), 2);
+
+        let plan = plan_newest(&m, 1).unwrap();
+        assert!(
+            plan.dropped
+                .contains(&(A.to_string(), mail::TAG.to_string()))
+        );
+        assert!(!plan.delete.is_empty());
+        apply(&mut m, &plan);
+        assert_eq!(source(&m), before);
+        assert!(tags(&m, B).contains(&mail::TAG.to_string()));
+        assert!(!tags(&m, A).contains(&mail::TAG.to_string()));
+        assert_eq!(thread(&m), asked);
+        let again = plan_newest(&m, 1).unwrap();
+        assert_eq!((again.delete, again.dropped), (vec![], vec![]));
     }
 
     #[test]

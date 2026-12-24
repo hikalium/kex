@@ -156,6 +156,7 @@ name = "kex-mail-build"
 version = "0.1.0"
 dependencies = [
  "kex-data",
+ "kex-format",
  "kex-history",
  "kex-mail",
  "miniz_oxide",
