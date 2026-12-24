@@ -276,6 +276,41 @@ impl Explorer {
         hashes.dedup();
         hashes.join("\n")
     }
+    /// A note for a page that shows a commit of tree `at` whose indexes
+    /// are not published, as older commits are kept for their source
+    /// alone: what cannot be used there, and the way to the latest commit of
+    /// the series. Empty when nothing is missing.
+    fn lacking(&self, at: usize) -> String {
+        let tree = &self.trees[at];
+        let Some(index) = &tree.catalog else {
+            return String::new();
+        };
+        let features = [
+            ("defs", "definitions"),
+            ("paths.0", "file name search"),
+            ("history", "commit history"),
+        ];
+        let missing: Vec<&str> = features
+            .iter()
+            .filter(|(tag, _)| index.object(tag).is_none())
+            .map(|f| f.1)
+            .collect();
+        if missing.is_empty() {
+            return String::new();
+        }
+        let latest = self.trees.iter().find(|t| t.version == tree.version);
+        let latest = latest.filter(|t| t.sha != tree.sha).map(|t| {
+            format!(
+                " <button data-switch='{}'>Open the latest {}</button>",
+                t.sha, t.version
+            )
+        });
+        format!(
+            "<p id='limited' class='status'>This commit is published without some of its indexes. Not available here: {}.{}</p>",
+            missing.join(", "),
+            latest.unwrap_or_default()
+        )
+    }
     /// The options of the version menu for a page that shows `loc`: the
     /// latest commit of every series, and the shown commit when it is an
     /// older one.
@@ -501,6 +536,7 @@ impl Explorer {
                 _ => "ready".into(),
             },
             14 => self.versions(loc),
+            15 => self.lacking(at),
             1 => render::search(tree, input.trim(), doc),
             // The definitions of the name in the input: `want` and the index
             // objects to fetch, the candidates to choose from, nothing when
@@ -516,7 +552,9 @@ impl Explorer {
                         defs::Step::Ready => self.defs.found.as_ref().unwrap().choices(),
                     }
                 }
-                None => "unavailable".into(),
+                // A published commit without the index, or the samples.
+                None if tree.catalog.is_some() => "unavailable".into(),
+                None => "sample".into(),
             },
             // The lines of the commit that contain the text in the input:
             // `want` and the bytes to fetch, the lines, or `unavailable`
@@ -748,6 +786,21 @@ mod tests {
             &old[..12]
         );
         assert!(app.run(14).contains(&label));
+        // Neither commit has indexes: the page says so, and the older
+        // one leads to the latest of its series.
+        let note = app.run(15);
+        assert!(
+            note.contains("Not available here: definitions, file name search, commit history.")
+        );
+        assert!(note.contains(&format!(
+            "<button data-switch='{new}'>Open the latest master</button>"
+        )));
+        app.input = start.clone();
+        app.run(0);
+        let note = app.run(15);
+        assert!(note.contains("Not available here") && !note.contains("data-switch"));
+        app.input = older.clone();
+        app.run(0);
         // A series name stands for its latest commit.
         assert_eq!(app.named("master"), app.at(&new));
         // An object for a commit that is not in the list is refused.

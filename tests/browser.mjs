@@ -359,7 +359,9 @@ test('every commit of the release list opens from the version menu and by its pe
     const list = await (await route.fetch()).text();
     const [head, row] = list.split('\n');
     const copy = commit => row.replace(/^[^\t]+\t[^\t]+/, 'master\t' + commit);
-    await route.fulfill({body:[head, row, copy(latest), copy(older), ''].join('\n')});
+    // The older commit keeps its source alone, as retention leaves it.
+    const bare = copy(older).split('\t').slice(0, 3).join('\t');
+    await route.fulfill({body:[head, row, copy(latest), bare, ''].join('\n')});
   });
   await p.goto(origin + '/?tracking=discard');
   await p.waitForSelector('[data-range=L6775] .selected');
@@ -371,6 +373,13 @@ test('every commit of the release list opens from the version menu and by its pe
   assert.equal(await p.textContent('#release'), 'master · ' + latest.slice(0, 12));
   assert.equal(await p.locator('#version').inputValue(), latest);
   assert.match(await p.title(), /Linux master/);
+  assert.equal(await p.locator('#limited').count(), 0);
+  // Definitions come from the index of the commit that is shown.
+  await p.keyboard.press('/');
+  await p.keyboard.type('MAX_NUMNODES');
+  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
+  assert.ok((await p.getAttribute('#results a', 'href')).startsWith(`#/linux/${latest}/`));
+  await p.keyboard.press('Escape');
   await p.click('.tree a[title=README]');
   await p.waitForSelector(`[data-hash="#/linux/${latest}/README:L1"] .selected`);
   // A permalink to an older commit of a series opens, and the menu says which commit it is.
@@ -378,12 +387,26 @@ test('every commit of the release list opens from the version menu and by its pe
   await p.waitForSelector('[data-path="fs/open.c"][data-range=L1438] .selected');
   assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master', 'master @ ' + older.slice(0, 12)]);
   assert.equal(await p.locator('#version').inputValue(), older);
-  // Definitions come from the index of the commit that is shown.
-  await p.keyboard.press('/');
-  await p.keyboard.type('MAX_NUMNODES');
-  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
-  assert.ok((await p.getAttribute('#results a', 'href')).startsWith(`#/linux/${older}/`));
-  await p.keyboard.press('Escape');
+  // The older commit has no indexes: its source opens, the page says what
+  // is missing, and a click on a name says so instead of doing nothing.
+  assert.match(await p.textContent('#limited'), /This commit is published without some of its indexes\. Not available here: definitions, file name search, commit history\./);
+  const word = await p.locator('.line:has(.num[href$=":L1438"]) code').evaluate(code => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const at = node.data.indexOf('AT_FDCWD');
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 8);
+      const box = range.getBoundingClientRect();
+      return {x:box.x + box.width / 2, y:box.y + box.height / 2};
+    }
+  });
+  await p.mouse.click(word.x, word.y);
+  await p.waitForSelector('#toast:text("Definitions are not published for this commit")');
+  await p.click('#limited button');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/fs/open.c:L1438"] .selected`);
+  assert.equal(await p.locator('#limited').count(), 0);
   // A sample tree and back: the place that only the samples know leads to a file the commit has.
   await p.selectOption('#version', 'v6.6');
   await p.waitForSelector('[data-version="v6.6"]');

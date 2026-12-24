@@ -333,6 +333,7 @@ async function draw() {
   const kept = slice === 'ready' && shown(hash);
   showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
   $('.context').insertAdjacentHTML("afterbegin", run(51));
+  $('.context').insertAdjacentHTML("afterbegin", run(15));
   const {version, path, range, hash: canonical} = $('#source').dataset;
   const commit = canonical.split('/')[2];
   series.set(commit, version);
@@ -461,7 +462,8 @@ async function define(name, x, y) {
     }
     return;
   }
-  if (signal.aborted || html === 'unavailable') return;
+  if (signal.aborted || html === 'sample') return;
+  if (html === 'unavailable') return notify('Definitions are not published for this commit');
   if (!html) return notify(`No definition of ${name} in the index`);
   choices.innerHTML = html;
   if (choices.firstElementChild.hasAttribute('data-direct')) return choices.querySelector('a').click();
@@ -558,7 +560,7 @@ async function named(name, turn) {
   } catch (error) {
     return console.error(error);
   }
-  if (turn !== lookups || results.hidden || !html || html === 'unavailable') return;
+  if (turn !== lookups || results.hidden || !html || html === 'unavailable' || html === 'sample') return;
   const block = document.createElement('template');
   block.innerHTML = html;
   const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
@@ -638,6 +640,7 @@ main.onchange = e => {
   if (e.target.id === 'outline' && e.target.value) location.hash = e.target.value;
 };
 document.addEventListener('click', async e => {
+  if (e.target.dataset?.switch) return switchTo(e.target.dataset.switch);
   const target = e.target.closest('a,button');
   if (!e.target.closest('#search,#saved,#bookmarks,#choices') || target?.matches('.popup a')) dismiss();
   if (!target) {
