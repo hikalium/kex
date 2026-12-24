@@ -7,6 +7,7 @@ use kex_format::address;
 use kex_format::checked;
 use std::io::{self, Write};
 
+mod def;
 mod history;
 mod http;
 
@@ -24,9 +25,19 @@ Commands:
   log <rev>:<path>          list the commits that changed a file, with mails
   commit [<rev>] <commit>   describe a commit and what it relates to
   mail [<rev>] <mail>       find the commits that link to a mail
+  def <rev> <name> [--arch <arch>]
+                            list where a name is defined: position, kind,
+                            name and #if condition of each candidate
 
 <mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
 mail search every release that has a history index.
+
+def finds functions, variables, types, enumerators, macros and assembly
+labels, including the ones that known kernel macros generate. It reads every
+#if branch, so a name can have several candidates. With --arch (x86_64,
+arm64, riscv64 or ppc64) the candidates of that architecture come first and
+a last column says applies or other; other marks a candidate in another
+architecture's directory, or one whose condition is false on <arch>.
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
@@ -140,6 +151,7 @@ struct Options {
     json: bool,
     recursive: bool,
     context: usize,
+    arch: Option<String>,
     words: Vec<String>,
 }
 
@@ -149,6 +161,7 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         json: false,
         recursive: false,
         context: 0,
+        arch: None,
         words: Vec::new(),
     };
     let mut args = args.iter();
@@ -159,6 +172,10 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
             "--data" => match args.next() {
                 Some(dir) => o.data = dir.clone(),
                 None => return usage("--data needs a directory or a URL"),
+            },
+            "--arch" => match args.next() {
+                Some(arch) => o.arch = Some(arch.clone()),
+                None => return usage(format!("--arch needs one of {}", def::arch_names())),
             },
             "-C" | "--context" => match args.next().and_then(|n| number(n)) {
                 Some(n) => o.context = n,
@@ -391,6 +408,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["commit", _, _]
             | ["mail", _]
             | ["mail", _, _]
+            | ["def", _, _]
     );
     if !known {
         return usage(format!(
@@ -413,6 +431,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
+        ["def", rev, name] => def::def(out, &o, site, rev, name),
         _ => unreachable!("checked above"),
     }
 }

@@ -20,6 +20,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+mod defs;
+
 /// Key of the builder's own record: where every Git blob is stored.
 const STATE: &str = "build/blobs";
 
@@ -228,12 +230,26 @@ fn build(
             })
             .collect();
         let files_end = writer.end();
-        writer.release(name, &commit, &entries, &[])?;
+        // Indexes of the commit, by their tag in the release list.
+        let mut extra: Vec<(&str, Location)> = Vec::new();
+        let scanned = Instant::now();
+        if let Some(built) = defs::index(git_dir, &tree, &mut writer)? {
+            extra.push((kex_format::defs::TAG, built.table));
+            println!(
+                "{name}: {} definitions in {} bytes ({} left out), {:.1}s",
+                built.definitions,
+                writer.end() - files_end,
+                built.skipped,
+                scanned.elapsed().as_secs_f64()
+            );
+        }
+        let indexes_end = writer.end();
+        writer.release(name, &commit, &entries, &extra)?;
         println!(
             "{name}: {commit} {} files, {new} new blobs in {} bytes, tables {} bytes",
             entries.len(),
             files_end - before,
-            writer.end() - files_end
+            writer.end() - indexes_end
         );
     }
     writer.flush()?;

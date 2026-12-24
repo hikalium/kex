@@ -57,6 +57,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-scan",
 ]
 
 [[package]]
@@ -66,6 +67,7 @@ dependencies = [
  "kex-data",
  "kex-format",
  "kex-history",
+ "kex-scan",
  "ureq",
 ]
 

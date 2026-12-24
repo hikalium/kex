@@ -8,3 +8,4 @@ description = "Builds the published kex data from a Git repository"
 [dependencies]
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
+kex-scan = { path = "../kex-scan" }

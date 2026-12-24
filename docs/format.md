@@ -101,10 +101,47 @@ For Linux v6.12 (86,680 files in 5,758 directories) the pack is 277 MB.
 The directory table and all listings together are 1.8 MB of it; one
 listing is typically a few hundred bytes.
 
+## Definition index
+
+The tag `defs` in a row of `releases` gives the location of the commit's
+definition table. A reader finds the candidates of a name with the table
+and one bucket.
+
+```text
+<first name of the bucket>\t<offset> <packed> <size>
+```
+
+The definition table has one row per bucket, sorted by name as bytes. The
+first row's name is empty; a bucket holds the names from its row's name up
+to the next row's.
+
+```text
+<name>\t<kind>\t<path>\t<line>\t<condition>
+```
+
+A bucket has one row per definition candidate, sorted by name, path, line
+and kind, without repeats. `<name>` is a C identifier of at most 255
+bytes. `<kind>` is one of `function`, `variable`, `struct`, `union`,
+`enum`, `enumerator`, `typedef`, `macro` and `label` (a label of an
+assembly file). `<line>` is the line of the name, counted from 1.
+`<condition>` is the `#if` condition of that line within its file as a C
+preprocessor expression, such as `defined(CONFIG_SMP) && !defined(MODULE)`;
+it is empty when the line is unconditional, and never holds a tab.
+`docs/scanner.md` says what `kex-build` records as a candidate.
+
+A name starts a new bucket when the upper 10 bits of the 32-bit FNV-1a
+hash of its bytes are zero, about one name in 1,024. The boundaries depend
+on the names alone, so two commits share the bytes of every bucket whose
+names did not change, and the pack stores those once.
+
+For Linux v6.12 the index holds 7,222,843 candidates in 55 MB of the pack:
+a table of 99 kB (221 kB unpacked) and about 7,000 buckets of 8 kB each on
+average.
+
 ## Limits a reader enforces
 
-- A file is at most 32 MiB after decompression, and so is a table or a
-  listing.
+- A file is at most 32 MiB after decompression, and so is a table, a
+  listing or a bucket.
 - `<packed>` is at least 1, `<lines>` is between 1 and `<size> + 1`, and
   `<offset> + <packed>` fits in 64 bits.
 - Numbers are decimal without leading zeros or signs.
