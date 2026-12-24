@@ -268,6 +268,24 @@ impl Catalog {
         }
     }
 
+    /// True when `path` may be offered as a link: it is a file of a loaded
+    /// listing or of the loaded path index. While neither is loaded, a path
+    /// in an existing directory is offered, and opening it checks the rest.
+    pub fn offers(&self, path: &str) -> bool {
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        if !kex_format::index::valid_path(path) || !self.dirs.contains_key(dir) {
+            return false;
+        }
+        if self.items(dir).is_some() {
+            return self.file(path).is_some();
+        }
+        let mut found = self.paths.is_none();
+        self.matching(&path.to_ascii_lowercase(), |known, _| {
+            found |= known == path
+        });
+        found
+    }
+
     /// True when a link to `path` may be kept before its directory is
     /// loaded: the directory exists. Opening the link checks the rest.
     pub fn plausible(&self, path: &str) -> bool {
@@ -388,6 +406,10 @@ mod tests {
         assert!(c.resolve(path, 3, 4).is_none());
         assert!(c.resolve("kernel/sched/missing.c", 1, 1).is_none());
         assert!(c.resolve("kernel/sched", 1, 1).is_none());
+        assert!(c.offers("kernel/sched/core.c"));
+        assert!(!c.offers("kernel/sched/missing.c"));
+        assert!(!c.offers("missing/core.c"));
+        assert!(!c.offers("kernel/<b>"));
         assert!(c.plausible("kernel/sched/missing.c"));
         assert!(!c.plausible("kernel/missing/core.c"));
         // A file that crosses a chunk boundary is fetched as two pieces.
@@ -426,6 +448,8 @@ mod tests {
         assert!(!c.deliver("paths 2", Vec::new()));
         assert!(c.deliver("paths 0", b"/\nMakefile\na/\nb\n".to_vec()));
         assert!(c.paths_missing().is_empty());
+        assert!(!c.offers("kernel/sched/Core.c"));
+        assert!(c.deliver("dirs", DIRS.into()));
         let find = |needle: &str| {
             let mut found = Vec::new();
             c.matching(needle, |path, lower| found.push((path, lower)));
@@ -440,6 +464,9 @@ mod tests {
                 ("kernel/sched/rt.c", "kernel/sched/rt.c")
             ]
         );
+        assert!(c.offers("kernel/sched/Core.c"));
+        assert!(!c.offers("kernel/sched/core.c"));
+        assert!(!c.offers("kernel/sched/Core"));
         // A path with several matches is reported once.
         assert_eq!(find("e").len(), 3);
         assert_eq!(find("c"), [find("")[2], find("")[3]]);
