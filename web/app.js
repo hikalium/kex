@@ -30,6 +30,19 @@ async function inflate(response) {
   const stream = response.body.pipeThrough(new DecompressionStream('deflate'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
+// Inflated files by byte range, most recently used last, so that reopening a file needs no fetch.
+const opened = new Map();
+function remember(slice, bytes) {
+  opened.delete(slice);
+  opened.set(slice, bytes);
+  let total = 0;
+  for (const kept of opened.values()) total += kept.length;
+  for (const [key, kept] of opened) {
+    if (total <= 32 * 1024 * 1024 || key === slice) break;
+    opened.delete(key);
+    total -= kept.length;
+  }
+}
 async function sourceBytes(slice, signal) {
   const size = Number(document.documentElement.dataset.chunkSize);
   if (size) {
@@ -76,11 +89,19 @@ function openFolder(dir) {
   expand(folder);
   folder.open = true;
 }
-function showWorkspace(html) {
+// `lines` is true when the new view shows the source lines that are already on the page.
+function showWorkspace(html, lines) {
   const view = document.createElement('template');
   view.innerHTML = html;
-  const next = view.content.querySelector('#source');
-  if (next.dataset.version === $('#source')?.dataset.version) {
+  let next = view.content.querySelector('#source');
+  if (lines) {
+    // Keep the source lines attached, and replace what surrounds them.
+    const source = $('#source');
+    Object.assign(source.dataset, next.dataset);
+    for (const part of ['.bar', '.tools']) source.querySelector(part).replaceWith(next.querySelector(part));
+    $('aside').replaceWith(view.content.querySelector('aside'));
+    next = source;
+  } else if (!view.content.querySelector('nav') || next.dataset.version === $('#source')?.dataset.version) {
     $('#source').replaceWith(next);
     $('aside').replaceWith(view.content.querySelector('aside'));
   } else {
@@ -105,7 +126,7 @@ async function draw() {
   navigation?.abort();
   navigation = new AbortController();
   const {signal} = navigation;
-  const slice = hash.length < 16384 ? run(4, hash) : '';
+  let slice = hash.length < 16384 ? run(4, hash) : '';
   query.disabled = $('#bookmarks').disabled = !slice;
   if (!slice) {
     document.title = "Unavailable selection · kex";
@@ -113,8 +134,18 @@ async function draw() {
     $('#release').textContent = $('#position').textContent = '';
     return;
   }
-  showWorkspace(run(0, hash));
+  if (opened.has(slice)) {
+    const bytes = opened.get(slice);
+    remember(slice, bytes);
+    upload(bytes);
+    if (run(5, hash) === 'ready') slice = 'ready';
+  }
+  // The file tree stays as it is while the version, named by the commit in the hash, is the same.
+  const tree = $('nav') && hash && hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2];
+  const kept = slice === 'ready' && shown(hash);
+  showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
   const {version, path, range, hash: canonical} = $('#source').dataset;
+  if (kept) select(kept, range);
   if (!hash) history.replaceState(null, '', canonical);
   document.title = `${path}:${range} · Linux ${version} · kex`;
   $('#version').value = version;
@@ -134,6 +165,7 @@ async function draw() {
       if (signal.aborted || !code.isConnected) return;
       upload(bytes);
       if (run(5, canonical) !== 'ready') throw new Error('Invalid source data');
+      remember(slice, bytes);
       code.querySelector('.lines').innerHTML = run(7);
     } catch (error) {
       if (signal.aborted || !code.isConnected) return;
@@ -146,6 +178,41 @@ async function draw() {
     }
   }
   code.scrollTop = code.querySelector('.selected').offsetTop - Math.min(144, code.clientHeight * 0.23);
+  if (!kept) complete(code.querySelector('.lines'), signal);
+}
+const numbers = hash => /:L(\d+)(?:-L(\d+))?$/.exec(hash).slice(1).filter(Boolean).map(Number);
+// The lines on the page, if they are complete and include the selection that `hash` names.
+function shown(hash) {
+  const lines = $('#source .lines[data-complete]');
+  if (!lines || !hash || hash.split(':L')[0] !== $('#source').dataset.hash.split(':L')[0]) return null;
+  const [start, end = start] = numbers(hash);
+  const has = n => lines.querySelector(`.num[href$=":L${n}"]`);
+  return has(start) && has(end) ? lines : null;
+}
+function select(lines, range) {
+  const [start, end = start] = numbers(':' + range);
+  for (const line of lines.querySelectorAll('.selected')) line.classList.remove('selected');
+  for (let line = lines.querySelector(`.num[href$=":L${start}"]`).parentNode; line; line = line.nextElementSibling) {
+    if (!line.classList.contains('line')) continue;
+    if (+line.firstChild.textContent > end) break;
+    line.classList.add('selected');
+  }
+}
+// The view first shows the lines around the selection. Once those are painted, add the rest of the page.
+function complete(lines, signal) {
+  const idle = step => requestIdleCallback(() => signal.aborted || !lines.isConnected || step(), {timeout:300});
+  requestAnimationFrame(() => idle(() => {
+    const [before, after] = run(8).split('\0');
+    if (after) lines.insertAdjacentHTML('beforeend', after);
+    idle(() => {
+      if (before) {
+        const code = lines.parentNode, mark = lines.querySelector('.selected'), top = mark.offsetTop;
+        lines.insertAdjacentHTML('afterbegin', before);
+        code.scrollTop += mark.offsetTop - top;
+      }
+      lines.dataset.complete = '';
+    });
+  }));
 }
 function search() {
   saved.hidden = true;
@@ -203,8 +270,11 @@ document.addEventListener('click', async e => {
     }
     return;
   }
-  if (target.hash && target.hash === location.hash && !e.ctrlKey && !e.metaKey) {
-    e.preventDefault(); draw(); return;
+  // Draw at once instead of waiting for the hashchange event that follows the click.
+  if (target.matches('a[href^="#/"]') && !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (target.hash !== location.hash) history.pushState(null, '', target.hash);
+    draw(); return;
   }
   switch (target.id) {
     case 'files':

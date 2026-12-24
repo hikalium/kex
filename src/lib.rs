@@ -80,7 +80,7 @@ impl Explorer {
             }
             return String::new();
         }
-        if action == 0 {
+        if matches!(action, 0 | 9 | 10) {
             self.current = self.resolve(&input);
         }
         let Some(loc) = self.current else {
@@ -94,6 +94,11 @@ impl Explorer {
         match action {
             0 => render::workspace(tree, loc, doc),
             7 if doc.is_some() => render::code(tree, loc, doc),
+            8 => doc
+                .map(|doc| render::rest(tree, loc, doc))
+                .unwrap_or_default(),
+            9 => render::shell(tree, loc),
+            10 => render::panels(tree, loc, doc),
             6 => render::directory(tree, loc.path, &input),
             1 => render::search(tree, input.trim(), doc),
             2 => self

@@ -141,6 +141,9 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
         return {bytes:Object.values(files).reduce((a, b) => a + b, 0), files};
       },
       mark: () => loaded.length,
+      // Lets work that the page deferred past its last paint finish, so that it is not charged to the next operation.
+      settle: () => page.evaluate(() => new Promise(done =>
+        setTimeout(() => requestIdleCallback(() => requestIdleCallback(done)), 100))),
     };
   }
 
@@ -193,6 +196,7 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     await session.arm({path, line, symbol:target.symbol});
     await session.page.evaluate(hash => { location.hash = hash; }, new URL(url(path, line)).hash);
     await session.done();
+    await session.settle();
     const since = session.mark();
     await session.arm({...target, event:'click'});
     await session.page.locator('#code .selected code a').getByText(target.symbol, {exact:true}).first().click();
@@ -201,6 +205,7 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
   async function search(session, target) {
     await session.page.keyboard.press('Escape');
     await session.page.focus('#query');
+    await session.settle();
     const since = session.mark();
     await session.arm({...target, results:true, event:'input'});
     await session.page.keyboard.insertText(target.symbol);

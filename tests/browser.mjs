@@ -192,6 +192,38 @@ test('only source content waits for a file; the tree stays live across switches 
   assert.equal(await p.locator('#code [role=status], #retry').count(), 0);
 });
 
+test('a file shows the lines near the selection first and keeps them for later selections', async t => {
+  const p = await launch(t, 1440);
+  const complete = () => p.waitForSelector('.lines[data-complete]');
+  await complete();
+  assert.equal(await p.locator('.line').count(), 2048);
+  assert.equal(await p.textContent('.line .num'), '6263');
+  const kept = await p.locator('.line.selected').elementHandle();
+  await p.click('.num[href$=L6788]');
+  await p.waitForSelector('[data-range=L6788]');
+  assert.deepEqual(await p.locator('.selected .num').allTextContents(), ['6788']);
+  assert.ok(await kept.evaluate(el => el.isConnected), 'a selection on the same page redrew its lines');
+  assert.equal(await p.textContent('#position'), 'kernel/sched/core.c:L6788');
+  await p.click('.num[href$=L6775]', {modifiers:['Shift']});
+  await p.waitForSelector('[data-range=L6775-L6788]');
+  assert.equal(await p.locator('.selected').count(), 14);
+  await p.click('.ref[href$=L7577]');
+  await p.waitForSelector('[data-range=L7577]');
+  assert.deepEqual(await p.locator('.selected .num').allTextContents(), ['7577']);
+  await p.goBack();
+  await p.waitForSelector('[data-range=L6775-L6788]');
+  assert.equal(await p.locator('.selected').count(), 14);
+  await p.click('[title="kernel/sched/fair.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
+  await complete();
+  await p.goBack();
+  await p.waitForSelector('[data-path="kernel/sched/core.c"][data-range=L6775-L6788]');
+  await complete();
+  assert.equal(await p.locator('.selected').count(), 14);
+  assert.equal(await p.locator('.line').count(), 2048);
+  assert.equal(await p.locator('.page').count(), 2);
+});
+
 test('tree keeps shared folders across versions and reveals a collapsed selection', async t => {
   const p = await launch(t, 1440);
   await p.click('[data-dir="mm/"]>summary');
