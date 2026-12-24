@@ -1,0 +1,94 @@
+name: Measure the mail index
+
+# Clones the public-inbox archive of one list from lore.kernel.org, epoch by
+# epoch, builds the kex mail index from it and reports sizes and times. See
+# docs/mail-index.md. Nothing is published; the result is in the job summary.
+
+on:
+  workflow_dispatch:
+    inputs:
+      list:
+        description: The list's name on lore.kernel.org
+        default: lkml
+      first_epoch:
+        description: The first epoch to read; empty for only the newest
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mail-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      LIST: ${{ inputs.list || 'lkml' }}
+      FIRST: ${{ inputs.first_epoch }}
+      ARCHIVE: https://lore.kernel.org
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build kex-mail-build
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          cargo build --release --locked -p kex-mail-build
+      - name: Find the epochs
+        run: |
+          [[ "$LIST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad list name"; exit 2; }
+          [[ "$FIRST" =~ ^[0-9]*$ ]] || { echo "bad epoch"; exit 2; }
+          last=-1
+          while git ls-remote --exit-code "$ARCHIVE/$LIST/$((last + 1))" HEAD > /dev/null 2>&1; do
+            last=$((last + 1))
+          done
+          [ "$last" -ge 0 ] || { echo "$ARCHIVE/$LIST has no epoch 0"; exit 1; }
+          echo "LAST=$last" >> "$GITHUB_ENV"
+          echo "FIRST=${FIRST:-$last}" >> "$GITHUB_ENV"
+          echo "epochs 0 to $last"
+      - name: Clone and read each epoch
+        run: |
+          mkdir -p "$RUNNER_TEMP/state"
+          echo '| epoch | clone | repository | result |' > "$RUNNER_TEMP/epochs"
+          echo '|---|---|---|---|' >> "$RUNNER_TEMP/epochs"
+          for epoch in $(seq "$FIRST" "$LAST"); do
+            repo="$RUNNER_TEMP/$epoch.git"
+            start=$SECONDS
+            git clone --quiet --mirror "$ARCHIVE/$LIST/$epoch" "$repo"
+            clone=$((SECONDS - start))
+            size=$(du -sm "$repo" | cut -f1)
+            result=$(target/release/kex-mail-build extract --repo "$repo" --list "$LIST" --epoch "$epoch" --state "$RUNNER_TEMP/state")
+            rm -rf "$repo"
+            echo "| $epoch | $clone s | $size MB | $result |" | tee -a "$RUNNER_TEMP/epochs"
+          done
+          ls -l "$RUNNER_TEMP/state"
+      - name: Build the index for several ranges
+        run: |
+          {
+            echo "### $LIST, epochs $FIRST to $LAST"
+            cat "$RUNNER_TEMP/epochs"
+            echo
+            echo "State files: $(du -sm "$RUNNER_TEMP/state" | cut -f1) MB"
+          } >> "$GITHUB_STEP_SUMMARY"
+          # v5.4 and v6.1 were released on 2019-11-24 and 2022-12-11.
+          for since in '' 2019-11-24 2022-12-11 2024-11-17; do
+            out="$RUNNER_TEMP/out"
+            rm -rf "$out"
+            /usr/bin/time -f 'peak memory: %M KB' target/release/kex-mail-build index \
+              --state "$RUNNER_TEMP/state" --out "$out" ${since:+--since "$since"} 2>&1 | tee "$RUNNER_TEMP/index"
+            {
+              echo
+              echo "#### since ${since:-the start}"
+              echo '```'
+              cat "$RUNNER_TEMP/index"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done

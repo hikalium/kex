@@ -8,5 +8,6 @@ description = "Queries over published kex data, independent of any user interfac
 [dependencies]
 kex-format = { path = "../kex-format" }
 kex-history = { path = "../kex-history" }
+kex-mail = { path = "../kex-mail" }
 kex-uses = { path = "../kex-uses" }
 miniz_oxide = "0.9"

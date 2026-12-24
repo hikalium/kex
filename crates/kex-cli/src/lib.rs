@@ -10,6 +10,7 @@ use std::io::{self, Write};
 mod def;
 mod history;
 mod http;
+mod mail;
 mod uses;
 
 pub const USAGE: &str = "\
@@ -26,6 +27,7 @@ Commands:
   log <rev>:<path>          list the commits that changed a file, with mails
   commit [<rev>] <commit>   describe a commit and what it relates to
   mail [<rev>] <mail>       find the commits that link to a mail
+  thread <mail>             show the thread of a mail and the versions of its series
   def <rev> <name> [--arch <arch>]
                             list where a name is defined: position, kind,
                             name and #if condition of each candidate
@@ -428,6 +430,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["commit", _, _]
             | ["mail", _]
             | ["mail", _, _]
+            | ["thread", _]
             | ["def", _, _]
             | ["uses", _, _]
     );
@@ -453,6 +456,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
+        ["thread", arg] => mail::thread(out, &o, store.as_ref(), arg),
         ["def", rev, name] => def::def(out, &o, site, rev, name),
         _ => unreachable!("checked above"),
     }
