@@ -335,7 +335,7 @@ fn check_compares_the_index_with_a_build() {
     let config = Config::parse("CONFIG_A=y\nCONFIG_SMP=y\n# CONFIG_B is not set\n");
     // The build compiled hidden.c, which no Makefile line explains, and
     // did not compile smp.c although its condition holds.
-    let sources = "./d/always.c\nd/a.c\nd/hidden.c\nd/generated.c\nscripts/host.c\n";
+    let sources = "./d/always.c\nd/sub/../a.c\nd/hidden.c\nd/generated.c\nscripts/host.c\n";
     let built = built_sources(&tree, sources.lines());
     assert_eq!(built.len(), 3);
     let report = check(&index, Arch::X86_64, &config, &built, &[]);
