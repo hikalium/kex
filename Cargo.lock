@@ -84,6 +84,7 @@ dependencies = [
  "kex-history",
  "kex-lines",
  "kex-mail",
+ "kex-text",
  "kex-uses",
  "miniz_oxide",
 ]
@@ -163,6 +164,13 @@ version = "0.1.0"
 [[package]]
 name = "kex-scan"
 version = "0.1.0"
+
+[[package]]
+name = "kex-text"
+version = "0.1.0"
+dependencies = [
+ "kex-format",
+]
 
 [[package]]
 name = "kex-uses"

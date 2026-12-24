@@ -9,6 +9,7 @@
 pub mod history;
 pub mod lines;
 pub mod mail;
+pub mod text;
 pub mod uses;
 
 use kex_format::checked;

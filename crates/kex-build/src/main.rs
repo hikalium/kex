@@ -2,8 +2,11 @@
 //! repository.
 //!
 //! ```text
-//! kex-build --git <git dir> --out <data dir> [--chunk <bytes>] <name>=<rev>...
+//! kex-build --git <git dir> --out <data dir> [--chunk <bytes>] [--text] <name>=<rev>...
 //! ```
+//!
+//! `--text` also writes the text index of each commit
+//! (`docs/text-index.md`). It is as large as the sources, so it is opt-in.
 //!
 //! Each `<name>=<rev>` publishes the commit `<rev>` as the latest of the
 //! series `<name>`. When the data directory already holds a build, the new
@@ -22,6 +25,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 mod defs;
+mod text;
 mod uses;
 
 /// Key of the builder's own record: where every Git blob is stored.
@@ -150,6 +154,7 @@ fn build(
     git_dir: &str,
     out: &str,
     chunk: Option<u64>,
+    text: bool,
     targets: &[(String, String)],
 ) -> Result<(), Failure> {
     let start = Instant::now();
@@ -313,6 +318,16 @@ fn build(
             |key| blobs[key].kind,
             &mut writer,
         )?);
+        if text {
+            extra.extend(text::add(
+                git_dir,
+                name,
+                &commit,
+                &tree,
+                &entries,
+                &mut writer,
+            )?);
+        }
         let parts = paths::format_parts(tree.iter().map(|(path, _)| *path))
             .ok_or_else(|| format!("{name}: a path appears twice"))?;
         let mut path_parts = Vec::new();
@@ -350,16 +365,18 @@ fn build(
 }
 
 const USAGE: &str =
-    "Usage: kex-build --git <git dir> --out <data dir> [--chunk <bytes>] <name>=<rev>...";
+    "Usage: kex-build --git <git dir> --out <data dir> [--chunk <bytes>] [--text] <name>=<rev>...";
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut git_dir, mut out, mut chunk, mut targets) = (None, None, None, Vec::new());
+    let mut text = false;
     let mut bad = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--git" => git_dir = args.next(),
             "--out" => out = args.next(),
+            "--text" => text = true,
             "--chunk" => {
                 chunk = args
                     .next()
@@ -379,7 +396,7 @@ fn main() {
         eprintln!("{USAGE}");
         std::process::exit(2);
     };
-    if let Err(e) = build(&git_dir, &out, chunk, &targets) {
+    if let Err(e) = build(&git_dir, &out, chunk, text, &targets) {
         eprintln!("kex-build: {e}");
         std::process::exit(1);
     }

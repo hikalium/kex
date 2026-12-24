@@ -1,0 +1,9 @@
+[package]
+name = "kex-text"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "A trigram index over published kex sources that static hosting can serve"
+
+[dependencies]
+kex-format = { path = "../kex-format" }

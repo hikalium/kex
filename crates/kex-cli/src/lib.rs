@@ -13,6 +13,7 @@ mod http;
 mod lines;
 mod mail;
 mod refs;
+mod text;
 mod uses;
 
 pub const USAGE: &str = "\
@@ -41,6 +42,12 @@ Commands:
                             path:line:text (--files: lines per file, --count:
                             totals, both without reading sources; -n <n>:
                             stop after <n> rows)
+  search <rev> <text>       print the lines that contain a text, as
+                            path:line:text; letters match in either case
+                            (-n <n>: lines per page, 20 unless given;
+                            --after <position>: the page after the one that
+                            ended with that position; --cost: also print
+                            what the search fetched)
 
 <mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
 mail search every release that has a history index.
@@ -174,8 +181,12 @@ struct Options {
     files: bool,
     /// `kex uses`: totals only.
     count: bool,
-    /// `kex uses`: the most rows to print.
+    /// `kex uses` and `kex search`: the most rows to print.
     limit: Option<usize>,
+    /// `kex search`: where the last page ended.
+    after: Option<String>,
+    /// `kex search`: also print what the search fetched.
+    cost: bool,
     words: Vec<String>,
 }
 
@@ -190,6 +201,8 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
         files: false,
         count: false,
         limit: None,
+        after: None,
+        cost: false,
         words: Vec::new(),
     };
     let mut args = args.iter();
@@ -199,6 +212,11 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
             "-r" | "--recursive" => o.recursive = true,
             "--files" => o.files = true,
             "--count" => o.count = true,
+            "--cost" => o.cost = true,
+            "--after" => match args.next() {
+                Some(position) => o.after = Some(position.clone()),
+                None => return usage("--after needs the position that the last page printed"),
+            },
             "-n" | "--limit" => match args.next().and_then(|n| number(n)) {
                 Some(n) => o.limit = Some(n),
                 None => return usage("-n needs a number of rows"),
@@ -450,6 +468,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             | ["thread", _]
             | ["def", _, _]
             | ["uses", _, _]
+            | ["search", _, _]
     );
     if !known {
         return usage(format!(
@@ -471,6 +490,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["verify", rev] => verify(out, &o, site, Some(rev)),
         ["refs", arg] => refs::refs(out, &o, site, arg),
         ["uses", rev, name] => uses::uses(out, &o, site, rev, name),
+        ["search", rev, words] => text::search(out, &o, site, rev, words),
         ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
         ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
         ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),

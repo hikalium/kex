@@ -188,6 +188,18 @@ After the full index of v6.12, the index of v6.12.1 (3 sources differ)
 takes 2.8 kB, that of v6.12.20 (3,365 sources) 4.1 MB, and v6.13 gets a
 full index again.
 
+## Text index
+
+The tag `text` in a row of `releases` gives the location of the root of the
+commit's full-text index: grams of 3 to 6 bytes, each with the list of the
+files that contain it. [text-index.md](text-index.md) describes its parts
+and how a reader searches with them.
+
+Its posting lists are the one exception to "one zlib stream per object":
+they are stored in the pack as they are, one after another, and a reader
+fetches a list by the offset and length that the index gives. They are
+already coded compactly, and there are millions of them.
+
 ## Kbuild index
 
 The tag `kbuild` in a row of `releases` gives the location of the commit's
