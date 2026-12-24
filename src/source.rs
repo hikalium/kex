@@ -101,8 +101,10 @@ impl Tree {
         self.parts.iter().filter(move |p| p.path == path)
     }
     pub fn open(&self, path: Text) -> Location {
-        if path == "kernel/sched/core.c" {
-            return self.defs["schedule"];
+        if path == "kernel/sched/core.c"
+            && let Some(&start) = self.defs.get("schedule")
+        {
+            return start;
         }
         let Some(p) = self.file(path).next() else {
             return Location {

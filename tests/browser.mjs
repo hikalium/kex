@@ -341,3 +341,53 @@ test('a name in the code or the search box leads to its definitions from the ind
   await p.press('#query', 'Enter');
   await p.waitForSelector('[data-path="include/linux/numa.h"][data-range=L13] .selected');
 });
+
+test('every commit of the release list opens from the version menu and by its permalink', async t => {
+  const browser = await chromium.launch({executablePath});
+  const errors = [];
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const p = await browser.newPage({viewport:{width:1440, height:860}});
+  p.setDefaultTimeout(5000);
+  p.on('pageerror', error => errors.push(error.message));
+  // Two more commits that share the files of v6.12: the latest of a series
+  // `master`, and an older commit of the same series.
+  const [latest, older] = ['1', '2'].map(digit => digit.repeat(40));
+  await p.route('**/data/releases', async route => {
+    const list = await (await route.fetch()).text();
+    const [head, row] = list.split('\n');
+    const copy = commit => row.replace(/^[^\t]+\t[^\t]+/, 'master\t' + commit);
+    await route.fulfill({body:[head, row, copy(latest), copy(older), ''].join('\n')});
+  });
+  await p.goto(origin + '/?tracking=discard');
+  await p.waitForSelector('[data-range=L6775] .selected');
+  const options = () => p.locator('#version option').allTextContents();
+  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master']);
+  // The switch keeps the file and the lines when the other commit has them.
+  await p.selectOption('#version', 'master');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/kernel/sched/core.c:L6775"] .selected`);
+  assert.equal(await p.textContent('#release'), 'master · ' + latest.slice(0, 12));
+  assert.equal(await p.locator('#version').inputValue(), latest);
+  assert.match(await p.title(), /Linux master/);
+  await p.click('.tree a[title=README]');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/README:L1"] .selected`);
+  // A permalink to an older commit of a series opens, and the menu says which commit it is.
+  await p.goto(origin + `/?tracking=discard#/linux/${older}/fs/open.c:L1438`);
+  await p.waitForSelector('[data-path="fs/open.c"][data-range=L1438] .selected');
+  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master', 'master @ ' + older.slice(0, 12)]);
+  assert.equal(await p.locator('#version').inputValue(), older);
+  // Definitions come from the index of the commit that is shown.
+  await p.keyboard.press('/');
+  await p.keyboard.type('MAX_NUMNODES');
+  await p.waitForSelector('#results h3:text("2 definitions of MAX_NUMNODES")');
+  assert.ok((await p.getAttribute('#results a', 'href')).startsWith(`#/linux/${older}/`));
+  await p.keyboard.press('Escape');
+  // A sample tree and back: the place that only the samples know leads to a file the commit has.
+  await p.selectOption('#version', 'v6.6');
+  await p.waitForSelector('[data-version="v6.6"]');
+  assert.equal(await p.textContent('#release'), 'v6.6 · Sample');
+  await p.selectOption('#version', 'master');
+  await p.waitForSelector(`[data-hash^="#/linux/${latest}/"] .selected`);
+});

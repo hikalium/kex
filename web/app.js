@@ -115,8 +115,12 @@ function upload(bytes) {
 const shards = new Map();
 // A fetch is not cancelled when the person moves on: it is small, and the next
 // visit to the same directory then finds it here.
-async function historyBytes(version, slice, index = 'history') {
-  const key = version + ':' + index + ':' + slice;
+// The series of each commit that was shown, for the indexes that are
+// published under the series name instead of in the pack.
+const series = new Map();
+async function historyBytes(commit, slice, index = 'history') {
+  const version = series.get(commit);
+  const key = commit + ':' + index + ':' + slice;
   let bytes = shards.get(key);
   // An index in the pack of the published data names its bytes as pieces.
   if (!bytes) bytes = slice.startsWith('pack ') ? await object(slice.slice(5)) : await packBytes(`${version}/${index}.pack`, `${version}/${index}`, slice);
@@ -125,24 +129,24 @@ async function historyBytes(version, slice, index = 'history') {
   if (shards.size > 24) shards.delete(shards.keys().next().value);
   return bytes;
 }
-// Resolves to whether `version` has a history index. A release without one
+// Resolves to whether the commit has a history index. A release without one
 // answers 404; any other failure rejects and is tried again next time.
 const roots = new Map();
-function historyRoot(version, index = 'history', install = 20) {
-  const key = version + ':' + index;
+function historyRoot(commit, index = 'history', install = 20) {
+  const key = commit + ':' + index;
   if (!roots.has(key)) {
     roots.set(key, (async () => {
       // The release list names the history index of a published commit.
-      const pieces = index === 'history' ? run(27, version) : '';
+      const pieces = index === 'history' ? run(27, commit) : '';
       if (pieces) {
         upload(await object(pieces));
-        if (run(28, version) !== 'ready') throw new Error(`Invalid ${index} index`);
+        if (run(28, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
         return true;
       }
-      const response = await fetch(`${version}/${index}.z`);
+      const response = await fetch(`${series.get(commit)}/${index}.z`);
       if (response.status === 404) return false;
       upload(await inflate(response));
-      if (run(install, version) !== 'ready') throw new Error(`Invalid ${index} index`);
+      if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
       return true;
     })().catch(error => { roots.delete(key); throw error; }));
   }
@@ -249,7 +253,7 @@ function showWorkspace(html, lines) {
     for (const part of ['.bar', '.tools']) source.querySelector(part).replaceWith(next.querySelector(part));
     $('aside').replaceWith(view.content.querySelector('aside'));
     next = source;
-  } else if (!view.content.querySelector('nav') || next.dataset.version === $('#source')?.dataset.version) {
+  } else if (!view.content.querySelector('nav') || next.dataset.hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2]) {
     $('#source').replaceWith(next);
     $('aside').replaceWith(view.content.querySelector('aside'));
   } else {
@@ -265,6 +269,19 @@ function showWorkspace(html, lines) {
   if (active && active !== target) active.ariaCurrent = 'false';
   target.ariaCurrent = 'true';
   target.scrollIntoView({block:'nearest', inline:'nearest'});
+}
+// Opens the commit chosen in the version menu: the same place when that
+// commit has it, or else the nearest place it does have.
+async function switchTo(commit) {
+  try {
+    for (const hash of run(2, commit).split('\n')) {
+      if (hash && await settle(4, hash)) return void (location.hash = hash);
+    }
+  } catch (error) {
+    console.error(error);
+  }
+  $('#version').innerHTML = run(14);
+  notify('Could not open that version');
 }
 let navigation;
 async function draw() {
@@ -305,11 +322,13 @@ async function draw() {
   showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
   $('.context').insertAdjacentHTML("afterbegin", run(51));
   const {version, path, range, hash: canonical} = $('#source').dataset;
+  const commit = canonical.split('/')[2];
+  series.set(commit, version);
   if (kept) select(kept, range);
   if (!hash) history.replaceState(null, '', canonical);
   document.title = `${path}:${range} · Linux ${version} · kex`;
-  $('#version').value = version;
-  $('#release').textContent = version === 'v6.12' ? 'v6.12 · 86,680 files' : 'v6.6 · Sample';
+  $('#version').innerHTML = run(14);
+  $('#release').textContent = version + ' · ' + ('sample' in $('#version').selectedOptions[0].dataset ? 'Sample' : commit.slice(0, 12));
   $('#position').textContent = `${path}:${range}`;
   $('#save').ariaPressed = bookmarks().includes(canonical);
   if (narrow.matches) main.classList.remove('show-tree');
@@ -317,8 +336,8 @@ async function draw() {
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
-  showMail(canonical, version, signal);
-  showChanges(canonical, version, signal);
+  showMail(canonical, commit, signal);
+  showChanges(canonical, commit, signal);
   const code = $('#code');
   if (slice !== 'ready') {
     code.setAttribute('aria-busy', 'true');
@@ -490,7 +509,7 @@ async function named(name, turn) {
 // A commit ID, Message-ID or lore URL in the search box: show the commits
 // and the files they changed above the ordinary matches.
 async function lookup(text, turn) {
-  const version = $('#source')?.dataset.version;
+  const version = $('#source')?.dataset.hash.split('/')[2];
   if (!version) return;
   const note = document.createElement('h3');
   try {
@@ -553,7 +572,7 @@ $('#bookmarks').onclick = () => {
 };
 $('#helpButton').onclick = () => $('#guide').showModal();
 main.onchange = e => {
-  if (e.target.id === 'version') location.hash = run(2, e.target.value);
+  if (e.target.id === 'version') switchTo(e.target.value);
   if (e.target.id === 'outline' && e.target.value) location.hash = e.target.value;
 };
 document.addEventListener('click', async e => {

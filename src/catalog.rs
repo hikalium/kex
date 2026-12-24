@@ -34,6 +34,10 @@ struct Dir {
 /// of the directories that are opened. The path search index arrives with
 /// the first search.
 pub struct Catalog {
+    /// The series of the commit, such as `v6.12` or `master`.
+    pub name: Text,
+    /// The commit ID.
+    pub sha: Text,
     chunk: u64,
     table: At,
     /// Every directory by its path without a trailing slash; the root is
@@ -66,28 +70,36 @@ fn leak(bytes: Vec<u8>, size: u64) -> Option<Text> {
 }
 
 impl Catalog {
-    /// Reads the release list and picks the commit this build shows.
-    pub fn open(releases: &str) -> Option<Self> {
-        let list = site::parse_releases(releases)?;
-        let row = list.rows.into_iter().find(|r| r.commit == SHA)?;
-        let mut parts = Vec::new();
-        for (tag, at) in &row.extra {
-            let at = *at;
-            if let Some(n) = paths::part_number(tag) {
-                if n != parts.len() {
-                    return None;
+    /// Reads the release list: one catalog per published commit, in the
+    /// order of the list. Empty when the list is not valid. A row whose
+    /// path search index has a gap is left out.
+    pub fn all(releases: &str) -> Vec<Self> {
+        let Some(list) = site::parse_releases(releases) else {
+            return Vec::new();
+        };
+        let chunk = list.chunk;
+        let rows = list.rows.into_iter().filter_map(|row| {
+            let mut parts = Vec::new();
+            for (tag, at) in &row.extra {
+                if let Some(n) = paths::part_number(tag) {
+                    if n != parts.len() {
+                        return None;
+                    }
+                    parts.push((*at, None));
                 }
-                parts.push((at, None));
             }
-        }
-        Some(Self {
-            chunk: list.chunk,
-            table: row.dirs,
-            dirs: BTreeMap::new(),
-            parts,
-            paths: None,
-            extra: row.extra,
-        })
+            Some(Self {
+                name: row.name.to_string().leak(),
+                sha: row.commit.to_string().leak(),
+                chunk,
+                table: row.dirs,
+                dirs: BTreeMap::new(),
+                parts,
+                paths: None,
+                extra: row.extra,
+            })
+        });
+        rows.collect()
     }
 
     /// Where a further object of the commit is, such as the history index
@@ -307,7 +319,7 @@ impl Catalog {
         let decoded = address::decode(path);
         let entry = self.file(decoded.as_str())?;
         (start > 0 && end <= entry.lines).then_some(Location {
-            sha: SHA,
+            sha: self.sha,
             path: entry.path,
             start,
             end,
@@ -316,12 +328,14 @@ impl Catalog {
 }
 
 pub struct Document {
+    /// The commit the file was read from.
+    pub sha: Text,
     pub path: Text,
     text: kex_format::text::Text,
     comments: Vec<bool>,
 }
 impl Document {
-    pub fn read(entry: &Entry, bytes: Vec<u8>) -> Option<Self> {
+    pub fn read(sha: Text, entry: &Entry, bytes: Vec<u8>) -> Option<Self> {
         if bytes.len() as u64 != entry.at.size {
             return None;
         }
@@ -340,6 +354,7 @@ impl Document {
             }
         }
         Some(Self {
+            sha,
             path: entry.path,
             text,
             comments,
@@ -377,7 +392,7 @@ mod tests {
             "kex 2 256\nv6.12\t{SHA}\t130 10 {}\tpaths.0:140 10 16\tpaths.1:150 10 26\n",
             DIRS.len()
         );
-        Catalog::open(&list).unwrap()
+        Catalog::all(&list).pop().unwrap()
     }
 
     #[test]
@@ -494,14 +509,21 @@ mod tests {
     }
 
     #[test]
-    fn opens_only_the_commit_of_this_build() {
+    fn opens_every_commit_of_a_valid_list() {
         let other = SHA.replace('a', "b");
-        assert!(Catalog::open(&format!("kex 2 256\nv6.12\t{other}\t0 1 1\n")).is_none());
-        assert!(Catalog::open(&format!("kex 3 256\nv6.12\t{SHA}\t0 1 1\n")).is_none());
-        assert!(
-            Catalog::open(&format!("kex 2 256\nv6.12\t{SHA}\t0 1 1\tpaths.1:1 1 1\n")).is_none()
-        );
-        let plain = Catalog::open(&format!("kex 2 256\nv6.12\t{SHA}\t0 1 1\tdefs.0:1 1 1\n"));
-        assert!(plain.unwrap().paths_missing().is_empty());
+        let all = Catalog::all(&format!(
+            "kex 2 256\nmaster\t{other}\t0 1 1\nv6.12\t{SHA}\t5 1 1\tdefs.0:1 1 1\n"
+        ));
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].name, all[0].sha), ("master", other.as_str()));
+        assert_eq!((all[1].name, all[1].sha), ("v6.12", SHA));
+        assert!(all[1].paths_missing().is_empty());
+        assert!(Catalog::all(&format!("kex 3 256\nv6.12\t{SHA}\t0 1 1\n")).is_empty());
+        // A row with a gap in its path index is left out; the others stay.
+        let gap = Catalog::all(&format!(
+            "kex 2 256\nv6.12\t{SHA}\t0 1 1\tpaths.1:1 1 1\nmaster\t{other}\t0 1 1\n"
+        ));
+        assert_eq!(gap.len(), 1);
+        assert_eq!(gap[0].name, "master");
     }
 }
