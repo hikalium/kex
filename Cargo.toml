@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/kex-format", "crates/kex-data", "crates/kex-cli"]
+
 [package]
 name = "kex"
 version = "0.1.0"
@@ -12,6 +15,9 @@ opt-level = "s"
 lto = true
 strip = true
 panic = "abort"
+
+[dependencies]
+kex-format = { path = "crates/kex-format" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 miniz_oxide = "0.9"
