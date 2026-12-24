@@ -260,7 +260,8 @@ fn separates_no_match_usage_and_data_errors() {
         assert_eq!(kex(&dir, args).0, 3, "{args:?}");
     }
 
-    // A release without a history index is missing data, not an empty answer.
+    // A release without a history index has nothing to answer with: older
+    // commits of a series lose their indexes.
     let bare = site("bare", false);
     for args in [
         &["log", "v1:kernel/a b.c"][..],
@@ -268,8 +269,8 @@ fn separates_no_match_usage_and_data_errors() {
         &["mail", "m2@example.org"],
     ] {
         let (code, _, err) = kex(&bare, args);
-        assert_eq!(code, 3, "{args:?}");
-        assert!(err.contains("history.z"), "{err}");
+        assert_eq!(code, 1, "{args:?}");
+        assert!(err.contains("history index"), "{err}");
     }
     assert_eq!(kex(&bare, &["cat", "v1:kernel/a b.c"]).1, "one\ntwo\n");
 }

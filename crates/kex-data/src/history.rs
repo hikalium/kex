@@ -103,12 +103,26 @@ impl<'s> History<'s> {
 
     /// The index of one published commit alone, without its base: from the
     /// pack when the release list names one, otherwise from beside the
-    /// pack.
+    /// pack. A commit without an index is [`Error::NotFound`]: older
+    /// commits of a series lose theirs (see `docs/retention.md`).
     pub fn alone(site: &'s Site<'s>, store: &'s dyn Store, row: &site::Release) -> Result<Self> {
         let tagged = row.extra.iter().find(|(tag, _)| tag == TAG);
+        let missing =
+            || Error::NotFound(format!("history index of {} at {}", row.name, row.commit));
         let history = match tagged {
             Some((_, at)) => Self::in_pack(site, &row.name, *at)?,
-            None => Self::open(store, &row.name)?,
+            None => {
+                if store.get(&format!("{}/history.z", row.name)).is_err() {
+                    return Err(missing());
+                }
+                let beside = Self::open(store, &row.name)?;
+                // The files beside the pack belong to the latest commit of
+                // the name.
+                if beside.root.commit != row.commit {
+                    return Err(missing());
+                }
+                beside
+            }
         };
         if history.root.commit != row.commit {
             return Err(Error::Data(format!(
@@ -133,11 +147,11 @@ impl<'s> History<'s> {
             let Some(row) = site.releases().iter().find(|r| r.commit == base) else {
                 break;
             };
-            let tagged = row.extra.iter().any(|(tag, _)| tag == TAG);
-            if !tagged && store.get(&format!("{}/history.z", row.name)).is_err() {
-                break;
+            match Self::alone(site, store, row) {
+                Ok(history) => chain.push(history),
+                Err(Error::NotFound(_)) => break,
+                Err(e) => return Err(e),
             }
-            chain.push(Self::alone(site, store, row)?);
         }
         let mut history = chain.pop().expect("at least one");
         while let Some(mut upper) = chain.pop() {
@@ -651,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn a_base_without_an_index_ends_the_chain_and_a_wrong_index_is_an_error() {
+    fn a_base_without_an_index_ends_the_chain_and_an_index_for_another_commit_is_none() {
         let mut m = Memory::publish(
             64,
             &[
@@ -675,7 +689,7 @@ mod tests {
         let stable2 = site2.releases().iter().find(|r| r.name == "v1.y").unwrap();
         let h = History::of(&site2, &m2, stable2).unwrap();
         assert_eq!(h.log("a.c").unwrap().total, 2);
-        // An index for another commit is refused.
+        // Files beside the pack for another commit are no index of this one.
         let mut m3 = Memory {
             objects: m.objects.clone(),
         };
@@ -685,7 +699,7 @@ mod tests {
         let base3 = rows3.iter().find(|r| r.name == "v1").unwrap();
         assert!(matches!(
             History::alone(&site3, &m3, base3),
-            Err(Error::Data(_))
+            Err(Error::NotFound(_))
         ));
     }
 
