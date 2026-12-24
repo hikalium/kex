@@ -27,7 +27,8 @@ const USAGE: &str = "\
 kex-lines-build - index the commit that last changed each line
 
 Usage: kex-lines-build --repo <git dir> --rev <commit> (--out <dir> | --data <dir>)
-                       [--base <commit>] [--jobs <n>] [--journal <file>]
+                       [--base <commit> | --previous <commit>] [--jobs <n>]
+                       [--journal <file>]
        kex-lines-build --from <file> --rev <commit ID> (--out <dir> | --data <dir>)
 
 --out   write <dir>/lines.z and <dir>/lines.pack
@@ -41,6 +42,11 @@ Usage: kex-lines-build --repo <git dir> --rev <commit> (--out <dir> | --data <di
 --base     stop at this commit: index only files changed since then, and
            for lines that are older record where they are in this commit
            instead of who changed them
+--previous with --data: copy the files that did not change since this
+           commit from its index in the data directory and run git blame
+           on the others. The result is the same complete index. Without
+           such an index, or when the commit is not a first-parent
+           ancestor of --rev, every file is blamed
 --jobs     git blame processes to run at once (default: one per CPU)
 --journal  append every finished file to this file, and on the next run
            skip the files it already holds
@@ -55,6 +61,7 @@ struct Args {
     out: PathBuf,
     data: bool,
     base: Option<String>,
+    previous: Option<String>,
     jobs: usize,
     journal: Option<PathBuf>,
 }
@@ -69,8 +76,9 @@ fn args() -> Result<Args, String> {
         "--journal",
         "--from",
         "--data",
+        "--previous",
     ];
-    let mut found: [Option<String>; 8] = Default::default();
+    let mut found: [Option<String>; 9] = Default::default();
     let mut words = std::env::args().skip(1);
     while let Some(word) = words.next() {
         let at = names
@@ -83,7 +91,10 @@ fn args() -> Result<Args, String> {
                 .ok_or_else(|| format!("{word} needs a value"))?,
         );
     }
-    let [repo, rev, out, base, jobs, journal, from, data] = found;
+    let [repo, rev, out, base, jobs, journal, from, data, previous] = found;
+    if previous.is_some() && (base.is_some() || from.is_some() || data.is_none()) {
+        return Err("--previous needs --data and cannot be combined with --base or --from".into());
+    }
     if out.is_some() && data.is_some() {
         return Err("--out and --data cannot be combined".into());
     }
@@ -110,6 +121,7 @@ fn args() -> Result<Args, String> {
         out: need(out, "--out or --data")?.into(),
         data: into_data,
         base,
+        previous,
         jobs,
         journal: journal.map(PathBuf::from),
     })
@@ -264,6 +276,12 @@ fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>>
         "--no-renames",
         "-z",
     ]);
+    names(cmd, ids)
+}
+
+/// Feeds commit IDs to a `git diff-tree --stdin -z --name-only` command and
+/// collects the paths it prints.
+fn names(cmd: Command, ids: Vec<u8>) -> io::Result<HashSet<String>> {
     pipe(cmd, ids, |out| {
         let mut paths = HashSet::new();
         let mut name = Vec::new();
@@ -278,6 +296,84 @@ fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>>
         }
         Ok(paths)
     })
+}
+
+/// The paths that differ between a commit and its first parent anywhere on
+/// the first-parent chain from `commit` back to `previous`, or `None` when
+/// `previous` is not on that chain.
+///
+/// For any other path every commit of the chain has the blob of its first
+/// parent, and `git blame` passes all lines of a file to the first parent
+/// that has the same blob. So it blames such a path at `commit` exactly as
+/// it does at `previous`.
+fn changed_on_chain(
+    repo: &Path,
+    previous: &str,
+    commit: &str,
+) -> io::Result<Option<HashSet<String>>> {
+    let mut list = git(repo);
+    list.args(["rev-list", "--first-parent"]);
+    list.arg(format!("{previous}..{commit}"));
+    let ids = output(list)?;
+    let Some(last) = ids.split(|&b| b == b'\n').rfind(|id| !id.is_empty()) else {
+        return Ok((previous == commit).then(HashSet::new));
+    };
+    let mut parent = git(repo);
+    parent.args(["rev-parse", "--verify", "--quiet"]);
+    parent.arg(format!("{}^1", String::from_utf8_lossy(last)));
+    let parent = parent.stderr(Stdio::inherit()).output()?;
+    if String::from_utf8_lossy(&parent.stdout).trim() != previous {
+        return Ok(None);
+    }
+    let mut cmd = git(repo);
+    cmd.args([
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "-r",
+        "--diff-merges=first-parent",
+        "--name-only",
+        "--no-commit-id",
+        "--no-renames",
+        "-z",
+    ]);
+    names(cmd, ids).map(Some)
+}
+
+/// The files of the complete index that the data directory `data` holds for
+/// `previous` and that `commit` still has unchanged, or why there are none.
+fn unchanged(
+    repo: &Path,
+    data: &Path,
+    previous: &str,
+    commit: &str,
+) -> io::Result<Result<Vec<Blamed>, String>> {
+    let Some(changed) = changed_on_chain(repo, previous, commit)? else {
+        return Ok(Err("it is not a first-parent ancestor".into()));
+    };
+    let dir = Directory(data.to_path_buf());
+    let site = Site::open(&dir).map_err(data_error)?;
+    let Some(row) = site.releases().iter().find(|r| r.commit == previous) else {
+        return Ok(Err("the data directory does not publish it".into()));
+    };
+    if !row.extra.iter().any(|(tag, _)| tag == TAG) {
+        return Ok(Err("it has no line index".into()));
+    }
+    let lines = Lines::alone(&site, &dir, row).map_err(data_error)?;
+    if lines.root.base.is_some() {
+        return Ok(Err("its line index is not complete".into()));
+    }
+    // The same blob under the same path, as the chain implies.
+    let (before, _) = files(repo, previous)?;
+    let (after, _) = files(repo, commit)?;
+    let before: HashSet<(String, String)> = before.into_iter().collect();
+    let same: HashSet<String> = (after.into_iter())
+        .filter(|file| !changed.contains(&file.0) && before.contains(file))
+        .map(|(path, _)| path)
+        .collect();
+    let mut kept = lines.files().map_err(data_error)?;
+    kept.retain(|file| same.contains(&file.path));
+    Ok(Ok(kept))
 }
 
 /// What the workers share.
@@ -347,23 +443,6 @@ impl Job<'_> {
     }
 }
 
-/// The runs of a file of a parsed shard, with commit IDs.
-fn blamed(shard: &Shard, file: &index::File) -> Blamed {
-    let runs = (file.runs.iter())
-        .map(|r| {
-            let by = match r.by {
-                By::Commit(n) => By::Commit(shard.commits[n].clone()),
-                By::Older(line) => By::Older(line),
-            };
-            (r.len, by)
-        })
-        .collect();
-    Blamed {
-        path: file.path.clone(),
-        runs,
-    }
-}
-
 /// One file as a shard of its own, which is how the journal stores it.
 fn record(file: &Blamed) -> io::Result<String> {
     let built = index::build(vec![file.clone()], usize::MAX)
@@ -392,7 +471,7 @@ fn read_journal(text: &str, head: &str) -> io::Result<Vec<Blamed>> {
         let shard = Shard::parse(&pending)
             .filter(|s| s.files.len() == 1)
             .ok_or_else(|| other("the journal is damaged"))?;
-        files.push(blamed(&shard, &shard.files[0]));
+        files.push(shard.blamed(&shard.files[0]));
         pending.clear();
     }
     Ok(files)
@@ -627,7 +706,7 @@ fn run_from_file(a: &Args) -> io::Result<()> {
     if !full_id(&a.rev) {
         return Err(other("--rev must be a 40-digit commit ID with --from"));
     }
-    let files = shard.files.iter().map(|f| blamed(&shard, f)).collect();
+    let files = shard.files.iter().map(|f| shard.blamed(f)).collect();
     let built = index::build(files, SHARD_BYTES).ok_or_else(|| other("cannot build shards"))?;
     let (root_len, pack_len) = publish(&a.out, &a.rev, None, &built, a.data)?;
     println!(
@@ -707,14 +786,34 @@ fn run(a: &Args) -> io::Result<()> {
         journal = Some(file);
     }
     blamed.retain(|f| lines.contains_key(f.path.as_str()));
+    if !blamed.is_empty() {
+        println!("{} files are in the journal already", blamed.len());
+    }
+    if let Some(previous) = &a.previous {
+        let previous = commit_id(&a.repo, previous)?;
+        match unchanged(&a.repo, &a.out, &previous, &commit)? {
+            Ok(mut kept) => {
+                let have: HashSet<&str> = blamed.iter().map(|f| f.path.as_str()).collect();
+                kept.retain(|f| {
+                    lines.contains_key(f.path.as_str()) && !have.contains(f.path.as_str())
+                });
+                println!(
+                    "{} files are unchanged since {previous} ({:.1}s)",
+                    kept.len(),
+                    start.elapsed().as_secs_f64()
+                );
+                blamed.extend(kept);
+            }
+            Err(why) => {
+                println!("Blaming every file, not only those changed since {previous}: {why}")
+            }
+        }
+    }
     let have: HashSet<&str> = blamed.iter().map(|f| f.path.as_str()).collect();
     let todo: Vec<String> = (paths.iter())
         .filter(|p| !have.contains(*p))
         .map(|p| p.to_string())
         .collect();
-    if !blamed.is_empty() {
-        println!("{} files are in the journal already", blamed.len());
-    }
 
     let job = Job {
         repo: &a.repo,

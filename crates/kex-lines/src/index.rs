@@ -228,6 +228,23 @@ impl Shard {
         Some(shard)
     }
 
+    /// The runs of `file`, a file of this shard, with commit IDs.
+    pub fn blamed(&self, file: &File) -> Blamed {
+        let runs = (file.runs.iter())
+            .map(|r| {
+                let by = match r.by {
+                    By::Commit(n) => By::Commit(self.commits[n].clone()),
+                    By::Older(line) => By::Older(line),
+                };
+                (r.len, by)
+            })
+            .collect();
+        Blamed {
+            path: file.path.clone(),
+            runs,
+        }
+    }
+
     /// The runs of exactly `path`, when this shard holds it.
     pub fn file(&self, path: &str) -> Option<&File> {
         let at = self

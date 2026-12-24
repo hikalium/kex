@@ -280,6 +280,9 @@ fn bad_input_is_refused() {
     let (ok, text) = build(&repo, "out", &["--rev", "nothing"]);
     assert!(!ok);
     assert!(text.contains("nothing does not name a commit"), "{text}");
+    let (ok, text) = build(&repo, "out", &["--rev", "main", "--previous", "main~1"]);
+    assert!(!ok);
+    assert!(text.contains("--previous needs --data"), "{text}");
 
     let shallow = repo.dir.join("shallow.git");
     let url = format!("file://{}", repo.dir.display());
@@ -418,4 +421,110 @@ fn a_stable_index_in_a_data_directory_continues_into_its_base() {
     assert_eq!(rest, blobs);
     assert_eq!(end % 256, 0);
     assert!(data.join(format!("pack/{}", end / 256 - 1)).exists());
+}
+
+#[test]
+fn files_unchanged_since_a_previous_index_are_copied_from_it() {
+    let mut repo = Repo::new("previous");
+    let root = repo.commit(
+        &[
+            ("a.c", Some(b"1\n2\n3\n")),
+            ("b.c", Some(b"1\n2\n")),
+            ("same.c", Some(b"s\n")),
+            ("back.c", Some(b"x\ny\n")),
+            ("gone.c", Some(b"g\n")),
+        ],
+        "root",
+    );
+    repo.git(&["checkout", "-q", "-b", "side"]);
+    let side = repo.commit(&[("b.c", Some(b"1\n2\nside\n"))], "side");
+    repo.git(&["checkout", "-q", "main"]);
+    let previous = repo.commit(&[("a.c", Some(b"1\n2\n3\n4\n"))], "previous");
+    // back.c changes and returns to the same bytes: its blob is the one of
+    // the previous commit, its blame is not.
+    repo.commit(&[("back.c", Some(b"x\nz\n")), ("gone.c", None)], "there");
+    let back = repo.commit(
+        &[("back.c", Some(b"x\ny\n")), ("new.c", Some(b"n\n"))],
+        "back",
+    );
+    repo.clock += 1;
+    repo.git(&["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+
+    let data = repo.dir.join("data");
+    let mut writer = Writer::create(Directory(data.clone()), 256).unwrap();
+    let at = writer.append(b"1\n").unwrap();
+    let files = [kex_data::Entry {
+        path: "a.c".into(),
+        at,
+        lines: 1,
+        kind: "text",
+    }];
+    for (name, commit) in [("old", &previous), ("side", &side), ("new", &head)] {
+        writer.release(name, commit, &files, &[]).unwrap();
+    }
+    writer.flush().unwrap();
+    let state = format!("end {}\n", writer.end());
+    writer.sink().put("build/blobs", state.as_bytes()).unwrap();
+    writer.finish().unwrap();
+
+    let run = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_kex-lines-build"))
+            .arg("--repo")
+            .arg(repo.git_dir())
+            .arg("--data")
+            .arg(&data)
+            .args(args)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&result.stdout).to_string()
+            + &String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{text}");
+        text
+    };
+    let check = || {
+        let store = Directory(data.clone());
+        let site = Site::open(&store).unwrap();
+        let row = site.releases().iter().find(|r| r.name == "new").unwrap();
+        let lines = Lines::alone(&site, &store, row).unwrap();
+        assert_eq!(lines.root.base, None);
+        let files = lines.files().unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.c", "b.c", "back.c", "new.c", "same.c"]);
+        for file in &files {
+            let mut commits = Vec::new();
+            for (len, by) in &file.runs {
+                let By::Commit(id) = by else {
+                    panic!("{}: a line without a commit", file.path)
+                };
+                commits.extend(std::iter::repeat_n(id.clone(), *len));
+            }
+            assert_eq!(commits, blame(&repo, &head, &file.path), "{}", file.path);
+        }
+        let back_c = files.iter().find(|f| f.path == "back.c").unwrap();
+        assert_eq!(back_c.runs[1], (1, By::Commit(back.clone())));
+    };
+
+    // No index to copy from yet: every file is blamed.
+    let text = run(&["--rev", &head, "--previous", &previous]);
+    assert!(text.contains("it has no line index"), "{text}");
+    assert!(text.contains("Blamed 5 files"), "{text}");
+    check();
+
+    run(&["--rev", &previous]);
+    run(&["--rev", &side]);
+    // a.c and same.c are copied; b.c came with the merge, back.c changed
+    // on the way and new.c is new.
+    let text = run(&["--rev", &head, "--previous", &previous]);
+    assert!(text.contains("2 files are unchanged since"), "{text}");
+    assert!(text.contains("Blamed 3 files"), "{text}");
+    check();
+
+    // The second parent of the merge is not on the first-parent chain.
+    let text = run(&["--rev", &head, "--previous", &side]);
+    assert!(text.contains("not a first-parent ancestor"), "{text}");
+    assert!(text.contains("Blamed 5 files"), "{text}");
+    check();
+    let text = run(&["--rev", &head, "--previous", &root]);
+    assert!(text.contains("does not publish it"), "{text}");
 }

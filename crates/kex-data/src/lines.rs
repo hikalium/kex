@@ -207,6 +207,17 @@ impl<'s> Lines<'s> {
             .ok_or_else(|| Error::Data(format!("{what}: malformed")))
     }
 
+    /// Every file of this index alone, without its base, in the order of
+    /// the index.
+    pub fn files(&self) -> Result<Vec<Blamed>> {
+        let mut files = Vec::with_capacity(self.root.files);
+        for &(_, span) in &self.root.shards {
+            let shard = self.shard(span)?;
+            files.extend(shard.files.iter().map(|file| shard.blamed(file)));
+        }
+        Ok(files)
+    }
+
     /// Adds to `changes` who last changed lines `first` to `last` of
     /// `path`, shifting every line number by `shift`: the caller's lines
     /// are the base's lines plus `shift`.
