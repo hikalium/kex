@@ -27,7 +27,7 @@ check: pages
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
-	cargo build --release --locked -p kex-cli
+	cargo build --release --locked -p kex-cli -p kex-scan
 	cargo run --locked -p kex-verify
 	node --check web/app.js
 	node --test tests/*.mjs

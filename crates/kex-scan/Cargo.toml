@@ -1,0 +1,6 @@
+[package]
+name = "kex-scan"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Lexical scanner that finds definition candidates and their build conditions in kernel sources"
