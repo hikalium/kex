@@ -106,6 +106,11 @@ async function object(pieces, signal) {
   const parts = await Promise.all(pieces.split(',').map(p => piece(...p.split(':').map(Number), signal)));
   return inflate(new Response(new Blob(parts)));
 }
+// The same pieces without decompression, for index data that is stored as it is.
+async function stored(pieces, signal) {
+  const parts = await Promise.all(pieces.split(',').map(p => piece(...p.split(':').map(Number), signal)));
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
 function upload(bytes) {
   const ptr = wasm.buffer(bytes.length);
   new Uint8Array(wasm.memory.buffer, ptr, bytes.length).set(bytes);
@@ -208,7 +213,8 @@ async function settle(action, text, signal) {
     if (!answer.startsWith('want\n')) return answer;
     await Promise.all(answer.split('\n').slice(1).map(async row => {
       const tab = row.indexOf('\t');
-      const bytes = await object(row.slice(0, tab), signal);
+      // A row that starts with `=` names bytes that are stored as they are.
+      const bytes = row[0] === '=' ? await stored(row.slice(1, tab), signal) : await object(row.slice(0, tab), signal);
       upload(bytes);
       if (run(12, row.slice(tab + 1)) !== 'ok') throw new Error('Invalid index data');
     }));
@@ -291,6 +297,8 @@ let navigation;
 async function draw() {
   dismiss();
   defining?.abort();
+  contents?.abort();
+  sought = null;
   query.value = '';
   const hash = location.hash;
   navigation?.abort();
@@ -340,6 +348,8 @@ async function draw() {
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
   $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
+  // The contents of the text index, so that the first search does not wait for them.
+  requestIdleCallback(() => signal.aborted || settle(53, '', signal).catch(() => {}), {timeout:2000});
   showMail(canonical, commit, signal);
   showChanges(canonical, commit, signal);
   const code = $('#code');
@@ -488,8 +498,56 @@ function search() {
   named(text.trim(), turn);
   clearTimeout(pause);
   pause = setTimeout(() => lookup(text, turn), 150);
+  textual(text);
   results.ariaBusy = pending ? 'true' : null;
   if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
+}
+// The lines of the shown commit that contain the words in the search box,
+// below the other matches. A search that the person typed past is dropped;
+// one for the same words goes on while the list is drawn again.
+const searching = '<p id="contents" class="source-status" role="status" aria-busy="true">Searching file contents…</p>';
+let contents, sought, found, soon;
+function textual(text) {
+  if (text !== sought) {
+    contents?.abort();
+    clearTimeout(soon);
+    sought = text;
+    found = null;
+    if (text.trim().length >= 3) soon = setTimeout(() => lines(text), 50);
+  } else if (found !== null) {
+    results.insertAdjacentHTML('beforeend', found);
+  }
+}
+async function lines(text) {
+  const {signal} = contents = new AbortController();
+  const shown = () => !signal.aborted && sought === text && !results.hidden;
+  try {
+    let html = run(52, text);
+    if (html === 'unavailable') return;
+    if (html.startsWith('want\n')) {
+      found = searching;
+      if (shown()) results.insertAdjacentHTML('beforeend', found);
+      html = await settle(52, text, signal);
+    }
+    if (signal.aborted) return;
+    if (html === 'invalid') throw new Error('Text index does not fit the commit');
+    found = html;
+    if (!shown()) return;
+    $('#contents')?.remove();
+    results.insertAdjacentHTML('beforeend', html);
+    if (!results.querySelector('.chosen')) results.querySelector('a')?.classList.add('chosen');
+  } catch (error) {
+    if (signal.aborted) return;
+    // The same words are searched for again when they are typed again.
+    sought = found = null;
+    const note = $('#contents');
+    if (note) {
+      note.textContent = 'Could not search file contents. Type again to retry.';
+      note.role = 'alert';
+      note.ariaBusy = null;
+    }
+    console.error(error);
+  }
 }
 // A name in the search box: list its definition candidates above the other matches.
 async function named(name, turn) {

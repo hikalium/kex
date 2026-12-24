@@ -5,6 +5,7 @@ mod lines;
 mod mail;
 mod render;
 mod source;
+mod text;
 use source::{Location, Tree};
 use std::cell::RefCell;
 
@@ -19,6 +20,8 @@ struct Explorer {
     lookup: Option<Search>,
     /// The definition index, as far as it has been fetched.
     defs: defs::Index,
+    /// The text index, as far as it has been fetched.
+    text: text::Index,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -44,6 +47,7 @@ impl Explorer {
             line_indexes: vec![Default::default(), Default::default()],
             lookup: None,
             defs: Default::default(),
+            text: Default::default(),
             document: None,
             buffer: Vec::new(),
             trees: vec![
@@ -324,6 +328,13 @@ impl Explorer {
                     .is_some_and(|(role, at)| self.defs.take(role, at, bytes));
                 return String::from(if taken { "ok" } else { "" });
             }
+            if let Some(token) = input.strip_prefix("text ") {
+                return String::from(if self.text.deliver(token, bytes) {
+                    "ok"
+                } else {
+                    ""
+                });
+            }
             // The token starts with the commit whose index the object is of.
             let taken = input.split_once(' ').is_some_and(|(sha, token)| {
                 let index = self.at(sha).and_then(|at| self.trees[at].catalog.as_mut());
@@ -507,6 +518,48 @@ impl Explorer {
                 }
                 None => "unavailable".into(),
             },
+            // The lines of the commit that contain the text in the input:
+            // `want` and the bytes to fetch, the lines, or `unavailable`
+            // without a text index. A row that starts with `=` asks for
+            // bytes that are stored as they are.
+            // 53 asks for the contents of the text index ahead of a search,
+            // and answers `ready` once they are there.
+            52 | 53 => match tree
+                .catalog
+                .as_ref()
+                .and_then(|i| Some((i, text_places(i)?)))
+            {
+                Some((index, places)) => {
+                    let step = match action {
+                        52 => self.text.step(loc.sha, places, &input),
+                        _ => self.text.prepare(loc.sha, places),
+                    };
+                    match step {
+                        text::Step::Need(pieces) => pieces.iter().fold("want".into(), |want, p| {
+                            let (mark, at) = match p.0 {
+                                text::Piece::Object(at) => ("", at),
+                                text::Piece::Raw(span) => {
+                                    let (offset, packed) = (span.offset, span.len);
+                                    let size = 0;
+                                    (
+                                        "=",
+                                        kex_format::site::Location {
+                                            offset,
+                                            packed,
+                                            size,
+                                        },
+                                    )
+                                }
+                            };
+                            format!("{want}\n{mark}{}\ttext {}", index.pieces(at), p.1)
+                        }),
+                        text::Step::Ready if action == 52 => self.text.results(tree),
+                        text::Step::Ready => "ready".into(),
+                        text::Step::Invalid => "invalid".into(),
+                    }
+                }
+                None => "unavailable".into(),
+            },
             51 => self
                 .defs
                 .found
@@ -547,6 +600,13 @@ fn want(index: &Catalog, wants: &[String]) -> String {
     wants.iter().fold("want".into(), |out, wanted| {
         let (pieces, token) = wanted.split_once('\t').unwrap();
         format!("{out}\n{pieces}\t{} {token}", index.sha)
+    })
+}
+fn text_places(index: &Catalog) -> Option<text::Places> {
+    Some(text::Places {
+        base: index.object("text")?,
+        files: index.object("text.d.files"),
+        delta: index.object("text.d"),
     })
 }
 fn places(index: &Catalog) -> Option<defs::Places> {

@@ -11,7 +11,7 @@ pub(crate) fn escape(s: &str) -> String {
 pub(crate) fn icon(id: &str) -> String {
     format!("<svg aria-hidden='true'><use href='#{id}'/></svg>")
 }
-fn file_icon(path: &str) -> String {
+pub(crate) fn file_icon(path: &str) -> String {
     let ext = match path.rsplit('.').next() {
         Some("c") => "C",
         Some("h") => "H",

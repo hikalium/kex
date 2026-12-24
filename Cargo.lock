@@ -49,6 +49,7 @@ dependencies = [
  "kex-format",
  "kex-history",
  "kex-lines",
+ "kex-text",
 ]
 
 [[package]]

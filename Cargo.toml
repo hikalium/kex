@@ -22,3 +22,4 @@ panic = "abort"
 kex-format = { path = "crates/kex-format" }
 kex-history = { path = "crates/kex-history" }
 kex-lines = { path = "crates/kex-lines" }
+kex-text = { path = "crates/kex-text" }
