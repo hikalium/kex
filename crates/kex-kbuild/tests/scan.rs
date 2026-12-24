@@ -388,3 +388,49 @@ fn pattern_rules_name_sources_with_other_names() {
     assert_eq!(conds(&index, "hyp/smp.c"), ["CONFIG_SMP"]);
     assert_eq!(conds(&index, "shared.c"), ["1"]);
 }
+
+/// Linux v7.4-rc4 walks a directory with a recursive function. An earlier
+/// version of the evaluator read `$1*` as `*` and walked the whole tree.
+#[test]
+fn recursive_functions_and_one_letter_variables() {
+    let tree = tree(&[
+        ("Kbuild", "obj-y += d/\n"),
+        (
+            "d/Makefile",
+            "HERE := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))\n\
+             rwildcard = $(foreach d,$(wildcard $1*),$(call rwildcard,$d/,$(2)) $(filter $(subst *,%,$(2)),$d))\n\
+             sources := $(call rwildcard,$(HERE)/,*.c)\n\
+             obj-$(CONFIG_A) += $(patsubst $(HERE)/%.c,%.o,$(sources))\n",
+        ),
+        ("d/top.c", ""),
+        ("d/sub/deep/leaf.c", ""),
+        ("d/sub/header.h", ""),
+        ("elsewhere/other.c", ""),
+    ]);
+    let index = scan(&tree, &Arch::ALL);
+    assert_eq!(conds(&index, "d/top.c"), ["CONFIG_A"]);
+    assert_eq!(conds(&index, "d/sub/deep/leaf.c"), ["CONFIG_A"]);
+    assert!(index.rules("elsewhere/other.c").is_empty());
+    assert!(index.incomplete().is_empty());
+}
+
+/// A Makefile the evaluator cannot finish is reported, not waited for.
+#[test]
+fn runaway_makefiles_stop_and_are_reported() {
+    let tree = tree(&[
+        ("Kbuild", "obj-y += loop/ fine/\n"),
+        (
+            "loop/Makefile",
+            "grow = $(call grow,$1) $(call grow,$1) $(call grow,$1)\n\
+             obj-y += $(call grow,x) early.o\n",
+        ),
+        ("loop/early.c", ""),
+        ("fine/Makefile", "obj-y += ok.o\n"),
+        ("fine/ok.c", ""),
+    ]);
+    let started = std::time::Instant::now();
+    let index = scan(&tree, &[Arch::X86_64]);
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(index.incomplete(), ["loop"]);
+    assert_eq!(conds(&index, "fine/ok.c"), ["x86_64: 1"]);
+}

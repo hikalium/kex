@@ -99,6 +99,7 @@ pub struct Rule {
 pub struct Index {
     rules: BTreeMap<String, Vec<Rule>>,
     arches: Vec<Arch>,
+    incomplete: Vec<String>,
 }
 
 impl Index {
@@ -115,6 +116,13 @@ impl Index {
 
     pub fn arches(&self) -> &[Arch] {
         &self.arches
+    }
+
+    /// Directories whose Makefiles needed more work than the evaluator
+    /// allows. Their files and subdirectories may lack rules. Empty for
+    /// every kernel release checked so far.
+    pub fn incomplete(&self) -> &[String] {
+        &self.incomplete
     }
 
     /// Whether a configuration compiles the file. `None` means a rule
@@ -156,8 +164,9 @@ pub fn scan(tree: &Tree, arches: &[Arch]) -> Index {
     type Key = (Cond, String, u32);
     let mut per_path: BTreeMap<String, BTreeMap<Arch, Vec<Key>>> = BTreeMap::new();
     let types = kconfig::symbol_types(tree);
+    let mut incomplete = Vec::new();
     for &arch in arches {
-        for found in scan_arch(tree, &types, arch) {
+        for found in scan_arch(tree, &types, arch, &mut incomplete) {
             per_path
                 .entry(found.path)
                 .or_default()
@@ -191,9 +200,12 @@ pub fn scan(tree: &Tree, arches: &[Arch]) -> Index {
         }
         rules.insert(path, out);
     }
+    incomplete.sort();
+    incomplete.dedup();
     Index {
         rules,
         arches: arches.to_vec(),
+        incomplete,
     }
 }
 
@@ -210,9 +222,15 @@ struct Found {
 struct Local {
     files: Vec<Found>,
     subdirs: Vec<(String, Cond)>,
+    gave_up: bool,
 }
 
-fn scan_arch(tree: &Tree, types: &HashMap<String, Kind>, arch: Arch) -> Vec<Found> {
+fn scan_arch(
+    tree: &Tree,
+    types: &HashMap<String, Kind>,
+    arch: Arch,
+    incomplete: &mut Vec<String>,
+) -> Vec<Found> {
     let literal = |text: &str| {
         vec![Word {
             text: text.to_string(),
@@ -281,6 +299,9 @@ fn scan_arch(tree: &Tree, types: &HashMap<String, Kind>, arch: Arch) -> Vec<Foun
         for word in eval.build_dirs() {
             roots.push((normalize(&word.text), word.cond));
         }
+        if eval.gave_up() {
+            incomplete.push(format!("arch/{}", arch.src_dir()));
+        }
     }
     globals.extend(inherited);
 
@@ -301,6 +322,9 @@ fn scan_arch(tree: &Tree, types: &HashMap<String, Kind>, arch: Arch) -> Vec<Foun
             .entry(dir.clone())
             .or_insert_with(|| Rc::new(eval_dir(tree, types, &globals, &dir)))
             .clone();
+        if local.gave_up {
+            incomplete.push(dir.clone());
+        }
         for (sub, c) in &local.subdirs {
             let c = cond.clone().and(c.clone());
             if c != Cond::False {
@@ -435,6 +459,7 @@ fn eval_dir(
         }
     }
     local.subdirs = subdirs;
+    local.gave_up = eval.gave_up();
     local
 }
 
