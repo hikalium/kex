@@ -49,7 +49,6 @@ dependencies = [
  "kex-format",
  "kex-history",
  "kex-lines",
- "miniz_oxide",
 ]
 
 [[package]]
