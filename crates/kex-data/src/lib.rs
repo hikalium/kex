@@ -6,6 +6,8 @@
 //! them. [`Writer`] produces the files that the readers consume.
 //! `docs/format.md` describes the layout.
 
+pub mod history;
+
 use kex_format::checked;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;

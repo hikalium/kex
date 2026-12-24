@@ -7,6 +7,7 @@ use kex_format::address;
 use kex_format::checked;
 use std::io::{self, Write};
 
+mod history;
 mod http;
 
 pub const USAGE: &str = "\
@@ -20,6 +21,12 @@ Commands:
   cat <position> [-C <n>]   print a file, or lines with <n> lines of context
   stat <position>           describe a file
   verify [<rev>]            read every file and check it against its listing
+  log <rev>:<path>          list the commits that changed a file, with mails
+  commit [<rev>] <commit>   describe a commit and what it relates to
+  mail [<rev>] <mail>       find the commits that link to a mail
+
+<mail> is a Message-ID or a lore.kernel.org URL. Without <rev>, commit and
+mail search every release that has a history index.
 
 <rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
@@ -373,7 +380,17 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
     }
     let known = matches!(
         words[..],
-        ["revs"] | ["ls", _] | ["cat", _] | ["stat", _] | ["verify"] | ["verify", _]
+        ["revs"]
+            | ["ls", _]
+            | ["cat", _]
+            | ["stat", _]
+            | ["verify"]
+            | ["verify", _]
+            | ["log", _]
+            | ["commit", _]
+            | ["commit", _, _]
+            | ["mail", _]
+            | ["mail", _, _]
     );
     if !known {
         return usage(format!(
@@ -393,6 +410,9 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
         ["stat", arg] => stat(out, &o, site, arg),
         ["verify"] => verify(out, &o, site, None),
         ["verify", rev] => verify(out, &o, site, Some(rev)),
+        ["log", arg] => history::log(out, &o, site, store.as_ref(), arg),
+        ["commit", ref rest @ ..] => history::commit(out, &o, site, store.as_ref(), rest),
+        ["mail", ref rest @ ..] => history::mail(out, &o, site, store.as_ref(), rest),
         _ => unreachable!("checked above"),
     }
 }

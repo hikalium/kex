@@ -1,0 +1,6 @@
+[package]
+name = "kex-history"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Pure readers and writers for the kex index of commits, mail links and commit relations"

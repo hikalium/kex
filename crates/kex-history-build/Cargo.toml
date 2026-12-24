@@ -1,0 +1,13 @@
+[package]
+name = "kex-history-build"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Builds the kex history index from a Git repository"
+
+[dependencies]
+kex-history = { path = "../kex-history" }
+miniz_oxide = "0.9"
+
+[dev-dependencies]
+kex-data = { path = "../kex-data" }

@@ -64,6 +64,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-history",
  "ureq",
 ]
 
@@ -72,12 +73,26 @@ name = "kex-data"
 version = "0.1.0"
 dependencies = [
  "kex-format",
+ "kex-history",
  "miniz_oxide",
 ]
 
 [[package]]
 name = "kex-format"
 version = "0.1.0"
+
+[[package]]
+name = "kex-history"
+version = "0.1.0"
+
+[[package]]
+name = "kex-history-build"
+version = "0.1.0"
+dependencies = [
+ "kex-data",
+ "kex-history",
+ "miniz_oxide",
+]
 
 [[package]]
 name = "kex-ingest"

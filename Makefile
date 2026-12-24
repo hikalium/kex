@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := build
-.PHONY: build serve check bundle pages perf
+.PHONY: build serve check bundle pages perf history
 
 bundle:
 	cargo run --release --locked --bin bundle
@@ -35,3 +35,11 @@ check: pages
 # Requirements 3 and 4: 100 runs per condition; writes target/perf/report.{json,md}.
 perf: pages
 	node tests/perf/run.mjs $(PERF_FLAGS)
+
+# Commits and trees only (about 1.8 GB); see docs/history-index.md.
+target/linux-history.git:
+	git init --bare -q $@
+	git --git-dir $@ fetch --filter=blob:none --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
+
+history: target/linux-history.git
+	cargo run --release --locked -p kex-history-build -- --repo target/linux-history.git --rev v6.12 --out target/site/data/v6.12
