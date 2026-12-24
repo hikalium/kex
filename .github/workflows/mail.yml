@@ -5,8 +5,6 @@ name: Measure the mail index
 # docs/mail-index.md. Nothing is published; the result is in the job summary.
 
 on:
-  push:
-    branches: [claude/project-thread-r3el8j]
   workflow_dispatch:
     inputs:
       list:
@@ -33,7 +31,7 @@ jobs:
     timeout-minutes: 240
     env:
       LIST: ${{ inputs.list || 'lkml' }}
-      FIRST: ${{ github.event_name == 'push' && '0' || inputs.first_epoch }}
+      FIRST: ${{ inputs.first_epoch }}
       ARCHIVE: https://lore.kernel.org
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
