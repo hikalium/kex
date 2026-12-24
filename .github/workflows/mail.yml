@@ -1,17 +1,24 @@
 name: Measure the mail index
 
-# Clones the public-inbox archive of one list from lore.kernel.org, epoch by
-# epoch, builds the kex mail index from it and reports sizes and times. See
-# docs/mail-index.md. Nothing is published; the result is in the job summary.
+# Clones the public-inbox archives of some lists from lore.kernel.org, epoch
+# by epoch, builds the kex mail index from them and reports sizes and times.
+# It can also count how many of the mails that Linux commits link to the
+# lists hold. See docs/mail-index.md. Nothing is published; the result is in
+# the job summary.
 
 on:
+  push:
+    branches: [claude/project-thread-r3el8j]
   workflow_dispatch:
     inputs:
-      list:
-        description: The list's name on lore.kernel.org
+      lists:
+        description: The lists' names on lore.kernel.org, separated by spaces
         default: lkml
       first_epoch:
-        description: The first epoch to read; empty for only the newest
+        description: The first epoch of each list to read; empty for only the newest
+        default: ''
+      links:
+        description: Count the mails that the commits in this range link to, such as v5.4..v6.12; empty to skip
         default: ''
 
 permissions:
@@ -30,8 +37,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      LIST: ${{ inputs.list || 'lkml' }}
-      FIRST: ${{ inputs.first_epoch }}
+      LISTS: ${{ inputs.lists || 'lkml' }}
+      FIRST: ${{ github.event_name == 'push' && '0' || inputs.first_epoch }}
+      LINKS: ${{ github.event_name == 'push' && 'v5.4..v6.12' || inputs.links }}
       ARCHIVE: https://lore.kernel.org
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,38 +50,65 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup override set stable
           cargo build --release --locked -p kex-mail-build
-      - name: Find the epochs
-        run: |
-          [[ "$LIST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad list name"; exit 2; }
-          [[ "$FIRST" =~ ^[0-9]*$ ]] || { echo "bad epoch"; exit 2; }
-          last=-1
-          while git ls-remote --exit-code "$ARCHIVE/$LIST/$((last + 1))" HEAD > /dev/null 2>&1; do
-            last=$((last + 1))
-          done
-          [ "$last" -ge 0 ] || { echo "$ARCHIVE/$LIST has no epoch 0"; exit 1; }
-          echo "LAST=$last" >> "$GITHUB_ENV"
-          echo "FIRST=${FIRST:-$last}" >> "$GITHUB_ENV"
-          echo "epochs 0 to $last"
       - name: Clone and read each epoch
         run: |
+          [[ "$FIRST" =~ ^[0-9]*$ ]] || { echo "bad epoch"; exit 2; }
           mkdir -p "$RUNNER_TEMP/state"
-          echo '| epoch | clone | repository | result |' > "$RUNNER_TEMP/epochs"
-          echo '|---|---|---|---|' >> "$RUNNER_TEMP/epochs"
-          for epoch in $(seq "$FIRST" "$LAST"); do
-            repo="$RUNNER_TEMP/$epoch.git"
-            start=$SECONDS
-            git clone --quiet --mirror "$ARCHIVE/$LIST/$epoch" "$repo"
-            clone=$((SECONDS - start))
-            size=$(du -sm "$repo" | cut -f1)
-            result=$(target/release/kex-mail-build extract --repo "$repo" --list "$LIST" --epoch "$epoch" --state "$RUNNER_TEMP/state")
-            rm -rf "$repo"
-            echo "| $epoch | $clone s | $size MB | $result |" | tee -a "$RUNNER_TEMP/epochs"
+          echo '| list | epoch | clone | repository | result |' > "$RUNNER_TEMP/epochs"
+          echo '|---|---|---|---|---|' >> "$RUNNER_TEMP/epochs"
+          for list in $LISTS; do
+            [[ "$list" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "bad list name"; exit 2; }
+            last=-1
+            while git ls-remote --exit-code "$ARCHIVE/$list/$((last + 1))" HEAD > /dev/null 2>&1; do
+              last=$((last + 1))
+            done
+            [ "$last" -ge 0 ] || { echo "$ARCHIVE/$list has no epoch 0"; exit 1; }
+            for epoch in $(seq "${FIRST:-$last}" "$last"); do
+              repo="$RUNNER_TEMP/$list.$epoch.git"
+              start=$SECONDS
+              git clone --quiet --mirror "$ARCHIVE/$list/$epoch" "$repo"
+              clone=$((SECONDS - start))
+              size=$(du -sm "$repo" | cut -f1)
+              result=$(target/release/kex-mail-build extract --repo "$repo" --list "$list" --epoch "$epoch" --state "$RUNNER_TEMP/state")
+              rm -rf "$repo"
+              echo "| $list | $epoch | $clone s | $size MB | $result |" | tee -a "$RUNNER_TEMP/epochs"
+            done
           done
           ls -l "$RUNNER_TEMP/state"
+      - name: Count the mails that commits link to
+        if: env.LINKS != ''
+        run: |
+          [[ "$LINKS" =~ ^v[0-9.]+\.\.v[0-9.]+$ ]] || { echo "bad range"; exit 2; }
+          linux="$RUNNER_TEMP/linux.git"
+          git init --quiet --bare "$linux"
+          git --git-dir "$linux" fetch --quiet --filter=blob:none --no-tags \
+            https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git \
+            "refs/tags/${LINKS%%..*}:refs/tags/${LINKS%%..*}" "refs/tags/${LINKS##*..}:refs/tags/${LINKS##*..}"
+          # One line per link: the list the URL names (empty when it names none), a tab, the Message-ID.
+          git --git-dir "$linux" log --no-merges --format=%B "$LINKS" \
+            | grep -aiE '^(Link|Closes): *https?://' \
+            | sed -nE 's#^[A-Za-z]+: *https?://(lore\.kernel\.org/([^/ ]+)|lkml\.kernel\.org/(r)|(patch\.)?msgid\.link)/([^/ ?\#]+).*#\2\t\5#p' \
+            | sed -e 's/%40/@/g' -e 's/%2[Ff]/\//g' | grep -a '@' > "$RUNNER_TEMP/links" || true
+          cut -f2 "$RUNNER_TEMP/links" | sort -u > "$RUNNER_TEMP/ids"
+          target/release/kex-mail-build covers --state "$RUNNER_TEMP/state" \
+            --ids "$RUNNER_TEMP/ids" --missing "$RUNNER_TEMP/rest" | tee "$RUNNER_TEMP/covers"
+          # Which list the URLs of the mails that are not held name.
+          awk -F'\t' 'NR == FNR { rest[$1] = 1; next } ($2 in rest) && !seen[$2]++ { n[$1 == "" ? "(none)" : $1]++ }
+            END { for (list in n) print n[list], list }' "$RUNNER_TEMP/rest" "$RUNNER_TEMP/links" \
+            | sort -rn | head -40 | tee "$RUNNER_TEMP/hints"
+          {
+            echo "### Mails that the commits of $LINKS link to"
+            echo '```'
+            cat "$RUNNER_TEMP/covers"
+            echo
+            echo 'Not held, by the list their URL names:'
+            cat "$RUNNER_TEMP/hints"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Build the index for several ranges
         run: |
           {
-            echo "### $LIST, epochs $FIRST to $LAST"
+            echo "### $LISTS"
             cat "$RUNNER_TEMP/epochs"
             echo
             echo "State files: $(du -sm "$RUNNER_TEMP/state" | cut -f1) MB"

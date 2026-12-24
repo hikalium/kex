@@ -285,6 +285,30 @@ fn indexes_epochs_and_follows_them_as_they_grow() {
         .collect();
     assert_eq!(ids, [(1, "v1-0@x"), (2, "v2-0@x")]);
 
+    // Which of some Message-IDs the lists hold, and which list holds them.
+    std::fs::write(
+        work.0.join("ids"),
+        "v1-0@x\nold@x\nnobody@x\nspam@x\nv1-0@x\n",
+    )
+    .unwrap();
+    let said = work.ok(&[
+        "covers",
+        "--state",
+        "state",
+        "--ids",
+        "ids",
+        "--missing",
+        "rest",
+    ]);
+    assert_eq!(
+        said,
+        "Message-IDs: 4\nheld: 3\nheld by linux-mm: 2\nheld by lkml: 2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.0.join("rest")).unwrap(),
+        "nobody@x\n"
+    );
+
     // --since leaves out the old mail and nothing else.
     let said = work.ok(&[
         "index",
