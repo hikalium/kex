@@ -3,3 +3,4 @@
 # architecture (or *), path (a trailing * matches any suffix), reason.
 missed	x86_64	arch/x86/tools/relocs*	host program (hostprogs), not kernel code
 missed	*	init/version-timestamp.c	compiled by scripts/link-vmlinux.sh, not listed in a Makefile
+extra	riscv64	arch/riscv/boot/loader.S	listed in targets, but only built by "make loader"

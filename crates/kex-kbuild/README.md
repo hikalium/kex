@@ -57,6 +57,7 @@ GNU make を実行する代わりに、Makefile の全分岐を同時に評価�
 - `hostprogs` と `userprogs`（ビルドする機械やユーザー空間で動くプログラム）
 - `scripts/link-vmlinux.sh` がコンパイルする `init/version-timestamp.c`
 - ビルド中に生成されるソース（ツリーにないため）
+- `targets` に載るオブジェクトが既定のビルドで作られるかどうか。`make loader` のように、明示したときだけ作られるものも条件 `1` になります（v6.12 の 3 アーキテクチャの照合では `arch/riscv/boot/loader.S` の 1 件）
 - `CONFIG_` 以外のコマンドライン変数（`LLVM=1`、`W=1` など）。未設定として評価します
 
 ## 正当性の検証
