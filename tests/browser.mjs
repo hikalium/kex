@@ -342,6 +342,40 @@ test('a name in the code or the search box leads to its definitions from the ind
   await p.waitForSelector('[data-path="include/linux/numa.h"][data-range=L13] .selected');
 });
 
+test('a click on a name counts its references, and the list leads to each line', async t => {
+  const p = await launch(t, 1440);
+  const [x, y] = await p.locator('.line:has(.num[href$=":L6780"]) code').evaluate(code => {
+    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const at = node.data.indexOf('sched_rt_mutex');
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, at + 5);
+      const box = range.getBoundingClientRect();
+      return [box.x + box.width / 2, box.y + box.height / 2];
+    }
+  });
+  // The count needs no file; the lines are read when they are asked for.
+  await p.mouse.click(x, y);
+  await p.waitForSelector('#uses summary:has-text("References to sched_rt_mutex 5")');
+  assert.equal(await p.textContent('#uses .status'), 'In 2 files, in path order.');
+  assert.equal(await p.locator('#uses .ref').count(), 0);
+  await p.click('#more-uses');
+  await p.waitForSelector('#uses .ref');
+  const places = await p.locator('#uses .ref small').allTextContents();
+  assert.deepEqual(places, ['include/linux/sched.h:961', 'kernel/sched/core.c:6780', 'kernel/sched/core.c:7059', 'kernel/sched/core.c:7065', 'kernel/sched/core.c:7072']);
+  assert.equal(await p.textContent('#uses .ref code'), 'unsigned sched_rt_mutex:1;');
+  assert.equal(await p.locator('#more-uses').count(), 0);
+  // The list stays while the reader walks it, and marks the line that is shown.
+  await p.click('#uses .ref[href$="core.c:L7065"]');
+  await p.waitForSelector('[data-range=L7065] .selected');
+  assert.equal(await p.textContent('#uses .ref[aria-current=true] small'), 'kernel/sched/core.c:7065');
+  await p.click('#uses .ref[href$="sched.h:L961"]');
+  await p.waitForSelector('[data-path="include/linux/sched.h"][data-range=L961] .selected');
+  assert.equal(await p.locator('#uses .ref').count(), 5);
+});
+
 test('every commit of the release list opens from the version menu and by its permalink', async t => {
   const browser = await chromium.launch({executablePath});
   const errors = [];

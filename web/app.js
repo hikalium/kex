@@ -331,9 +331,13 @@ async function draw() {
   // The file tree stays as it is while the version, named by the commit in the hash, is the same.
   const tree = $('nav') && hash && hash.split('/')[2] === $('#source')?.dataset.hash.split('/')[2];
   const kept = slice === 'ready' && shown(hash);
+  // A reader who walks the list of references keeps the place in it.
+  const walked = $('#uses') ? $('.context').scrollTop : 0;
   showWorkspace(run(kept ? 9 : tree ? 10 : 0, hash), !!kept);
   $('.context').insertAdjacentHTML("afterbegin", run(51));
   $('.context').insertAdjacentHTML("afterbegin", run(15));
+  references();
+  if ($('#uses')) $('.context').scrollTop = walked;
   const {version, path, range, hash: canonical} = $('#source').dataset;
   const commit = canonical.split('/')[2];
   series.set(commit, version);
@@ -448,6 +452,34 @@ function definitions(name, signal) {
 // A click on a name opens its definition, or lists the candidates near the pointer when
 // none of them is the obvious one.
 let defining;
+// The Context section for the name whose references were asked for last,
+// below the note and the definition candidates.
+function references() {
+  $('#uses')?.remove();
+  const html = run(56);
+  const above = $('#candidates') || $('#limited');
+  if (above) above.insertAdjacentHTML('afterend', html);
+  else $('.context').insertAdjacentHTML('afterbegin', html);
+}
+// Counts the lines that mention `name`; with `more`, reads the next files
+// that mention it and lists their lines.
+let referring;
+async function refer(name, more) {
+  referring?.abort();
+  const {signal} = referring = new AbortController();
+  try {
+    if (more) run(55);
+    const answer = await settle(54, name, signal);
+    if (signal.aborted) return;
+    if (answer === 'invalid') throw new Error('Index of uses does not fit the commit');
+    if (answer === 'ready') references();
+  } catch (error) {
+    if (signal.aborted) return;
+    references();
+    notify('Could not load the references');
+    console.error(error);
+  }
+}
 async function define(name, x, y) {
   defining?.abort();
   defining = new AbortController();
@@ -641,12 +673,20 @@ main.onchange = e => {
 };
 document.addEventListener('click', async e => {
   if (e.target.dataset?.switch) return switchTo(e.target.dataset.switch);
+  if (e.target.id === 'more-uses') {
+    e.target.disabled = true;
+    e.target.textContent = 'Reading files…';
+    return refer($('#uses').dataset.name, true);
+  }
   const target = e.target.closest('a,button');
   if (!e.target.closest('#search,#saved,#bookmarks,#choices') || target?.matches('.popup a')) dismiss();
   if (!target) {
     const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
     const word = plain && wordAt(e.clientX, e.clientY);
-    if (word) define(word.name, e.clientX, e.clientY);
+    if (word) {
+      define(word.name, e.clientX, e.clientY);
+      refer(word.name);
+    }
     return;
   }
   if (target.matches('a.num') && e.shiftKey) {

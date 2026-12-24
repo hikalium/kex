@@ -6,6 +6,7 @@ mod mail;
 mod render;
 mod source;
 mod text;
+mod uses;
 use source::{Location, Tree};
 use std::cell::RefCell;
 
@@ -22,6 +23,8 @@ struct Explorer {
     defs: defs::Index,
     /// The text index, as far as it has been fetched.
     text: text::Index,
+    /// The index of uses, as far as it has been fetched.
+    uses: uses::Index,
     document: Option<Document>,
     buffer: Vec<u8>,
     input: String,
@@ -48,6 +51,7 @@ impl Explorer {
             lookup: None,
             defs: Default::default(),
             text: Default::default(),
+            uses: Default::default(),
             document: None,
             buffer: Vec::new(),
             trees: vec![
@@ -363,6 +367,13 @@ impl Explorer {
                     .is_some_and(|(role, at)| self.defs.take(role, at, bytes));
                 return String::from(if taken { "ok" } else { "" });
             }
+            if let Some(token) = input.strip_prefix("uses ") {
+                return String::from(if self.uses.deliver(token, bytes) {
+                    "ok"
+                } else {
+                    ""
+                });
+            }
             if let Some(token) = input.strip_prefix("text ") {
                 return String::from(if self.text.deliver(token, bytes) {
                     "ok"
@@ -536,6 +547,52 @@ impl Explorer {
                 _ => "ready".into(),
             },
             14 => self.versions(loc),
+            // The lines of the commit that mention the name in the input:
+            // `want` and the objects to fetch, `ready` when the Context
+            // section (56) can be drawn, or `unavailable` without an index
+            // of uses. 55 asks for another page of the same name.
+            54 | 55 => match tree
+                .catalog
+                .as_ref()
+                .and_then(|i| Some((i, uses_places(i)?)))
+            {
+                Some((index, places)) => {
+                    if action == 55 {
+                        self.uses.more();
+                        return "ready".into();
+                    }
+                    let locate = |path: &str| match index.missing(path) {
+                        None => uses::Located::Missing,
+                        Some(wants) if !wants.is_empty() => uses::Located::Listing,
+                        Some(_) => match index.file(path) {
+                            Some(entry) => uses::Located::File(entry.at),
+                            None => uses::Located::Missing,
+                        },
+                    };
+                    match self.uses.step(loc.sha, places, input.trim(), locate) {
+                        uses::Step::Need { objects, listings } => {
+                            let mut rows: Vec<String> = Vec::new();
+                            for path in listings {
+                                for wanted in index.missing(&path).unwrap_or_default() {
+                                    let (pieces, token) = wanted.split_once('\t').unwrap();
+                                    let row = format!("{pieces}\t{} {token}", index.sha);
+                                    if !rows.contains(&row) {
+                                        rows.push(row);
+                                    }
+                                }
+                            }
+                            for (at, token) in objects {
+                                rows.push(format!("{}\tuses {token}", index.pieces(at)));
+                            }
+                            format!("want\n{}", rows.join("\n"))
+                        }
+                        uses::Step::Ready => "ready".into(),
+                        uses::Step::Invalid => "invalid".into(),
+                    }
+                }
+                None => "unavailable".into(),
+            },
+            56 => self.uses.section(loc),
             15 => self.lacking(at),
             1 => render::search(tree, input.trim(), doc),
             // The definitions of the name in the input: `want` and the index
@@ -638,6 +695,15 @@ fn want(index: &Catalog, wants: &[String]) -> String {
     wants.iter().fold("want".into(), |out, wanted| {
         let (pieces, token) = wanted.split_once('\t').unwrap();
         format!("{out}\n{pieces}\t{} {token}", index.sha)
+    })
+}
+fn uses_places(index: &Catalog) -> Option<uses::Places> {
+    Some(uses::Places {
+        base: (index.object("uses")?, index.object("uses.paths")?),
+        files: index.object("uses.d.files"),
+        delta: index
+            .object("uses.d")
+            .and_then(|table| Some((table, index.object("uses.d.paths")?))),
     })
 }
 fn text_places(index: &Catalog) -> Option<text::Places> {

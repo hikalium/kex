@@ -50,6 +50,7 @@ dependencies = [
  "kex-history",
  "kex-lines",
  "kex-text",
+ "kex-uses",
 ]
 
 [[package]]
