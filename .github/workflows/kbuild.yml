@@ -1,0 +1,84 @@
+name: Verify Kbuild conditions
+
+# Compares the conditions kex-kbuild derives from the Makefiles with what
+# Kbuild really compiles. Pull requests use the recorded defconfig builds in
+# crates/kex-kbuild/verify/v6.12; the weekly run builds the kernel again.
+
+on:
+  pull_request:
+    paths: ["crates/kex-kbuild/**", ".github/workflows/kbuild.yml"]
+  push:
+    branches: [main]
+    paths: ["crates/kex-kbuild/**", ".github/workflows/kbuild.yml"]
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LINUX_REV: adc218676eef25575469234709c2d87185ca223a # v6.12
+
+jobs:
+  recorded:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+      - name: Test
+        run: cargo test --locked -p kex-kbuild
+      - name: Fetch Linux v6.12
+        run: |
+          git init --bare -q target/linux.git
+          git --git-dir target/linux.git fetch --depth=1 --no-tags https://github.com/torvalds/linux.git "$LINUX_REV"
+      - name: Compare with the recorded builds
+        shell: bash
+        run: |
+          cargo build --locked --release -p kex-kbuild
+          crates/kex-kbuild/verify/check.sh target/linux.git | tee -a "$GITHUB_STEP_SUMMARY"
+
+  rebuild:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, arm64, riscv64, ppc64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust and the kernel toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm make flex bison bc libelf-dev libssl-dev
+      - name: Fetch Linux v6.12
+        run: |
+          git init -q target/linux
+          git -C target/linux fetch --depth=1 --no-tags https://github.com/torvalds/linux.git "$LINUX_REV"
+          git -C target/linux checkout -q FETCH_HEAD
+      - name: Build the defconfig
+        run: crates/kex-kbuild/verify/build.sh target/linux "$ARCH" target/kbuild
+        env:
+          ARCH: ${{ matrix.arch }}
+      - name: Compare with the build
+        shell: bash
+        run: |
+          cargo build --locked --release -p kex-kbuild
+          target/release/kex-kbuild check --tree target/linux --arch "$ARCH" \
+            --config "target/kbuild/$ARCH.config" --built "target/kbuild/$ARCH.built" \
+            --known crates/kex-kbuild/verify/known.tsv \
+            --min-recall 0.99 --min-precision 0.99 | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          ARCH: ${{ matrix.arch }}

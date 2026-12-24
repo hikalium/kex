@@ -1,0 +1,5 @@
+# Differences between the index and a defconfig build that were looked at
+# and explained. Fields are separated by tabs: kind (missed or extra),
+# architecture (or *), path (a trailing * matches any suffix), reason.
+missed	x86_64	arch/x86/tools/relocs*	host program (hostprogs), not kernel code
+missed	*	init/version-timestamp.c	compiled by scripts/link-vmlinux.sh, not listed in a Makefile

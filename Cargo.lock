@@ -87,6 +87,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kex-kbuild"
+version = "0.1.0"
+
+[[package]]
 name = "kex-scan"
 version = "0.1.0"
 

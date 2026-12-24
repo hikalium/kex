@@ -1,0 +1,261 @@
+//! The set of paths in one kernel tree and the text of its Makefiles.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+type Reader = Box<dyn Fn(&str) -> Option<String>>;
+
+/// A kernel source tree: every path, plus file contents read on demand.
+pub struct Tree {
+    paths: BTreeSet<String>,
+    dirs: HashSet<String>,
+    reader: Reader,
+    cache: RefCell<HashMap<String, Option<Rc<str>>>>,
+}
+
+impl Tree {
+    /// `paths` are relative to the root of the tree and use `/`. `reader`
+    /// returns the text of a path, and is only called for Makefiles, Kbuild
+    /// files and Kconfig files.
+    pub fn new(
+        paths: impl IntoIterator<Item = String>,
+        reader: impl Fn(&str) -> Option<String> + 'static,
+    ) -> Tree {
+        let paths: BTreeSet<String> = paths.into_iter().collect();
+        let mut dirs = HashSet::new();
+        for path in &paths {
+            let mut dir = path.as_str();
+            while let Some((parent, _)) = dir.rsplit_once('/') {
+                if !dirs.insert(parent.to_string()) {
+                    break;
+                }
+                dir = parent;
+            }
+        }
+        dirs.insert(String::new());
+        Tree {
+            paths,
+            dirs,
+            reader: Box::new(reader),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Reads a checked-out tree from the file system.
+    pub fn from_dir(root: &Path) -> io::Result<Tree> {
+        let mut paths = Vec::new();
+        let mut pending = vec![String::new()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(root.join(&dir))? {
+                let entry = entry?;
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let path = if dir.is_empty() {
+                    name
+                } else {
+                    format!("{dir}/{name}")
+                };
+                if entry.file_type()?.is_dir() {
+                    if path != ".git" {
+                        pending.push(path);
+                    }
+                } else {
+                    paths.push(path);
+                }
+            }
+        }
+        let root = root.to_path_buf();
+        Ok(Tree::new(paths, move |path| {
+            std::fs::read(root.join(path))
+                .ok()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        }))
+    }
+
+    /// Reads one revision of a Git repository without checking it out.
+    pub fn from_git(git_dir: &Path, rev: &str) -> io::Result<Tree> {
+        let git = || {
+            let mut cmd = Command::new("git");
+            cmd.arg("--no-replace-objects")
+                .arg("--git-dir")
+                .arg(git_dir);
+            cmd
+        };
+        let listing = git()
+            .args(["ls-tree", "-rz", "--name-only", rev])
+            .output()?;
+        if !listing.status.success() {
+            return Err(io::Error::other(
+                String::from_utf8_lossy(&listing.stderr).into_owned(),
+            ));
+        }
+        let paths: Vec<String> = String::from_utf8_lossy(&listing.stdout)
+            .split_terminator('\0')
+            .map(str::to_string)
+            .collect();
+        // Load every Makefile and Kconfig file through one `cat-file` process.
+        let wanted: Vec<String> = paths
+            .iter()
+            .filter(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                ["Makefile", "Kbuild", "Kconfig"]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+            })
+            .cloned()
+            .collect();
+        let mut child = git()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        let requests: String = wanted.iter().map(|p| format!("{rev}:{p}\n")).collect();
+        let writer = std::thread::spawn(move || stdin.write_all(requests.as_bytes()));
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut texts = HashMap::new();
+        for path in &wanted {
+            let mut header = String::new();
+            stdout.read_line(&mut header)?;
+            let mut fields = header.split_whitespace();
+            let (Some(_), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue; // "<name> missing"
+            };
+            let size: usize = size.parse().map_err(io::Error::other)?;
+            let mut data = vec![0; size + 1];
+            stdout.read_exact(&mut data)?;
+            data.pop();
+            if kind == "blob" {
+                texts.insert(path.clone(), String::from_utf8_lossy(&data).into_owned());
+            }
+        }
+        writer
+            .join()
+            .map_err(|_| io::Error::other("git writer"))??;
+        child.wait()?;
+        let git_dir = git_dir.to_path_buf();
+        let rev = rev.to_string();
+        Ok(Tree::new(paths, move |path| {
+            if let Some(text) = texts.get(path) {
+                return Some(text.clone());
+            }
+            let out = Command::new("git")
+                .arg("--no-replace-objects")
+                .arg("--git-dir")
+                .arg(&git_dir)
+                .args(["cat-file", "blob", &format!("{rev}:{path}")])
+                .output()
+                .ok()?;
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+        }))
+    }
+
+    pub fn has(&self, path: &str) -> bool {
+        self.paths.contains(path)
+    }
+
+    pub fn is_dir(&self, dir: &str) -> bool {
+        self.dirs.contains(dir)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.paths.iter().map(String::as_str)
+    }
+
+    pub fn read(&self, path: &str) -> Option<Rc<str>> {
+        if !self.has(path) {
+            return None;
+        }
+        self.cache
+            .borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| (self.reader)(path).map(Rc::from))
+            .clone()
+    }
+
+    /// Files and directories matching a pattern in which `*` and `?` stand
+    /// for characters other than `/`.
+    pub fn glob(&self, pattern: &str) -> Vec<String> {
+        if !pattern.contains(['*', '?']) {
+            let known = self.has(pattern) || self.is_dir(pattern);
+            return known.then(|| pattern.to_string()).into_iter().collect();
+        }
+        let literal = pattern.find(['*', '?']).unwrap();
+        let prefix = &pattern[..pattern[..literal].rfind('/').map_or(0, |i| i + 1)];
+        let mut found: Vec<String> = self
+            .paths
+            .range(prefix.to_string()..)
+            .take_while(|path| path.starts_with(prefix))
+            .filter(|path| glob_match(pattern.as_bytes(), path.as_bytes()))
+            .cloned()
+            .collect();
+        found.extend(
+            self.dirs
+                .iter()
+                .filter(|dir| {
+                    dir.starts_with(prefix) && glob_match(pattern.as_bytes(), dir.as_bytes())
+                })
+                .cloned(),
+        );
+        found.sort();
+        found
+    }
+}
+
+fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len())
+            .take_while(|&i| i == 0 || text[i - 1] != b'/')
+            .any(|i| glob_match(rest, &text[i..])),
+        Some((b'?', rest)) => !text.is_empty() && text[0] != b'/' && glob_match(rest, &text[1..]),
+        Some((c, rest)) => text.first() == Some(c) && glob_match(rest, &text[1..]),
+    }
+}
+
+/// Resolves `.` and `..` and removes repeated slashes.
+pub fn normalize(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    parts.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_within_one_directory_level() {
+        let tree = Tree::new(
+            ["a/x.c", "a/y.c", "a/b/z.c", "a/x.h"].map(String::from),
+            |_| None,
+        );
+        assert_eq!(tree.glob("a/*.c"), ["a/x.c", "a/y.c"]);
+        assert_eq!(tree.glob("a/b"), ["a/b"]);
+        assert_eq!(tree.glob("a/?"), ["a/b"]);
+        assert!(tree.glob("a/missing").is_empty());
+        assert!(tree.is_dir("a/b") && tree.is_dir(""));
+    }
+
+    #[test]
+    fn normalizes_relative_paths() {
+        assert_eq!(normalize("./arch/x86/../arm64//lib/"), "arch/arm64/lib");
+        assert_eq!(normalize("a/./b"), "a/b");
+    }
+}
