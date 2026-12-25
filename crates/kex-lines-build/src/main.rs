@@ -15,7 +15,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -452,13 +452,19 @@ fn record(file: &Blamed) -> io::Result<String> {
     Ok(text.1.clone())
 }
 
-/// Reads a journal written for `head`. Text after the last complete record
-/// is ignored: the run that wrote it was interrupted there.
-fn read_journal(text: &str, head: &str) -> io::Result<Vec<Blamed>> {
+/// Reads a journal written for `head`: its files, and how many bytes the
+/// head and the complete records take. Text after the last complete record
+/// is not counted: the run that wrote it was interrupted there, as was a
+/// run that left only the start of the head.
+fn read_journal(text: &str, head: &str) -> io::Result<(Vec<Blamed>, usize)> {
+    if head.starts_with(text) && text != head {
+        return Ok((Vec::new(), 0));
+    }
     let Some(rest) = text.strip_prefix(head) else {
         return Err(other("the journal was written for another commit or base"));
     };
     let mut files = Vec::new();
+    let mut complete = head.len();
     let mut pending = String::new();
     for line in rest.split_inclusive('\n') {
         if !line.ends_with('\n') {
@@ -472,9 +478,34 @@ fn read_journal(text: &str, head: &str) -> io::Result<Vec<Blamed>> {
             .filter(|s| s.files.len() == 1)
             .ok_or_else(|| other("the journal is damaged"))?;
         files.push(shard.blamed(&shard.files[0]));
+        complete += pending.len();
         pending.clear();
     }
-    Ok(files)
+    Ok((files, complete))
+}
+
+/// Opens the journal at `path` to append to, with the files it holds. A
+/// torn last record is cut off and the complete ones stay as they are, so
+/// that a run interrupted here loses nothing an earlier run finished.
+fn open_journal(path: &Path, head: &str) -> io::Result<(Vec<Blamed>, fs::File)> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    // A record cut inside a character is torn like any other.
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid up to here"),
+    };
+    let (blamed, complete) = read_journal(text, head)?;
+    file.set_len(complete as u64)?;
+    if complete == 0 {
+        file.write_all(head.as_bytes())?;
+    }
+    Ok((blamed, file))
 }
 
 /// Blames every path of `todo` on `jobs` threads and hands each result to
@@ -771,18 +802,8 @@ fn run(a: &Args) -> io::Result<()> {
     let mut blamed: Vec<Blamed> = Vec::new();
     let mut journal = None;
     if let Some(path) = &a.journal {
-        match fs::read_to_string(path) {
-            Ok(text) => blamed = read_journal(&text, &head)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        // Start over from the complete records, without a torn last one.
-        let mut file = io::BufWriter::new(fs::File::create(path)?);
-        file.write_all(head.as_bytes())?;
-        for f in &blamed {
-            file.write_all(record(f)?.as_bytes())?;
-        }
-        file.flush()?;
+        let (found, file) = open_journal(path, &head)?;
+        blamed = found;
         journal = Some(file);
     }
     blamed.retain(|f| lines.contains_key(f.path.as_str()));
@@ -825,7 +846,6 @@ fn run(a: &Args) -> io::Result<()> {
     blame_all(&job, &todo, a.jobs, |file| {
         if let Some(journal) = &mut journal {
             journal.write_all(record(&file)?.as_bytes())?;
-            journal.flush()?;
         }
         fresh.push(file);
         Ok(())
@@ -916,16 +936,49 @@ mod tests {
         for f in &files {
             text.push_str(&record(f).unwrap());
         }
-        assert_eq!(read_journal(&text, &head).unwrap(), files);
-        assert_eq!(read_journal(&head, &head).unwrap(), []);
+        assert_eq!(
+            read_journal(&text, &head).unwrap(),
+            (files.clone(), text.len())
+        );
+        assert_eq!(
+            read_journal(&head, &head).unwrap(),
+            (Vec::new(), head.len())
+        );
 
         // Cut anywhere, the complete records before the cut are kept.
         let whole = text.len();
         for cut in head.len()..whole {
-            let got = read_journal(&text[..cut], &head).unwrap();
+            let (got, complete) = read_journal(&text[..cut], &head).unwrap();
             assert!(got.len() < files.len());
             assert_eq!(got, files[..got.len()]);
+            assert_eq!(read_journal(&text[..complete], &head).unwrap().0, got);
         }
+        // A run that stopped inside the head wrote nothing worth keeping.
+        for cut in 0..head.len() {
+            assert_eq!(read_journal(&text[..cut], &head).unwrap(), (Vec::new(), 0));
+        }
+
+        // Opening the journal again keeps the complete records in place,
+        // cuts a torn one off and appends after them.
+        let path = std::env::temp_dir().join(format!("kex-lines-journal-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let (got, mut file) = open_journal(&path, &head).unwrap();
+        assert!(got.is_empty());
+        file.write_all(record(&files[0]).unwrap().as_bytes())
+            .unwrap();
+        file.write_all(&record(&files[1]).unwrap().as_bytes()[..5])
+            .unwrap();
+        file.write_all(b"\xc3").unwrap();
+        drop(file);
+        let (got, mut file) = open_journal(&path, &head).unwrap();
+        assert_eq!(got, files[..1]);
+        file.write_all(record(&files[1]).unwrap().as_bytes())
+            .unwrap();
+        drop(file);
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert!(open_journal(&path, &format!("kex-lines-journal {B} -\n")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        fs::remove_file(&path).unwrap();
         let other_head = format!("kex-lines-journal {B} -\n");
         assert!(read_journal(&text, &other_head).is_err());
         let damaged = text.replace("F 8", "F 7");
