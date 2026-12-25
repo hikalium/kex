@@ -368,21 +368,23 @@ test('a stable commit reads its line index from the pack and the older lines fro
   assert.equal(await p.isHidden('#changes'), true);
 });
 
+// The middle of the first occurrence of `word` as a whole name on line `n`.
+const middle = (p, n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
+  const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  for (let node; (node = texts.nextNode());) {
+    const found = new RegExp(`\\b${word}\\b`).exec(node.data);
+    if (!found) continue;
+    const range = document.createRange();
+    range.setStart(node, found.index);
+    range.setEnd(node, found.index + word.length);
+    const box = range.getBoundingClientRect();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  }
+}, word);
+
 test('a name in the code or the search box leads to its definitions from the index', async t => {
   const p = await launch(t, 1440);
-  // The middle of the first occurrence of `word` as a whole name on line `n`.
-  const at = (n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
-    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
-    for (let node; (node = texts.nextNode());) {
-      const found = new RegExp(`\\b${word}\\b`).exec(node.data);
-      if (!found) continue;
-      const range = document.createRange();
-      range.setStart(node, found.index);
-      range.setEnd(node, found.index + word.length);
-      const box = range.getBoundingClientRect();
-      return [box.x + box.width / 2, box.y + box.height / 2];
-    }
-  }, word);
+  const at = (n, word) => middle(p, n, word);
   // Two candidates under opposite conditions: the reader chooses.
   const [x, y] = await at(6780, 'lockdep_assert');
   await p.mouse.move(x, y);
@@ -495,6 +497,44 @@ test('the start of a frequent kernel name lists that name among the first', asyn
   await p.press('#query', 'Enter');
   await p.waitForSelector('[data-path="include/linux/mm_types.h"] .selected');
   assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);
+});
+
+test('prose offers a word as a link only where it names a definition of the index', async t => {
+  const p = await launch(t, 1440);
+  const sha = (await p.getAttribute('#source', 'data-hash')).split('/')[2];
+  // Whether the word under the pointer is offered, once any lookup of it has answered.
+  const offered = async (n, word) => {
+    const lookup = p.waitForResponse(() => true, {timeout:300}).catch(() => {});
+    const [x, y] = await middle(p, n, word);
+    await p.mouse.move(x + 1, y);
+    await p.mouse.move(x, y);
+    await lookup;
+    await p.waitForFunction(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+    return p.evaluate(() => document.querySelector('main').classList.contains('pointing'));
+  };
+  const open = async (path, n) => {
+    await p.evaluate(hash => { location.hash = hash; }, `#/linux/${sha}/${path}:L${n}`);
+    await p.waitForSelector(`[data-path="${path}"][data-range=L${n}] .selected code`);
+  };
+  // A comment of a C file: its words are not names, but the code beside it is.
+  await open('kernel/sched/core.c', 6746);
+  assert.equal(await offered(6746, 'sleep'), false);
+  assert.equal(await offered(6749, 'tsk'), true);
+  // A document: a word, a name written as a call, a struct, and a name the index lacks.
+  await open('Documentation/scheduler/completion.rst', 27);
+  assert.equal(await offered(27, 'flag'), false);
+  assert.equal(await offered(27, 'completion'), true);
+  assert.equal(await offered(39, 'variants'), false);
+  assert.equal(await offered(11, 'pthread_barrier'), false);
+  await p.mouse.click(...await middle(p, 11, 'pthread_barrier'));
+  await p.mouse.click(...await middle(p, 39, 'variants'));
+  assert.equal(await offered(39, 'wait_for_completion'), true);
+  assert.equal(await p.textContent('#toast'), '');
+  assert.equal(await p.locator('#uses').count(), 0);
+  await p.mouse.click(...await middle(p, 39, 'wait_for_completion'));
+  await p.waitForSelector('#uses[data-name=wait_for_completion]');
+  await p.waitForSelector('[data-path="kernel/sched/completion.c"] .selected');
+  assert.match(await p.textContent('.selected code'), /wait_for_completion\(struct completion/);
 });
 
 test('a click on a name counts its references, and the list leads to each line', async t => {

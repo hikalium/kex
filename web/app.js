@@ -533,7 +533,8 @@ function extend(lines) {
   const observe = () => lines.querySelectorAll(':scope > .page').forEach(link => watch.observe(link));
   observe();
 }
-// The name under a point of the code, unless it is a link already.
+// The name under a point of the code, unless it is a link already. In a comment, a string
+// or a file that is not code, most words are prose: `prose` says that this one is there.
 function wordAt(x, y) {
   const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
   const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
@@ -549,19 +550,49 @@ function wordAt(x, y) {
   // The nearest caret position can be beside the pointer, such as past the end of a line.
   const box = range.getBoundingClientRect();
   if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
-  return {name:text.slice(start, end), range};
+  const name = text.slice(start, end);
+  const prose = $('#source').dataset.words !== 'names' || !!inside.closest('.comment,.string');
+  // Prose refers to the code only where a word is written as a name of it: `task_struct`,
+  // `schedule()`, `struct page`, or a word between backquotes.
+  const written = /[a-z]/i.test(name) && (name.includes('_') || text[end] === '('
+    || text[start - 1] === '`' && text[end] === '`'
+    || /\b(struct|union|enum|typedef)\s+$/.test(text.slice(0, start)));
+  if (prose && !written) return null;
+  return {name, range, prose};
 }
-// Underline the name under the pointer, to show that a click looks it up.
-let pointing;
+// Whether the index of the commit on screen defines a name that prose mentions: true or
+// false once it is known, and until then a promise of it.
+const defined = new Map();
+function known(name) {
+  const key = $('#source').dataset.hash.split('/')[2] + ' ' + name;
+  if (!defined.has(key)) {
+    const answer = settle(63, name).then(answer => answer === 'known');
+    defined.set(key, answer);
+    // A lookup that failed is made again the next time.
+    answer.then(yes => defined.set(key, yes), () => defined.delete(key));
+  }
+  return defined.get(key);
+}
+// Underline the name under the pointer, to show that a click looks it up. A word of prose
+// is underlined only once the index is known to define it.
+let pointing, pointer;
+function point() {
+  pointing = 0;
+  const {target, x, y} = pointer;
+  let word = target.isConnected && target.closest('#code code') && wordAt(x, y);
+  if (word?.prose) {
+    const yes = known(word.name);
+    // Look again when the answer arrives, unless the pointer has moved on by then.
+    if (yes instanceof Promise) yes.then(() => pointer.x === x && pointer.y === y && point(), () => {});
+    if (yes !== true) word = null;
+  }
+  main.classList.toggle('pointing', !!word);
+  if (word) CSS.highlights.set('name', new Highlight(word.range));
+  else CSS.highlights.delete('name');
+}
 main.addEventListener('mousemove', e => {
-  if (!window.Highlight || pointing) return;
-  pointing = requestAnimationFrame(() => {
-    pointing = 0;
-    const word = e.target.isConnected && e.target.closest('#code code') && wordAt(e.clientX, e.clientY);
-    main.classList.toggle('pointing', !!word);
-    if (word) CSS.highlights.set('name', new Highlight(word.range));
-    else CSS.highlights.delete('name');
-  });
+  pointer = {target:e.target, x:e.clientX, y:e.clientY};
+  if (window.Highlight && !pointing) pointing = requestAnimationFrame(point);
 });
 // The definition candidates of `name` for the commit on screen, as the list Wasm draws:
 // empty when there are none, `unavailable` when the commit has no definition index.
@@ -879,7 +910,8 @@ document.addEventListener('click', async e => {
   if (!target) {
     const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
     const word = plain && wordAt(e.clientX, e.clientY);
-    if (word) {
+    // A word of prose is a link only when the index defines it.
+    if (word && (!word.prose || await Promise.resolve(known(word.name)).catch(() => false))) {
       define(word.name, e.clientX, e.clientY);
       refer(word.name);
     }

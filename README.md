@@ -128,7 +128,8 @@ and do not compress `data/pack/*`.
     samples/        kernel excerpts and commits used by the tests
     verification/   Lean proofs for crates/kex-core
 
-Start with `docs/design.md` and `docs/format.md`.
+Start with `docs/design.md` and `docs/format.md`. `docs/ui.md` holds the rules for
+what the page shows.
 
 ## License
 

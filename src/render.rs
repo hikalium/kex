@@ -76,6 +76,15 @@ pub fn directory(t: &Tree, current: Text, dir: &str) -> String {
     }
     html
 }
+/// Whether the words of the file at `path` are names of the code: C, assembly, and the
+/// kinds of file that are written with the same names. Elsewhere most words are prose.
+fn names(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    matches!(
+        ext,
+        "c" | "h" | "S" | "s" | "rs" | "dts" | "dtsi" | "lds" | "y" | "l"
+    )
+}
 fn kind(name: &str) -> Text {
     match name {
         "task_struct" | "rq" => "struct",
@@ -560,7 +569,7 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
     };
     let range = url.rsplit_once(':').unwrap().1;
     format!(
-        r#"{nav}    <section id='source' data-hash='{url}' data-version='{}' data-path='{}' data-range='{range}'>
+        r#"{nav}    <section id='source' data-hash='{url}' data-version='{}' data-path='{}' data-range='{range}' data-words='{}'>
     <div class='bar'><button id='files' title='Toggle files'>{}</button><div class='crumbs'>{crumbs}</div><button id='save' title='Bookmark selection'>{}</button><button id='copy' aria-label='Copy link' title='Copy link'>{}<span>Copy link</span></button><button id='info' title='Toggle context'>{}</button></div>
     <div class='tools'>{outline}{jump}
     <a title='View commit {}' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{}'>{}{}</a><button id='wrap' aria-pressed='false' title='Wrap lines'>{}</button><a title='Full file on GitHub' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/blob/{}/{}#{range}'>{}</a></div>
@@ -568,6 +577,7 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
     <aside><div class='bar'>{}Context<button id='close' title='Hide context'>{}</button></div><div class='context'>{}</div></aside>"#,
         t.version,
         loc.path,
+        if names(loc.path) { "names" } else { "prose" },
         icon("leftpanel"),
         icon("bookmark"),
         icon("link"),

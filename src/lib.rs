@@ -766,10 +766,16 @@ impl Explorer {
             // answers `ready` once it is there.
             // 62 lists other names that start with the input, the most used
             // first, each with the definition a reader here would be taken to.
-            50 | 61 | 62 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
+            // 63 answers `known` when the index defines the name, without
+            // changing what 51 shows, and nothing when it does not.
+            50 | 61 | 62 | 63 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
                 Some((index, places)) => {
                     let step = match action {
                         50 => self.defs.step(loc.sha, places, input.trim(), loc.path),
+                        63 => match self.defs.known(places, input.trim()) {
+                            Ok(known) => return String::from(if known { "known" } else { "" }),
+                            Err(need) => defs::Step::Need(need),
+                        },
                         61 => match self.defs.prepare(places) {
                             need if need.is_empty() => defs::Step::Ready,
                             need => defs::Step::Need(need),
@@ -817,6 +823,7 @@ impl Explorer {
                     }
                 }
                 // A published commit without the index, or the samples.
+                None if action == 63 => String::new(),
                 None if tree.catalog.is_some() => "unavailable".into(),
                 None => "sample".into(),
             },
@@ -1377,10 +1384,12 @@ mod tests {
         );
         assert!(render::search(&tree, "ARCH/makeFILE", None).contains("arch/Makefile:L4"));
         assert_eq!(tree.refs["schedule"].len(), 1);
-        assert!(
-            render::workspace(&tree, tree.open("arch/Makefile"), None)
-                .contains("<code>schedule();</code>")
-        );
+        let html = render::workspace(&tree, tree.open("arch/Makefile"), None);
+        assert!(html.contains("<code>schedule();</code>"));
+        // Only a file of code is marked as one whose every word may be a name.
+        assert!(html.contains("data-words='prose'"));
+        let tree = Tree::parse("sample", "id", "@@ a.c 1 f:1\nvoid f() {}\n");
+        assert!(render::workspace(&tree, tree.open("a.c"), None).contains("data-words='names'"));
     }
     #[test]
     fn source_and_search_are_text_not_markup() {

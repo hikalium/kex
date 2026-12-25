@@ -472,40 +472,55 @@ impl Index {
             .collect()
     }
 
+    // Every definition of `name`, or the objects to fetch first.
+    fn candidates(
+        &self,
+        places: Places,
+        name: &str,
+    ) -> Result<Vec<Candidate>, Vec<(Role, Object)>> {
+        if !defs::valid_name(name) {
+            return Ok(Vec::new());
+        }
+        let mut need = Vec::new();
+        let gone = match places.gone {
+            Some(at) => self.text(Role::Gone, at).or_else(|| {
+                need.push((Role::Gone, at));
+                None
+            }),
+            None => Some(""),
+        };
+        let base = self.rows(places.base, name).map_err(|n| need.push(n));
+        let delta = match places.delta {
+            Some(table) => self.rows(table, name).map_err(|n| need.push(n)),
+            None => Ok(Vec::new()),
+        };
+        let (Some(gone), Ok(mut candidates), Ok(delta)) = (gone, base, delta) else {
+            return Err(need);
+        };
+        // The list is sorted, and long: only the rows asked for are read.
+        let listed = |path: &str| {
+            let from = partition(gone, |row| row < path);
+            gone[from..].lines().next() == Some(path)
+        };
+        candidates.retain(|c| !listed(&c.path));
+        candidates.extend(delta);
+        candidates.sort_by(|a, b| (&a.path, a.line, a.kind).cmp(&(&b.path, b.line, b.kind)));
+        Ok(candidates)
+    }
+
+    /// Whether the index defines `name`, or the objects to fetch first.
+    /// Unlike `step`, this leaves the answer that the page shows as it is.
+    pub fn known(&self, places: Places, name: &str) -> Result<bool, Vec<(Role, Object)>> {
+        Ok(!self.candidates(places, name)?.is_empty())
+    }
+
     /// Moves the lookup of `name` in `commit` forward for a reader standing
     /// in the file `here`. On `Ready`, `found` holds the answer.
     pub fn step(&mut self, commit: &str, places: Places, name: &str, here: &str) -> Step {
-        let mut need = Vec::new();
-        let mut candidates = Vec::new();
-        if defs::valid_name(name) {
-            let gone = match places.gone {
-                Some(at) => self.text(Role::Gone, at).or_else(|| {
-                    need.push((Role::Gone, at));
-                    None
-                }),
-                None => Some(""),
-            };
-            let base = self.rows(places.base, name).map_err(|n| need.push(n));
-            let delta = match places.delta {
-                Some(table) => self.rows(table, name).map_err(|n| need.push(n)),
-                None => Ok(Vec::new()),
-            };
-            if let (Some(gone), Ok(base), Ok(delta)) = (gone, base, delta) {
-                // The list is sorted, and long: only the rows asked for are read.
-                let listed = |path: &str| {
-                    let from = partition(gone, |row| row < path);
-                    gone[from..].lines().next() == Some(path)
-                };
-                candidates = base;
-                candidates.retain(|c| !listed(&c.path));
-                candidates.extend(delta);
-                candidates
-                    .sort_by(|a, b| (&a.path, a.line, a.kind).cmp(&(&b.path, b.line, b.kind)));
-            }
-        }
-        if !need.is_empty() {
-            return Step::Need(need);
-        }
+        let candidates = match self.candidates(places, name) {
+            Ok(candidates) => candidates,
+            Err(need) => return Step::Need(need),
+        };
         let (rows, direct) = rank(candidates, here);
         self.found = Some(Found {
             commit: commit.into(),
@@ -683,6 +698,15 @@ mod tests {
         let found = index.found.clone().unwrap();
         assert_eq!(paths(&found.rows), ["b.c", "a.c"]);
         assert!(found.direct);
+        // Asking whether a name is defined leaves the answer on screen alone.
+        assert_eq!(index.known(places, "bar"), Ok(true));
+        assert_eq!(index.known(places, "nothing"), Ok(false));
+        assert_eq!(index.known(places, "not a name"), Ok(false));
+        assert_eq!(index.found.as_ref().unwrap().name, "foo");
+        assert_eq!(
+            Index::default().known(places, "foo"),
+            Err(vec![(Role::Table, table)])
+        );
         assert_eq!(index.step("c", places, "nothing", "b.c"), Step::Ready);
         assert!(index.found.as_ref().unwrap().rows.is_empty());
         assert_eq!(index.step("c", places, "not a name", "b.c"), Step::Ready);
