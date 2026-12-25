@@ -123,6 +123,6 @@ wrangler は `deploy/wrangler/package-lock.json` で版を固定し、`npm ci --
 deploy/check-hosts.sh https://kex.hikalium.dev/ https://kex-data.hikalium.dev/ https://hikalium.github.io/kex/
 ```
 
-このスクリプトは、データのホストが別オリジンからの取得と `Range` に応じること、チャンクを圧縮せずに送ること、画面がそのデータを読む設定で公開されていること、`kex.wasm` の種類、以前の URL からの転送を確かめます。
+このスクリプトは、データのホストが別オリジンからの取得に応じること、チャンクを圧縮せずに送ること、画面がそのデータを読む設定で公開されていること、`kex.wasm` の種類、以前の URL からの転送を確かめます。 Cloudflare Pages は `Range` を無視してチャンク全体を返します。画面はその場合チャンクから切り出すので、スクリプトはこれを `note` として表示し、失敗にはしません。
 
 GitHub Pages は、カスタムドメインを設定すると以前の `https://<所有者>.github.io/<リポジトリ>/` を新しいホストへ転送します。`#` 以降はブラウザーが引き継ぐので、以前の URL のリンクはそのまま使えます。ブックマークはブラウザーがオリジンごとに保存するので、新しいホストには引き継がれません。
