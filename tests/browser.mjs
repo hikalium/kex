@@ -378,9 +378,6 @@ test('a click on a name counts its references, and the list leads to each line',
 
 test('the Maintainers section reads MAINTAINERS when it is opened and follows the file', async t => {
   const p = await launch(t, 1440);
-  // Without a mail index in the release list, no commit offers its thread.
-  await p.waitForSelector('#mails article .thread-open', {state:'attached'});
-  assert.equal(await p.locator('#mails .thread-open').first().isVisible(), false);
   // Closed until the reader asks: the file is not fetched for every visitor.
   assert.equal(await p.locator('#maintainers[open]').count(), 0);
   await p.click('#maintainers summary');
@@ -413,6 +410,47 @@ test('the Maintainers section reads MAINTAINERS when it is opened and follows th
   await p.click('.tree a[title="README"]');
   await p.waitForSelector('[data-path=README] .selected');
   assert.equal(await p.locator('#maintainers[open]').count(), 0);
+});
+
+test('a commit of the Mailing list opens the thread of its mail and the other versions', async t => {
+  const p = await launch(t, 1440);
+  const open = id => `#mails [data-thread="${id}"]`;
+  const thread = '#mails .thread';
+  const subjects = id => p.locator(`${thread}[data-id="${id}"] a`).evaluateAll(all => all.map(a => a.textContent.split(' · ').pop()));
+  // A patch that was posted twice: the commit links the second posting.
+  const second = '20240809092240.6921-1-kprateek.nayak@amd.com';
+  await p.click(open(second));
+  await p.waitForSelector(`${thread}[data-id="${second}"] a`);
+  assert.deepEqual((await subjects(second)).map(s => s.slice(0, 14)), ['[PATCH v2] sch', 'Re: [PATCH v2]']);
+  assert.equal(await p.getAttribute(`${thread} a >> nth=0`, 'href'), `https://lore.kernel.org/all/${second}/`);
+  assert.equal(await p.textContent(`${thread} .versions b`), 'v2');
+  // The earlier posting is one click away, under the same commit.
+  await p.click(`${thread} .versions button`);
+  await p.waitForSelector(`${thread}[data-id="sample-v1@example.org"] a`);
+  assert.deepEqual((await subjects('sample-v1@example.org')).map(s => s.slice(0, 15)), ['[RFC PATCH] sch', 'Re: [RFC PATCH]']);
+  assert.equal(await p.textContent(`${thread} .versions b`), 'v1');
+  assert.equal(await p.locator(thread).count(), 1);
+  // A mail inside a series: the cover letter leads, the linked mail is marked.
+  const patch = '20230908162254.999499-4-bigeasy@linutronix.de';
+  await p.click(open(patch));
+  await p.waitForSelector(`${thread}[data-id="${patch}"] a`);
+  assert.deepEqual((await subjects(patch)).map(s => s.slice(0, 15)), ['[PATCH v3 0/7] ', '[PATCH v3 4/7] ', 'Re: [PATCH v3 4']);
+  assert.match(await p.textContent(`${thread}[data-id="${patch}"] a[aria-current=true]`), /Extract __schedule_loop/);
+  assert.equal(await p.locator(`${thread}[data-id="${patch}"] .versions`).count(), 0);
+  // The same button closes it; the other commit keeps its own thread.
+  await p.click(open(patch));
+  assert.equal(await p.locator(`${thread}[data-id="${patch}"]`).count(), 0);
+  assert.equal(await p.locator(thread).count(), 1);
+
+  // A release list that names no mail index offers no thread.
+  const bare = await p.context().browser().newPage({viewport:{width:1440, height:860}});
+  await bare.route('**/data/releases', async route => {
+    const list = await (await route.fetch()).text();
+    await route.fulfill({body:list.replace(/\tmail:[^\t\n]*/g, '')});
+  });
+  await bare.goto(origin + '/?tracking=discard');
+  await bare.waitForSelector('#mails article .thread-open', {state:'attached'});
+  assert.equal(await bare.locator('#mails .thread-open').first().isVisible(), false);
 });
 
 test('every commit of the release list opens from the version menu and by its permalink', async t => {
