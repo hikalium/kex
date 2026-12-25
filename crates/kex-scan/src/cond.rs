@@ -336,7 +336,10 @@ pub fn eval(cond: &str, lookup: &dyn Fn(&str) -> Macro) -> Option<bool> {
     let mut lexer = Lexer::new(cond.as_bytes());
     for item in &mut lexer {
         if let Item::Token(token) = item {
-            tokens.push((token.kind, &cond[token.start as usize..token.end as usize]));
+            // The lexer reads bytes, so it cuts a character outside ASCII
+            // into pieces; no expression holds one outside a literal.
+            let text = cond.get(token.start as usize..token.end as usize)?;
+            tokens.push((token.kind, text));
         }
     }
     let mut parser = Parser {
@@ -344,6 +347,7 @@ pub fn eval(cond: &str, lookup: &dyn Fn(&str) -> Macro) -> Option<bool> {
         at: 0,
         lookup,
         bad: false,
+        depth: 0,
     };
     let value = parser.ternary();
     if parser.bad || parser.at != tokens.len() {
@@ -357,7 +361,12 @@ struct Parser<'a> {
     at: usize,
     lookup: &'a dyn Fn(&str) -> Macro,
     bad: bool,
+    depth: u32,
 }
+
+/// Parentheses, unary operators and `?:` nested deeper than this are not
+/// read: the parser recurses, and the text comes from a source file.
+const MAX_DEPTH: u32 = 200;
 
 fn number(text: &str) -> Option<i64> {
     let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
@@ -388,16 +397,27 @@ impl Parser<'_> {
         }
     }
 
+    fn nested(&mut self, parse: fn(&mut Self) -> Option<i64>) -> Option<i64> {
+        if self.depth == MAX_DEPTH {
+            self.bad = true;
+            return None;
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
     fn ternary(&mut self) -> Option<i64> {
         let cond = self.binary(0);
         if !self.eat("?") {
             return cond;
         }
-        let yes = self.ternary();
+        let yes = self.nested(Self::ternary);
         if !self.eat(":") {
             self.bad = true;
         }
-        let no = self.ternary();
+        let no = self.nested(Self::ternary);
         match cond {
             Some(0) => no,
             Some(_) => yes,
@@ -461,19 +481,19 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Option<i64> {
         if self.eat("!") {
-            return self.unary().map(|v| (v == 0) as i64);
+            return self.nested(Self::unary).map(|v| (v == 0) as i64);
         }
         if self.eat("-") {
-            return self.unary().and_then(i64::checked_neg);
+            return self.nested(Self::unary).and_then(i64::checked_neg);
         }
         if self.eat("+") {
-            return self.unary();
+            return self.nested(Self::unary);
         }
         if self.eat("~") {
-            return self.unary().map(|v| !v);
+            return self.nested(Self::unary).map(|v| !v);
         }
         if self.eat("(") {
-            let value = self.ternary();
+            let value = self.nested(Self::ternary);
             if !self.eat(")") {
                 self.bad = true;
             }
@@ -595,6 +615,22 @@ mod tests {
         assert_eq!(eval("(1 ? 2 : 0) == 2", &config), Some(true));
         assert_eq!(eval("1 +", &config), None);
         assert_eq!(eval("1 / 0", &config), None);
+    }
+
+    #[test]
+    fn text_that_is_not_ascii_is_unknown() {
+        assert_eq!(eval("\u{e9}", &config), None);
+        assert_eq!(eval("defined(CONFIG_SMP) || \u{fffd}", &config), None);
+        assert_eq!(eval("'\u{e9}' || defined(CONFIG_SMP)", &config), Some(true));
+    }
+
+    #[test]
+    fn deep_nesting_is_unknown() {
+        for open in ["(", "!", "1 ? ", "f(1) + ("] {
+            assert_eq!(eval(&open.repeat(200_000), &config), None, "{open}");
+        }
+        let nested = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert_eq!(eval(&nested, &config), Some(true));
     }
 
     #[test]
