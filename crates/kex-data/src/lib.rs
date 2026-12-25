@@ -97,11 +97,17 @@ impl Store for Directory {
     }
     fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
         let mut file = self.open(key)?;
+        let fail = |e: std::io::Error| Error::Data(format!("{key} at {offset}+{len}: {e}"));
+        // Before the buffer is made: the length may come from damaged data.
+        let have = file.metadata().map_err(fail)?.len();
+        if len > have.saturating_sub(offset) {
+            return Err(fail(std::io::ErrorKind::UnexpectedEof.into()));
+        }
         let size = usize::try_from(len).map_err(|_| Error::Data(format!("{key}: {len} bytes")))?;
         let mut bytes = vec![0; size];
         file.seek(SeekFrom::Start(offset))
             .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|e| Error::Data(format!("{key} at {offset}+{len}: {e}")))?;
+            .map_err(fail)?;
         Ok(bytes)
     }
 }
@@ -1518,6 +1524,20 @@ mod tests {
         assert!(site.releases()[1].extra.is_empty());
         let r = site.release(A).unwrap();
         assert_eq!(r.bytes(&r.stat("z").unwrap()).unwrap(), b"a/d.bin");
+    }
+
+    #[test]
+    fn a_directory_refuses_a_range_past_the_end_of_a_file() {
+        let root = std::env::temp_dir().join(format!("kex-data-range-{}", std::process::id()));
+        let mut dir = Directory(root.clone());
+        dir.put("pack/0", b"0123456789").unwrap();
+        assert_eq!(dir.range("pack/0", 3, 4).unwrap(), b"3456");
+        assert_eq!(dir.range("pack/0", 10, 0).unwrap(), b"");
+        for (offset, len) in [(3, 8), (0, 1 << 62), (u64::MAX, 2)] {
+            let got = dir.range("pack/0", offset, len);
+            assert!(matches!(got, Err(Error::Data(_))), "{offset}+{len}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
