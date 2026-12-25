@@ -50,8 +50,6 @@ fn walk(root: &Path, dir: &str, out: &mut Vec<(String, Language)>) -> io::Result
     Ok(())
 }
 
-/// Scans every file, in parallel, and returns the results in path order.
-/// `Err` holds the paths whose scan panicked.
 /// Scans in path order, or the paths whose scan panicked.
 type Scanned = Result<Vec<(String, FileScan)>, Vec<String>>;
 
