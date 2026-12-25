@@ -137,28 +137,36 @@ async function historyBytes(commit, slice, index = 'history') {
   if (shards.size > 24) shards.delete(shards.keys().next().value);
   return bytes;
 }
-// Resolves to whether the commit has a history index. A release without one
-// answers 404; any other failure rejects and is tried again next time.
+// Resolves to whether the commit has a history index, or the index of the
+// lines for `index` 'lines'. A release without one answers 404; any other
+// failure rejects and is tried again next time.
 const roots = new Map();
-function historyRoot(commit, index = 'history', install = 20) {
+// The Wasm actions of each index: which pieces of the data pack hold its
+// root, install a root from there, name the commit whose index continues
+// it, and install a root that is published under the series name.
+const rootActions = {history:[27, 28, 29, 20], lines:[44, 45, 46, 40]};
+function historyRoot(commit, index = 'history') {
   const key = commit + ':' + index;
   if (!roots.has(key)) {
     roots.set(key, (async () => {
-      // The release list names the history index of a published commit.
-      const pieces = index === 'history' ? run(27, commit) : '';
+      const [where, install, continues, beside] = rootActions[index];
+      // The release list names the index of a published commit.
+      const pieces = run(where, commit);
       if (pieces) {
         upload(await object(pieces));
-        if (run(28, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
-        // The index of a stable series continues in the index of the
-        // release it was branched from.
-        const base = run(29, commit);
-        if (base) await historyRoot(base).catch(console.error);
-        return true;
+        if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+      } else {
+        // A commit that was never shown has no series to look under.
+        if (!series.has(commit)) return false;
+        const response = await fetch(`${series.get(commit)}/${index}.z`);
+        if (response.status === 404) return false;
+        upload(await inflate(response));
+        if (run(beside, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
       }
-      const response = await fetch(`${series.get(commit)}/${index}.z`);
-      if (response.status === 404) return false;
-      upload(await inflate(response));
-      if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+      // The index of a stable series continues in the index of the
+      // release it was branched from.
+      const base = run(continues, commit);
+      if (base) await historyRoot(base, index).catch(console.error);
       return true;
     })().catch(error => { roots.delete(key); throw error; }));
   }
@@ -169,11 +177,12 @@ function historyRoot(commit, index = 'history', install = 20) {
 // from the commits the Mailing list panel has fetched for the same file.
 async function showChanges(hash, version, signal) {
   try {
-    if (!await historyRoot(version, 'lines', 40) || signal.aborted) return;
-    const slice = run(41, hash);
-    if (slice) {
+    if (!await historyRoot(version, 'lines') || signal.aborted) return;
+    // One shard of each index that holds lines of the file.
+    for (let need; (need = run(41, hash));) {
       $('#changes').outerHTML = run(43, hash);
-      const bytes = await historyBytes(version, slice, 'lines');
+      const space = need.indexOf(' ');
+      const bytes = await historyBytes(need.slice(0, space), need.slice(space + 1), 'lines');
       if (signal.aborted) return;
       upload(bytes);
       if (run(42, hash) !== 'ready') throw new Error('Invalid line data');
@@ -182,6 +191,7 @@ async function showChanges(hash, version, signal) {
   } catch (error) {
     if (signal.aborted || !$('#changes')) return;
     $('#changes').outerHTML = "<details open id='changes'><summary>Last changed by</summary><p class='status' role='alert'>Could not load the commits for these lines.</p></details>";
+    console.error(error);
   }
 }
 // Fills the Mailing list panel of the selection `hash` once its commits arrive.

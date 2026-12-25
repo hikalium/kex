@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import test, {before, after} from 'node:test';
+import {deflateSync, inflateSync} from 'node:zlib';
 import {chromium} from 'playwright-core';
 import {server} from '../serve.mjs';
 
@@ -275,6 +276,8 @@ test('tree keeps shared folders across versions and reveals a collapsed selectio
 
 test('the selected lines name the commits that last changed them', async t => {
   const p = await launch(t, 1280);
+  const beside = [];
+  p.on('request', request => /\/v6\.12\/lines\.(z|pack)/.test(request.url()) && beside.push(request.url()));
   // schedule() opens at its first line, which one commit changed last.
   const first = '#changes article:first-of-type';
   await p.waitForSelector(`${first} a[href^="https://lore.kernel.org/all/"]`);
@@ -295,6 +298,73 @@ test('the selected lines name the commits that last changed them', async t => {
   await p.selectOption('#version', 'v6.6');
   await p.waitForSelector('#source[data-version="v6.6"]');
   await p.waitForSelector('#mails article');
+  assert.equal(await p.isHidden('#changes'), true);
+  // The release list names the line index of v6.12 in the pack of the data,
+  // so the copy beside the page is not asked for.
+  assert.deepEqual(beside, []);
+});
+
+test('a stable commit reads its line index from the pack and the older lines from its base', async t => {
+  const browser = await chromium.launch({executablePath});
+  const errors = [];
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const p = await browser.newPage({viewport:{width:1280, height:860}});
+  p.setDefaultTimeout(5000);
+  p.on('pageerror', error => errors.push(error.message));
+  // A commit of a stable series that shares the files of v6.12. Its line
+  // index holds one file: the commit changed the first ten lines of
+  // kernel/sched/core.c, and the other lines are those of v6.12. The index
+  // lies in a chunk of its own after the pack: the shard, then the root.
+  const rev = 'adc218676eef25575469234709c2d87185ca223a';
+  const [stable, change] = ['3', '4'].map(digit => digit.repeat(40));
+  const text = `C ${change}\nF 10598 0*10,-11*10588 kernel/sched/core.c\n`;
+  const shard = deflateSync(text);
+  const root = deflateSync(`kex-lines 1\ncommit ${stable}\nbase ${rev}\nfiles 1\nlines 10598\nS ${shard.length} ${text.length} kernel/sched/core.c\n`);
+  const chunk = Buffer.concat([shard, root]);
+  const number = 5000;
+  const asked = [];
+  await p.route('**/data/releases', async route => {
+    const list = await (await route.fetch()).text();
+    const [head, row] = list.split('\n');
+    const size = Number(head.split(' ')[2]);
+    const fields = row.split('\t').filter(field => !/^(history|lines):/.test(field));
+    fields.splice(0, 2, 'linux-6.12.y', stable);
+    fields.push(`lines:${number * size + shard.length} ${root.length} ${inflateSync(root).length}`);
+    await route.fulfill({body:[head, row, fields.join('\t'), ''].join('\n')});
+  });
+  await p.route(`**/data/pack/${number}`, async route => {
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(route.request().headers().range).map(Number);
+    asked.push(`${start}-${end}`);
+    await route.fulfill({status:206, body:chunk.subarray(start, end + 1),
+      headers:{'Content-Range':`bytes ${start}-${end}/${chunk.length}`}});
+  });
+  await p.goto(origin + `/?tracking=discard#/linux/${stable}/kernel/sched/core.c:L6775`);
+  await p.waitForSelector(`[data-hash="#/linux/${stable}/kernel/sched/core.c:L6775"] .selected`);
+  // Line 6775 is older than the stable index: the index of v6.12 names its commit.
+  await p.waitForSelector('#changes article a[title="View commit de1474b46d889ee0367f6e71d9adfeb0711e4a8d"]');
+  assert.equal(await p.textContent('#changes .count'), '1');
+  assert.equal(await p.textContent('#changes article .meta a[href^="#/linux/"]'), '6775');
+  assert.equal(await p.locator('#changes .status').count(), 0);
+  // The root and the shard were each read once, by their byte ranges.
+  assert.deepEqual(asked, [`${shard.length}-${chunk.length - 1}`, `0-${shard.length - 1}`]);
+  // Lines on both sides of the change: the stable commit and the commits of v6.12.
+  await p.goto(origin + `/?tracking=discard#/linux/${stable}/kernel/sched/core.c:L9-L12`);
+  await p.waitForSelector(`#changes article a[title="View commit ${change}"]`);
+  assert.equal(await p.textContent(`#changes article:has(a[title="View commit ${change}"]) .meta a`), '9–10');
+  const labels = await p.$$eval('#changes article .meta a', all => all.map(a => a.textContent));
+  const covered = labels.flatMap(label => {
+    const [first, last = first] = label.split('–').map(Number);
+    return Array.from({length:last - first + 1}, (_, i) => first + i);
+  });
+  assert.deepEqual(covered.sort((a, b) => a - b), [9, 10, 11, 12]);
+  assert.equal(await p.locator('#changes .status').count(), 0);
+  // A file the stable index leaves out is the file of v6.12, which the sample index of v6.12 does not hold either.
+  await p.click('[title="kernel/sched/fair.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
+  await p.waitForSelector('#mails');
   assert.equal(await p.isHidden('#changes'), true);
 });
 
