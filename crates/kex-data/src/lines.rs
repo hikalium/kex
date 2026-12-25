@@ -259,7 +259,10 @@ impl<'s> Lines<'s> {
                 continue;
             };
             let range = (line, line + (older.last - older.first));
-            let shift = shift + older.first as isize - line as isize;
+            // Wraps like `moved`: a shard may name any base line.
+            let shift = shift
+                .wrapping_add_unsigned(older.first)
+                .wrapping_sub_unsigned(line);
             match base.collect(path, range, shift, changes) {
                 // The base index does not have these lines after all.
                 Err(Error::NotFound(_)) => add(changes, None, unknown),
@@ -637,6 +640,19 @@ mod tests {
         assert_eq!(
             lines.changed_by("a.c", 3, 6).unwrap(),
             [change(Some(1), &[(3, 3)]), change(None, &[(4, 6)])]
+        );
+
+        // A base line no file can have is not found in the base either.
+        let far = 1 << (usize::BITS - 1);
+        let mut m = self::site();
+        m.pack_lines(HEAD, None, files());
+        let runs = [(2, By::Older(Some(far))), (1, by(5))];
+        m.pack_lines(STABLE, Some(HEAD), vec![file("a.c", &runs)]);
+        let site = Site::open(&m).unwrap();
+        let lines = Lines::of(&site, &m, row(&site, "v1.y")).unwrap();
+        assert_eq!(
+            lines.changed_by("a.c", 2, 3).unwrap(),
+            [change(None, &[(2, 2)]), change(Some(5), &[(3, 3)])]
         );
 
         // An index that names itself as its base is refused.
