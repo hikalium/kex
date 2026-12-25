@@ -1,7 +1,7 @@
 //! Builds the text index of one commit (see `docs/text-index.md`).
 
 use crate::ordered::ordered;
-use crate::{BlobKey, Failure, read_blobs};
+use crate::{BlobKey, Failure, parse_record, read_blobs};
 use kex_data::text::{Built, DELTA_FILES_TAG, Delta, Indexer, Options, TAG, searched};
 use kex_data::{Directory, Entry, Sink, Store, Writer};
 use kex_format::site::Location;
@@ -21,17 +21,6 @@ fn record_key(commit: &str) -> String {
 /// What tells two files apart: the blob, and whether it is a link.
 fn content(key: &BlobKey) -> String {
     format!("{}{}", key.0, if key.1 { "@" } else { "" })
-}
-
-/// Reads a record as content ID and path. `None` unless the paths ascend.
-fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
-    let rows: Vec<(&str, &str)> = text
-        .lines()
-        .map(|row| row.split_once('\t'))
-        .collect::<Option<_>>()?;
-    rows.windows(2)
-        .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes())
-        .then_some(rows)
 }
 
 /// The index of `files`, each with the way it is published. Git is read

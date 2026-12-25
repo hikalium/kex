@@ -5,7 +5,7 @@
 //! other threads while the files of the commit are stored.
 
 use crate::ordered::ordered;
-use crate::{BlobKey, Failure, read_blobs};
+use crate::{BlobKey, Failure, parse_record, read_blobs};
 use kex_data::{Sink, Store, Writer};
 use kex_format::defs::{self, Def};
 use kex_format::kbuild;
@@ -53,17 +53,6 @@ const REBASE: usize = 8;
 /// the blob ID and path of every scanned source, in path order.
 fn record_key(commit: &str) -> String {
     format!("build/defs/{commit}")
-}
-
-/// Reads a record as blob ID and path. `None` unless the paths ascend.
-fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
-    let rows: Vec<(&str, &str)> = text
-        .lines()
-        .map(|row| row.split_once('\t'))
-        .collect::<Option<_>>()?;
-    rows.windows(2)
-        .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes())
-        .then_some(rows)
 }
 
 /// How `sources` differ from a recorded base: the base paths that changed

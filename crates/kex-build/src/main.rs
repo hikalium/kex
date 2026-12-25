@@ -134,6 +134,19 @@ fn parse_rows(text: &str, blobs: &mut HashMap<BlobKey, Stored>) -> Option<()> {
     Some(())
 }
 
+/// Reads the builder's record of the files a full index of a commit covers
+/// (`build/defs/`, `build/uses/` and `build/text/<commit>`) as content ID
+/// and path. `None` unless the paths ascend.
+fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
+    let rows: Vec<(&str, &str)> = text
+        .lines()
+        .map(|row| row.split_once('\t'))
+        .collect::<Option<_>>()?;
+    rows.windows(2)
+        .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes())
+        .then_some(rows)
+}
+
 /// Reads the blobs `ids` from Git in order and hands each to `each`.
 fn read_blobs<'a>(
     git_dir: &str,
