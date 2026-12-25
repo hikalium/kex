@@ -7,7 +7,7 @@
 
 use kex_data::history::{History, TAG};
 use kex_data::{Directory, Sink, Site, Store, Writer};
-use kex_format::site;
+use kex_format::{parallel, site};
 use kex_history::build::{self, Built, Options};
 use kex_history::index::{Commit, Kind, Ref, Root, Shard, Target, Touch, full_id};
 use kex_history::message;
@@ -589,8 +589,25 @@ fn run(a: &Args) -> io::Result<()> {
         start.elapsed().as_secs_f64()
     );
 
-    let objects = read_commits(&a.repo, &ids)?;
-    let (paths, skipped) = read_paths(&a.repo, &ids)?;
+    // Comparing trees is most of the work, so the commits are spread over
+    // more Git processes than there are processors, which evens out runs
+    // of commits that change many paths. The messages are read meanwhile.
+    let parts: Vec<&[String]> = ids
+        .chunks(ids.len().div_ceil(8 * parallel::threads()).max(1))
+        .collect();
+    let (objects, changed) = thread::scope(|scope| {
+        let objects = scope.spawn(|| read_commits(&a.repo, &ids));
+        let changed = parallel::map(parts.len(), |part| read_paths(&a.repo, parts[part]));
+        (objects.join().expect("the reader does not panic"), changed)
+    });
+    let objects = objects?;
+    let mut paths = Vec::with_capacity(ids.len());
+    let mut skipped = 0;
+    for part in changed {
+        let (changed, unprintable) = part?;
+        paths.extend(changed);
+        skipped += unprintable;
+    }
     let mut commits: Vec<Commit> = Vec::with_capacity(ids.len());
     for ((id, (author, time, text)), paths) in ids.iter().zip(objects).zip(paths) {
         let parsed = message::parse(&text);
