@@ -434,3 +434,21 @@ fn runaway_makefiles_stop_and_are_reported() {
     assert_eq!(index.incomplete(), ["loop"]);
     assert_eq!(conds(&index, "fine/ok.c"), ["x86_64: 1"]);
 }
+
+/// An object name with a wildcard next to a valued symbol does not say
+/// which part of a file name is the value.
+#[test]
+fn a_wildcard_beside_a_valued_symbol_binds_nothing() {
+    let tree = tree(&[
+        ("Kbuild", "obj-y += d/\n"),
+        (
+            "d/Makefile",
+            "obj-y += a*_$(CONFIG_WORD_SIZE).o ?$(CONFIG_WORD_SIZE).o\n",
+        ),
+        ("d/a_.c", ""),
+        ("d/\u{e9}1.c", ""),
+    ]);
+    let index = scan(&tree, &[Arch::X86_64]);
+    assert!(index.rules("d/a_.c").is_empty());
+    assert!(index.rules("d/\u{e9}1.c").is_empty());
+}

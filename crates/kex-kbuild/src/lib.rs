@@ -487,9 +487,15 @@ fn add_object(tree: &Tree, dir: &str, object: &Word, patterns: &[Pattern], local
     if let Some((before, sym, after)) = placeholder(&stem) {
         for ext in SOURCES {
             for path in tree.glob(&format!("{before}*{after}{ext}")) {
-                let value = &path[before.len()..path.len() - after.len() - ext.len()];
-                let bound = Cond::Str(sym.to_string(), value.to_string());
-                push(path.clone(), object.cond.clone().and(bound));
+                // A wildcard written in the name itself leaves no value.
+                let value = path.strip_prefix(before).and_then(|rest| {
+                    rest.strip_suffix(ext)
+                        .and_then(|rest| rest.strip_suffix(after))
+                });
+                if let Some(value) = value {
+                    let bound = Cond::Str(sym.to_string(), value.to_string());
+                    push(path.clone(), object.cond.clone().and(bound));
+                }
             }
         }
         return;
