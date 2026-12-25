@@ -4,6 +4,8 @@ kex is a browser and command line tool for reading Linux kernel sources.
 It finds definitions and references, and links each line to the commit
 that last changed it and to the mailing list thread behind that commit.
 
+Try it at <https://hikalium.github.io/kex/>.
+
 Every link pins a commit, a path and a line range, so it keeps pointing
 at the same lines:
 
