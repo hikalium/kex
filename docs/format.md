@@ -143,12 +143,15 @@ definition table. A reader finds the candidates of a name with the table
 and one bucket.
 
 ```text
-<first name of the bucket>\t<offset> <packed> <size>
+<key>\t<offset> <packed> <size>
 ```
 
-The definition table has one row per bucket, sorted by name as bytes. The
-first row's name is empty; a bucket holds the names from its row's name up
-to the next row's.
+The definition table has one row per bucket, sorted by key as bytes. The
+first row's key is empty; a bucket holds the names from its row's key up
+to the next row's. A key is the shortest start of the bucket's first name
+that sorts after the last name of the bucket before, which keeps the table
+small (87 kB instead of 99 kB for Linux v6.12); a table whose keys are the
+whole first names reads the same way.
 
 ```text
 <name>\t<kind>\t<path>\t<line>\t<condition>

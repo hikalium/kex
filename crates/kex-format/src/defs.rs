@@ -2,13 +2,14 @@
 //! which condition. `docs/format.md` describes the layout.
 //!
 //! ```text
-//! definition table   <first name>\t<offset> <packed> <size>
+//! definition table   <key>\t<offset> <packed> <size>
 //! bucket             <name>\t<kind>\t<path>\t<line>\t<condition>
 //! ```
 //!
-//! The table has one row per bucket, sorted by name; the first row has the
-//! empty name. All definitions of a name are in the bucket of the last row
-//! whose name is not greater.
+//! The table has one row per bucket, sorted by key; the first row has the
+//! empty key. All definitions of a name are in the bucket of the last row
+//! whose key is not greater. A key is the first name of its bucket or a
+//! start of that name (see [`table_key`]).
 
 use crate::index::valid_path;
 use crate::site::{Location, number};
@@ -128,6 +129,20 @@ pub(crate) fn parse_table_of(text: &str, valid: fn(&str) -> bool) -> Option<Vec<
     (!rows.is_empty()).then_some(rows)
 }
 
+/// The key of the table row of a bucket whose first name is `first`, when
+/// the bucket before ends with the name `before`: the shortest start of
+/// `first` that sorts after `before`. A reader only compares keys with
+/// names, so any key between the two finds the same bucket, and a short
+/// one keeps the table small.
+pub fn table_key<'a>(before: &str, first: &'a str) -> &'a str {
+    let shared = before
+        .bytes()
+        .zip(first.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    first.get(..shared + 1).unwrap_or(first)
+}
+
 /// One row of a definition table.
 pub fn format_table_row(first: &str, at: Location) -> String {
     format!("{first}\t{} {} {}\n", at.offset, at.packed, at.size)
@@ -180,6 +195,20 @@ pub fn format_def(def: &Def) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_key_is_the_shortest_start_that_sorts_after_the_name_before() {
+        for (before, first, key) in [
+            ("abc", "abd", "abd"),
+            ("abc", "abcd", "abcd"),
+            ("abc", "b_long_name", "b"),
+            ("a", "ab_long", "ab"),
+            ("Z", "_x", "_"),
+        ] {
+            assert_eq!(table_key(before, first), key);
+            assert!(before < key && key <= first && valid_name(key));
+        }
+    }
 
     fn at(offset: u64) -> Location {
         Location {

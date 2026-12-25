@@ -865,6 +865,11 @@ impl<S: Sink> Writer<S> {
             .windows(2)
             .map(|pair| &sorted[pair[0]..pair[1]])
             .collect();
+        // The row of the first bucket carries the empty key.
+        let mut keys = bounds.windows(2).map(|pair| match pair[0] {
+            0 => "",
+            start => defs::table_key(sorted[start - 1].name, sorted[start].name),
+        });
         let mut table = String::new();
         for batch in buckets.chunks(BATCH) {
             let packed = parallel::map(batch.len(), |i| {
@@ -880,12 +885,10 @@ impl<S: Sink> Writer<S> {
                 }
                 Ok((pack(text.as_bytes())?, text.len() as u64))
             });
-            for (bucket, packed) in batch.iter().zip(packed) {
+            for (packed, key) in packed.into_iter().zip(&mut keys) {
                 let (packed, size) = packed?;
                 let at = self.append_packed(&packed, size)?;
-                // The row of the first bucket carries the empty name.
-                let first = if table.is_empty() { "" } else { bucket[0].name };
-                table.push_str(&defs::format_table_row(first, at));
+                table.push_str(&defs::format_table_row(key, at));
             }
         }
         if defs::parse_table(&table).is_none() {

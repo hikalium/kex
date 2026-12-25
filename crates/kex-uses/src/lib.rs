@@ -95,9 +95,10 @@ pub struct FileUse {
 /// The texts to publish for one commit.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Index {
-    /// Each shard with the name its row of the table carries, in name
-    /// order: the empty name for the first shard, the first name of the
-    /// shard for the others. A shard starts where the definition index
+    /// Each shard with the key its row of the table carries, in name
+    /// order: the empty key for the first shard, and for the others the
+    /// shortest start of the shard's first name that sorts after the name
+    /// before ([`defs::table_key`]). A shard starts where the definition index
     /// starts a bucket ([`defs::starts_bucket`]), at about one name in
     /// 1024.
     pub shards: Vec<(String, String)>,
@@ -163,12 +164,12 @@ impl Builder {
         };
         let mut shard = String::new();
         let mut first = String::new();
-        for (name, id) in &names {
+        for (n, (name, id)) in names.iter().enumerate() {
             if !shard.is_empty() && defs::starts_bucket(name) {
                 index
                     .shards
                     .push((std::mem::take(&mut first), std::mem::take(&mut shard)));
-                first = name.to_string();
+                first = defs::table_key(&names[n - 1].0, name).to_string();
             }
             shard.push_str(name);
             let mut before = 0;
@@ -559,10 +560,15 @@ mod tests {
         assert!(index.shards.len() > 3);
         assert_eq!(index.shards[0].0, "");
         let mut rows = 0;
-        for (i, (first, text)) in index.shards.iter().enumerate() {
-            assert!(i == 0 || text.starts_with(&format!("{first}\t")));
+        let mut before = "";
+        for (i, (key, text)) in index.shards.iter().enumerate() {
+            // The key is a start of the first name and sorts after the
+            // name before, so both names find their own shard by it.
+            let first = text.split_once('\t').unwrap().0;
             assert!(i == 0 || defs::starts_bucket(first));
+            assert!(i == 0 || (first.starts_with(key.as_str()) && before < key.as_str()));
             let last = text.lines().last().unwrap().split_once('\t').unwrap().0;
+            before = last;
             assert_eq!(
                 find(text, last, 1025).unwrap(),
                 [FileUse { file: 7, lines: 1 }]
