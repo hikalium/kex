@@ -16,7 +16,8 @@
 # and GITHUB_STEP_SUMMARY.
 set -euo pipefail
 
-data=$1
+# wrangler runs in the directory of this script.
+data=$(cd "$1" && pwd)
 data_url=${DATA_URL:-}
 : "${CLOUDFLARE_API_TOKEN:?the repository secret CLOUDFLARE_API_TOKEN is not set}"
 : "${CLOUDFLARE_ACCOUNT_ID:?the repository secret CLOUDFLARE_ACCOUNT_ID is not set}"
@@ -24,6 +25,7 @@ data_url=${DATA_URL:-}
 [ "$data" = --check ] || : "${KEX_INGEST:?}"
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
 api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
 wrangler() { (cd "$here" && npx --no-install wrangler "$@"); }
 

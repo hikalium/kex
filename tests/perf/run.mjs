@@ -136,10 +136,13 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     return {
       context, page, errors,
       arm: expect => page.evaluate(expect => window.__kex.arm(expect), expect),
-      done: () => Promise.race([
-        page.evaluate(() => window.__kex.done),
-        new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out after ${timeout} ms`)), timeout)),
-      ]),
+      done() {
+        let timer;
+        const late = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Timed out after ${timeout} ms`)), timeout);
+        });
+        return Promise.race([page.evaluate(() => window.__kex.done), late]).finally(() => clearTimeout(timer));
+      },
       // Bytes on the wire, headers included, for requests finished since `since`.
       async transfer(since = 0) {
         while (pending.size) await new Promise(resolve => setTimeout(resolve, 5));
@@ -220,8 +223,8 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     await session.page.keyboard.press('Escape');
     await session.settle();
     // Focus starts the fetch of the path index. Type at once, so that the fetch is part of the search.
-    await session.page.focus('#query');
     const since = session.mark();
+    await session.page.focus('#query');
     await session.arm({...target, results:true, event:'input'});
     await session.page.keyboard.insertText(target.symbol);
     return {ms:await session.done(), ...await session.transfer(since)};

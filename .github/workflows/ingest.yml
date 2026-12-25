@@ -97,6 +97,13 @@ jobs:
             xargs -r -P 8 -I{} bash -c 'get "$1"' _ {} < "$RUNNER_TEMP/missing"
           done
           target/release/kex-ingest verify --out "$DATA" $ALL
+      # The keys of the two caches below change once a week, so each cache
+      # is saved again weekly and a run fetches at most a week of commits on
+      # top of it. A key per run would save 1.8 GB a day and push the other
+      # caches out of the 10 GB the repository may keep.
+      - name: Name this week's caches of the history
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
       # Commits and trees of the whole history, about 1.8 GB. With the cache
       # a run fetches only what is new. The history comes from the GitHub
       # mirrors because git.kernel.org ignores --filter=blob:none and sends
@@ -104,15 +111,10 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/linux-history.git
-          key: linux-history-blobless-${{ github.run_id }}
+          key: linux-history-blobless-${{ steps.week.outputs.week }}
           restore-keys: linux-history-blobless-
       # The whole history with file contents, about 5.3 GB, which git blame
-      # reads for the line indexes. The key changes once a week, so the
-      # cache is saved again weekly and a run fetches at most a week of
-      # commits on top of it.
-      - name: Name this week's cache of the full history
-        id: week
-        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      # reads for the line indexes.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/linux-lines.git

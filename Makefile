@@ -1,5 +1,7 @@
 .DEFAULT_GOAL := build
 .PHONY: build serve check pages perf history lines
+# A recipe that fails leaves no target behind that looks up to date.
+.DELETE_ON_ERROR:
 
 # Linux v6.12 without its history, which kex-build and the tests read.
 target/linux.git/kex-v6.12:
