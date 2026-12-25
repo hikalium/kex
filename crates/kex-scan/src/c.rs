@@ -188,18 +188,23 @@ pub fn scan(src: &[u8]) -> FileScan {
     // `static const struct ops name;` before `… name = {…};` only announces
     // the variable. It is dropped when the same condition holds for both.
     let mut defs = parser.defs;
-    let initialized: HashSet<(String, u32)> = defs
-        .iter()
-        .enumerate()
-        .filter(|(i, def)| def.kind == DefKind::Variable && !parser.tentative.contains(i))
-        .map(|(_, def)| (def.name.clone(), def.cond))
-        .collect();
-    let mut index = 0;
-    defs.retain(|def| {
-        let tentative = parser.tentative.binary_search(&index).is_ok();
-        index += 1;
-        !(tentative && initialized.contains(&(def.name.clone(), def.cond)))
-    });
+    let tentative = parser.tentative;
+    if !tentative.is_empty() {
+        let is_tentative = |i: usize| tentative.binary_search(&i).is_ok();
+        let initialized: HashSet<(&str, u32)> = defs
+            .iter()
+            .enumerate()
+            .filter(|(i, def)| def.kind == DefKind::Variable && !is_tentative(*i))
+            .map(|(_, def)| (def.name.as_str(), def.cond))
+            .collect();
+        let keep: Vec<bool> = defs
+            .iter()
+            .enumerate()
+            .map(|(i, def)| !(is_tentative(i) && initialized.contains(&(&*def.name, def.cond))))
+            .collect();
+        let mut keep = keep.into_iter();
+        defs.retain(|_| keep.next().unwrap_or(true));
+    }
     defs.sort_by(|a, b| (a.line, a.kind, &a.name).cmp(&(b.line, b.kind, &b.name)));
     defs.dedup_by(|a, b| a.line == b.line && a.kind == b.kind && a.name == b.name);
     FileScan {
