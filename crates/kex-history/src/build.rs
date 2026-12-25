@@ -3,9 +3,7 @@
 //! Nothing here reads Git or compresses: the caller passes the commits in
 //! and gets shard texts back.
 
-use crate::index::{
-    Commit, Kind, PathLog, Ref, Root, Shard, Span, Target, Touch, full_id, mail_slot,
-};
+use crate::index::{Commit, Kind, PathLog, Ref, Root, Shard, Span, Target, full_id, mail_slot};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Limits that keep any single shard small enough to fetch on demand.
@@ -266,40 +264,8 @@ pub fn build(
         close(&mut shard, first)?;
     }
 
-    // Commit shards, chosen by the leading hex digits of the ID.
-    let digits = digits_for(commits.len(), options.commits_per_shard);
-    let slot = |id: &str| usize::from_str_radix(&id[..digits], 16).expect("validated ID");
-    let mut groups: Vec<Shard> = vec![Shard::default(); 1 << (4 * digits)];
-    let mut order: Vec<usize> = (0..commits.len()).collect();
-    order.sort_unstable_by(|&a, &b| commits[a].id.cmp(&commits[b].id));
-    for n in order {
-        let c = &commits[n];
-        if !full_id(&c.id) {
-            return Err(unwritable(&c.id));
-        }
-        for r in &c.refs {
-            if r.kind == Kind::BackportOf && full_id(&r.target) {
-                groups[slot(&r.target)]
-                    .aliases
-                    .push((r.target.clone(), c.id.clone()));
-            }
-        }
-        let keep = c.paths.len().min(options.commit_paths);
-        let paths: Vec<Touch> = c.paths[..keep].to_vec();
-        groups[slot(&c.id)].commits.push(Commit {
-            more_paths: c.paths.len() - keep,
-            paths,
-            ..c.clone()
-        });
-    }
-    let mut commit_shards = Vec::with_capacity(groups.len());
-    for (n, mut group) in groups.into_iter().enumerate() {
-        group.aliases.sort_unstable();
-        group.aliases.dedup();
-        let text = group
-            .write()
-            .ok_or_else(|| unwritable(&format!("commit shard {n:x}")))?;
-        commit_shards.push(text);
+    if let Some(c) = commits.iter().find(|c| !full_id(&c.id)) {
+        return Err(unwritable(&c.id));
     }
 
     // Mail shards, chosen by a hash of the Message-ID.
@@ -328,8 +294,37 @@ pub fn build(
         mail_shards.push(text);
     }
 
+    // Commit shards, chosen by the leading hex digits of the ID.
+    let count = commits.len();
+    let digits = digits_for(count, options.commits_per_shard);
+    let slot = |id: &str| usize::from_str_radix(&id[..digits], 16).expect("validated ID");
+    let mut groups: Vec<Shard> = vec![Shard::default(); 1 << (4 * digits)];
+    commits.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+    for mut c in commits {
+        for r in &c.refs {
+            if r.kind == Kind::BackportOf && full_id(&r.target) {
+                groups[slot(&r.target)]
+                    .aliases
+                    .push((r.target.clone(), c.id.clone()));
+            }
+        }
+        let keep = c.paths.len().min(options.commit_paths);
+        c.more_paths = c.paths.len() - keep;
+        c.paths.truncate(keep);
+        groups[slot(&c.id)].commits.push(c);
+    }
+    let mut commit_shards = Vec::with_capacity(groups.len());
+    for (n, mut group) in groups.into_iter().enumerate() {
+        group.aliases.sort_unstable();
+        group.aliases.dedup();
+        let text = group
+            .write()
+            .ok_or_else(|| unwritable(&format!("commit shard {n:x}")))?;
+        commit_shards.push(text);
+    }
+
     Ok(Built {
-        commits: commits.len(),
+        commits: count,
         mails,
         digits,
         path_shards,
@@ -341,7 +336,7 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::find_mail;
+    use crate::index::{Touch, find_mail};
 
     fn id(n: usize) -> String {
         format!("{n:04x}").repeat(10)
