@@ -305,3 +305,16 @@ fn lists_definition_candidates_and_ranks_them_for_an_architecture() {
         (1, "kex: not found: definition index of v1\n")
     );
 }
+
+/// A reader that goes away, as in `kex ... | head`, is not a failure.
+#[test]
+fn a_closed_pipe_is_not_an_error() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_kex"))
+        .arg("--help")
+        .stdout(writer)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+}
