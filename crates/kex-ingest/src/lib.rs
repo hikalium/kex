@@ -951,11 +951,22 @@ fn update(
     let mut builds = Vec::new();
     for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
         commits[at] = fetch(git_dir, &p.url, &p.target.refname, Without::History)?;
-        builds.push((
-            series::is_base(&p.target.series),
-            format!("{}={}", p.target.series, commits[at]),
-        ));
+        builds.push((series::is_base(&p.target.series), at));
     }
+    // A series before its first point release, and `master` on the day of
+    // a release, are at the commit of their base. The release list holds a
+    // commit once, so it gets the name and the indexes of the series.
+    let heads: Vec<&String> = (builds.iter())
+        .filter(|(is_base, _)| !is_base)
+        .map(|(_, at)| &commits[*at])
+        .collect();
+    let builds: Vec<(bool, String)> = (builds.iter())
+        .filter(|(is_base, at)| !(*is_base && heads.contains(&&commits[*at])))
+        .map(|&(is_base, at)| {
+            let name = format!("{}={}", planned[at].target.series, commits[at]);
+            (is_base, name)
+        })
+        .collect();
     // A branch can move between `plan` and the fetch, onto a commit that is
     // already published under another name; kex-build then skips it.
     if !builds.is_empty() {

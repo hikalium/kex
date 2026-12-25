@@ -750,3 +750,46 @@ fn fetches_mail_and_keeps_its_index_on_the_latest_master() {
     assert!(!world.deletes().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_series_at_the_commit_of_its_base_is_published_as_the_series() {
+    let dir = std::env::temp_dir().join(format!("kex-ingest-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    wrapper(&dir, "kex-build");
+
+    // The day of a release: master is v7.4, and 7.4 has no point release.
+    git(&source, &["init", "-q", "-b", "master"]);
+    let head = commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v7.4", "v7.4"]);
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    std::fs::write(
+        dir.join("releases.json"),
+        r#"{"latest_stable":{"version":"7.4"},"releases":[
+            {"moniker":"mainline","version":"7.4","iseol":false},
+            {"moniker":"longterm","version":"7.4","iseol":false}]}"#,
+    )
+    .unwrap();
+    let (code, _, err) = world.run("update", &["--with-bases"]);
+    assert_eq!(code, 0, "{err}");
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    let rows: Vec<&str> = list.lines().filter(|l| l.contains(&head)).collect();
+    // One row, named for a series and so with the indexes of a series.
+    assert_eq!(rows.len(), 1, "{list}");
+    assert!(rows[0].starts_with(&format!("master\t{head}\t")), "{list}");
+    assert!(rows[0].contains("\tdefs:"), "{list}");
+
+    // The next run finds every target published.
+    let (code, out, err) = world.run("plan", &["--with-bases"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        out.lines().all(|line| line.ends_with("\tpublished")),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
