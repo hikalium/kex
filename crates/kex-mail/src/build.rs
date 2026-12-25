@@ -42,11 +42,14 @@ const NONE: u32 = u32::MAX;
 /// lists is in the archive of each. The result is in order of time.
 pub fn unique(mut records: Vec<Record>, deleted: &HashSet<String>) -> Vec<Record> {
     records.sort_by_key(|r| r.time);
-    let mut seen: HashSet<String> = HashSet::with_capacity(records.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(records.len());
+    let keep: Vec<bool> = records
+        .iter()
+        .map(|r| !deleted.contains(&r.id) && seen.insert(&r.id))
+        .collect();
+    let mut keep = keep.into_iter();
+    records.retain(|_| keep.next() == Some(true));
     records
-        .into_iter()
-        .filter(|r| !deleted.contains(&r.id) && seen.insert(r.id.clone()))
-        .collect()
 }
 
 /// For every record the record it answers, with loops cut: a mail on a loop
