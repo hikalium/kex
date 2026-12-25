@@ -135,7 +135,12 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     at: usize,
     config: &'a Config,
+    depth: u32,
 }
+
+/// Parentheses, unary operators and `?:` nested deeper than this are not
+/// read: the parser recurses, and the text comes from a source file.
+const MAX_DEPTH: u32 = 200;
 
 type Value = Option<i64>;
 
@@ -241,14 +246,24 @@ impl Parser<'_> {
         }
     }
 
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, ()>) -> Result<Value, ()> {
+        if self.depth == MAX_DEPTH {
+            return Err(());
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
     fn ternary(&mut self) -> Result<Value, ()> {
         let test = self.binary(1)?;
         if !self.eat("?") {
             return Ok(test);
         }
-        let yes = self.ternary()?;
+        let yes = self.nested(Self::ternary)?;
         self.expect(":")?;
-        let no = self.ternary()?;
+        let no = self.nested(Self::ternary)?;
         Ok(match truth(test) {
             Some(true) => yes,
             Some(false) => no,
@@ -273,19 +288,19 @@ impl Parser<'_> {
 
     fn unary(&mut self) -> Result<Value, ()> {
         if self.eat("!") {
-            return Ok(int(truth(self.unary()?).map(|b| !b)));
+            return Ok(int(truth(self.nested(Self::unary)?).map(|b| !b)));
         }
         if self.eat("~") {
-            return Ok(self.unary()?.map(|v| !v));
+            return Ok(self.nested(Self::unary)?.map(|v| !v));
         }
         if self.eat("-") {
-            return Ok(self.unary()?.map(i64::wrapping_neg));
+            return Ok(self.nested(Self::unary)?.map(i64::wrapping_neg));
         }
         if self.eat("+") {
-            return self.unary();
+            return self.nested(Self::unary);
         }
         if self.eat("(") {
-            let v = self.ternary()?;
+            let v = self.nested(Self::ternary)?;
             self.expect(")")?;
             return Ok(v);
         }
@@ -377,6 +392,7 @@ pub fn eval(cond: &str, config: &Config) -> Verdict {
         tokens,
         at: 0,
         config,
+        depth: 0,
     };
     match parser.ternary() {
         Ok(v) if parser.at == parser.tokens.len() => match truth(v) {
@@ -467,5 +483,10 @@ mod tests {
         for text in ["defined(", "&& 1", "1 1", "a @ b", "(1", "f(1"] {
             assert_eq!(eval(text, &c), Unreadable, "{text}");
         }
+        for open in ["(", "!", "1 ? "] {
+            assert_eq!(eval(&open.repeat(200_000), &c), Unreadable, "{open}");
+        }
+        let nested = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert_eq!(eval(&nested, &c), True);
     }
 }
