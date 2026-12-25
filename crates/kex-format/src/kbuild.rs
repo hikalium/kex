@@ -11,9 +11,9 @@
 //! empty path. All rules of a path are in the bucket of the last row whose
 //! path is not greater.
 
-use crate::defs::{fnv1a, number, parse_table_of};
+use crate::defs::{fnv1a, parse_table_of};
 use crate::index::valid_path;
-use crate::site::Location;
+use crate::site::{Location, number};
 
 pub use crate::defs::{bucket_of, format_table_row};
 
