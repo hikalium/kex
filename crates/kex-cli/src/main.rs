@@ -7,10 +7,9 @@ fn main() {
     let stderr = std::io::stderr();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let code = kex_cli::run(&args, data.as_deref(), &mut out, &mut stderr.lock());
-    let flushed = out.flush();
-    std::process::exit(if flushed.is_err() && code == 0 {
-        3
-    } else {
-        code
-    });
+    // As in `run`, a reader that went away is not a failure.
+    let lost = out
+        .flush()
+        .is_err_and(|e| e.kind() != std::io::ErrorKind::BrokenPipe);
+    std::process::exit(if lost && code == 0 { 3 } else { code });
 }
