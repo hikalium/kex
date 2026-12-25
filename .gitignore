@@ -26,3 +26,4 @@ rustc-ice-*.txt
 /node_modules/
 /crates/kex-core/lean/.lake/
 /crates/kex-core/target/
+/deploy/wrangler/node_modules/

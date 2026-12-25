@@ -5,9 +5,11 @@ name: Ingest kernel series
 # under each, a history index for every commit and a line index for every
 # series. See docs/ingest.md.
 #
-# Until a data site exists (repository variable KEX_DATA_URL), a run starts
-# from an empty directory, builds every series and only reports what it would
-# upload. Nothing leaves the runner.
+# A run publishes to Cloudflare Pages when it is scheduled or started with
+# `publish`. Any other run only reports what it would upload, and nothing
+# leaves the runner. Until a data site exists (repository variable
+# KEX_DATA_URL), scheduled runs are off and a manual run starts from an
+# empty directory and builds every series.
 
 on:
   schedule:
@@ -20,6 +22,14 @@ on:
         default: false
       full_restore:
         description: Download every published file first, not only the ones kex-build needs
+        type: boolean
+        default: false
+      publish:
+        description: Publish the result to Cloudflare Pages (KEX_PAGES_PROJECT); downloads the whole site first
+        type: boolean
+        default: false
+      replace_site:
+        description: With publish and without KEX_DATA_URL, replace a site that already has a deployment
         type: boolean
         default: false
       fetch_mail:
@@ -48,11 +58,19 @@ jobs:
     env:
       DATA: ${{ github.workspace }}/target/data
       DATA_URL: ${{ vars.KEX_DATA_URL }}
-      ALL: ${{ inputs.full_restore && '--all' || '' }}
+      PUBLISH: ${{ (inputs.publish || github.event_name == 'schedule') && vars.KEX_PAGES_PROJECT != '' }}
+      # A Pages deployment is the whole site, so a run that publishes needs
+      # every published file.
+      ALL: ${{ (inputs.full_restore || inputs.publish || github.event_name == 'schedule') && '--all' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The data, three kernel repositories and the build need about 25 GB.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE" | tail -1
       - name: Build the builders and kex-ingest
         run: |
           rustup toolchain install # the version of rust-toolchain.toml
@@ -146,6 +164,17 @@ jobs:
             echo "Files to delete, the indexes of commits that are no longer the latest: $(wc -l < "$RUNNER_TEMP/delete")."
             echo "Files on the site after this run: $(wc -l < "$DATA/ingest/files") of 20000."
           } >> "$GITHUB_STEP_SUMMARY"
-      # The upload to the data site goes here. It sends the files named in
-      # $RUNNER_TEMP/upload in that order, so `releases` arrives last, and
-      # then removes the files named in $RUNNER_TEMP/delete.
+      # The files of $RUNNER_TEMP/delete are already gone from $DATA, and a
+      # deployment switches the whole site at once, so neither list is used
+      # here: readers see the old site or the new one.
+      - name: Publish to Cloudflare Pages
+        if: env.PUBLISH == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.KEX_PAGES_PROJECT }}
+          REPLACE_SITE: ${{ inputs.replace_site }}
+          KEX_INGEST: ${{ github.workspace }}/target/release/kex-ingest
+        run: |
+          npm ci --ignore-scripts --prefix deploy/wrangler
+          deploy/wrangler/publish.sh "$DATA"

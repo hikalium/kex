@@ -1,0 +1,8 @@
+{
+  "name": "kex-data-publish",
+  "private": true,
+  "description": "Pins the wrangler that publishes the kex data directory to Cloudflare Pages",
+  "devDependencies": {
+    "wrangler": "4.177.0"
+  }
+}
