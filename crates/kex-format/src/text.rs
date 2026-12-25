@@ -17,11 +17,15 @@ impl Text {
     pub fn decode(kind: &str, bytes: Vec<u8>) -> Option<Self> {
         let text = match kind {
             "hex" => {
-                let mut text = String::new();
+                const DIGITS: &[u8; 16] = b"0123456789abcdef";
+                let rows = bytes.len().div_ceil(16);
+                let mut text = String::with_capacity(rows * 11 + bytes.len() * 3);
                 for (i, row) in bytes.chunks(16).enumerate() {
                     write!(text, "{:08x}  ", i * 16).unwrap();
-                    for byte in row {
-                        write!(text, "{byte:02x} ").unwrap();
+                    for &byte in row {
+                        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+                        text.push(char::from(DIGITS[usize::from(byte & 15)]));
+                        text.push(' ');
                     }
                     text.push('\n');
                 }
@@ -102,6 +106,11 @@ mod tests {
         let hex = Text::decode("hex", (0..18).collect()).unwrap();
         assert_eq!(hex.len(), 2);
         assert_eq!(hex.line(2), "00000010  10 11 ");
+        let all = Text::decode("hex", (0..=255).collect()).unwrap();
+        for (row, first) in (0..=255u8).step_by(16).enumerate() {
+            let bytes: String = (first..=first + 15).map(|b| format!("{b:02x} ")).collect();
+            assert_eq!(all.line(row + 1), format!("{first:08x}  {bytes}"));
+        }
         let latin = Text::decode("bytes", vec![b'a', 0xe9, b'\n']).unwrap();
         assert_eq!(latin.line(1), "a\u{e9}");
         assert_eq!(
