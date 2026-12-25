@@ -1,6 +1,7 @@
 //! Definition candidates of a name, read from the published definition index
 //! (`docs/format.md`, "Definition index"): the table of a commit and one bucket.
 
+use crate::render::escape;
 use crate::source::Location;
 use kex_format::site::Location as Object;
 use kex_format::{address, defs};
@@ -129,11 +130,6 @@ pub fn rank(mut rows: Vec<Candidate>, here: &str) -> (Vec<Candidate>, bool) {
     (rows, direct)
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
 fn mark(kind: &str) -> &'static str {
     match kind {
         "function" => "ƒ",
