@@ -1053,8 +1053,10 @@ fn update(
 /// `verify` and `missing`: both compare local files with the list.
 fn check(options: &Options, print_missing: bool, stdout: &mut dyn Write) -> Result<(), Failure> {
     let out = need(&options.out, "--out")?;
-    let list =
+    let mut list =
         listing(out)?.ok_or_else(|| format!("{} has no {}", out.display(), files::LISTING))?;
+    // A restore has no way to fetch what the delivery target does not serve.
+    list.retain(|path, _| files::is_served(path));
     let absent = files::verify(&list, &files::scan(out)?)?;
     // The chunks with the tables that `prune` reads. They are known once
     // the release list is there, so a restore asks twice.

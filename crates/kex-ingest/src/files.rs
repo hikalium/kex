@@ -249,6 +249,13 @@ pub fn stage(published: &Listing, local: &Listing) -> Result<Staged, String> {
     Ok(Staged { listing, upload })
 }
 
+/// Whether the delivery target serves the file. Cloudflare Pages reads
+/// `_headers` as its configuration and answers 404 for it, so a restore
+/// cannot fetch it and each run copies it from the repository instead.
+pub fn is_served(path: &str) -> bool {
+    path != "_headers"
+}
+
 /// Compares local files with the list. Returns the paths that are listed
 /// but absent locally, and fails on the first file whose bytes differ.
 pub fn verify(listing: &Listing, local: &Listing) -> Result<Vec<String>, String> {
@@ -349,6 +356,7 @@ mod tests {
         assert_eq!(staged.listing["releases"], file(4, 30));
         assert!(is_state("build/uses/0123") && is_mutable("build/uses/0123"));
         assert!(is_state("releases") && !is_state("_headers") && !is_state("pack/0"));
+        assert!(is_served("releases") && is_served("pack/0") && !is_served("_headers"));
         assert!(!is_mutable("pack/0") && !is_mutable("ingest/files"));
         // A second run with nothing new uploads nothing.
         let again = stage(&staged.listing, &local).unwrap();

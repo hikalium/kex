@@ -72,7 +72,7 @@ kex-files 1
 
 `kex-build` が前回の実行から必要とするのは `releases` と、`build/` の下にある記録（`build/blobs`、`build/tables`、`build/index` など）だけで、チャンクは要りません。索引を落とす手順は、`releases` のタグが指す表（定義の索引の表、参照の索引の表、履歴の索引のルートなど）を読むので、その表を含むチャンクだけが要ります（Linux の 2 系列で 24 個、24 MB）。
 
-ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得します。これを 2 回行います。表を含むチャンクは `releases` を読んで初めて決まるので、`missing` は 1 回目に `releases` と `build/` の下のファイルを、2 回目にそのチャンクを挙げます。その後 `kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
+ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得します。これを 2 回行います。表を含むチャンクは `releases` を読んで初めて決まるので、`missing` は 1 回目に `releases` と `build/` の下のファイルを、2 回目にそのチャンクを挙げます。その後 `kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。 `_headers` は Cloudflare Pages が設定として読み、ファイルとしては配信しない（404 を返す）ため、`missing` と `verify` の対象から外し、実行のたびにリポジトリの `deploy/data/_headers` から置きます。
 
 ## 配信先への送信
 
