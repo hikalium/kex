@@ -59,8 +59,7 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends \
             clang lld llvm flex bison bc libelf-dev libssl-dev
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           cargo build --release --locked -p kex-defcheck
           defcheck/fetch-linux.sh "$LINUX_REV" "$RUNNER_TEMP/linux"
           clang --version | head -n 1
@@ -97,8 +96,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends universal-ctags
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           cargo build --release --locked -p kex-defcheck
           defcheck/fetch-linux.sh "$LINUX_REV" "$RUNNER_TEMP/linux"
           ctags --version | head -n 1
@@ -129,8 +127,7 @@ jobs:
           merge-multiple: true
       - name: Build the tools
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           cargo test --locked -p kex-defcheck
           cargo build --release --locked -p kex-defcheck
       - name: Scan Linux with kex-scan

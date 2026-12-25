@@ -26,8 +26,7 @@ jobs:
           package-manager-cache: false
       - name: Prepare Rust and browser tests
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           npm ci --ignore-scripts
           echo "CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Build and verify Linux sources and the static site

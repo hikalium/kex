@@ -45,8 +45,7 @@ jobs:
           persist-credentials: false
       - name: Build kex-mail-build
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           cargo build --release --locked -p kex-mail-build
       - name: Clone and read each epoch
         run: |
