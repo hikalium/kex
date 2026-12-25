@@ -30,11 +30,7 @@ pub struct Uses<'r, 's> {
 }
 
 fn location(row: &str) -> Option<Location> {
-    let mut fields = row.split(' ').map(|n| {
-        n.parse()
-            .ok()
-            .filter(|parsed: &u64| parsed.to_string() == n)
-    });
+    let mut fields = row.split(' ').map(crate::number);
     let (offset, packed, size) = (fields.next()??, fields.next()??, fields.next()??);
     kex_format::checked::location_end(offset, packed, size, 1)?;
     (fields.next().is_none() && size != 0).then_some(Location {
