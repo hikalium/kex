@@ -1,7 +1,9 @@
 //! Writing an index.
 
 use crate::bits::{encode_postings, put_varint, varint};
+use kex_format::parallel;
 use kex_format::site::Location;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
@@ -215,125 +217,275 @@ struct List {
     gaps: Vec<u8>,
 }
 
-/// Builds an index. `pass` must call its argument once per document, in
-/// document order, and is run several times: once per gram length to learn
-/// which grams are common, then once to collect posting lists. A document
-/// that must not be searched, such as a binary file, is passed as empty
-/// bytes so that later documents keep their numbers.
+/// What one pass over the documents looks for: grams of one length while
+/// the indexer learns which grams are common, then the grams to index.
+pub struct Pass {
+    common: Common,
+    longest: usize,
+    /// The gram length being counted; `None` in the last pass.
+    counting: Option<usize>,
+}
+
+thread_local! {
+    /// The lower-case text and the gram table of the document a thread
+    /// works on, kept so that they are not allocated per document.
+    static SCRATCH: RefCell<(Vec<u8>, Distinct)> = RefCell::default();
+}
+
+impl Pass {
+    /// The distinct grams of one document that this pass looks for, for
+    /// [`Found::add`]. Documents can be read on several threads at once.
+    pub fn grams(&self, bytes: &[u8]) -> Vec<(u64, usize)> {
+        SCRATCH.with_borrow_mut(|(folded, distinct)| {
+            folded.clear();
+            folded.extend(bytes.iter().map(u8::to_ascii_lowercase));
+            distinct.reset(folded.len());
+            for line in lines(folded) {
+                match self.counting {
+                    Some(len) => {
+                        for at in 0..line.len().saturating_sub(len - 1) {
+                            // Count grams of this length whose every prefix
+                            // is common.
+                            let mut key = pack(line, at, 3);
+                            let mut have = 3;
+                            while have < len && self.common.has(key, have) {
+                                key |= u64::from(line[at + have]) << (56 - 8 * have);
+                                have += 1;
+                            }
+                            if have == len {
+                                distinct.add(key, len);
+                            }
+                        }
+                    }
+                    None => {
+                        for at in 0..line.len() {
+                            let Some((key, len)) = gram(line, at, &self.common, self.longest)
+                            else {
+                                break;
+                            };
+                            distinct.add(key, len);
+                        }
+                    }
+                }
+            }
+            distinct.found.clone()
+        })
+    }
+}
+
+/// The posting lists of the grams of one shard.
+type Lists = HashMap<(u64, usize), List, BuildHasherDefault<Multiply>>;
+
+/// Which of `shards` maps holds the list of a gram.
+fn shard(key: u64, len: usize, shards: usize) -> usize {
+    bucket(key ^ len as u64) % shards
+}
+
+/// Grams that wait in [`Found`] before they are added to the lists.
+const HELD: usize = 1 << 22;
+
+/// What the passes have found so far.
+pub struct Found {
+    /// Documents per bucket of the gram length being counted.
+    counts: Vec<u32>,
+    /// The posting lists, in one map per processor so that each can be
+    /// filled on a thread of its own.
+    lists: Vec<Lists>,
+    /// Documents added in the last pass.
+    docs: u32,
+    /// The grams of the last documents, which are not in `lists` yet.
+    waiting: Vec<Vec<(u64, usize)>>,
+    held: usize,
+}
+
+impl Found {
+    /// Adds what [`Pass::grams`] returned for the next document. Every
+    /// pass must add the same documents in the same order.
+    ///
+    /// # Panics
+    /// Panics at more than 2^32 documents.
+    pub fn add(&mut self, grams: Vec<(u64, usize)>) {
+        if !self.counts.is_empty() {
+            for (key, _) in grams {
+                self.counts[bucket(key)] += 1;
+            }
+            return;
+        }
+        self.docs = self.docs.checked_add(1).expect("fewer than 2^32 documents");
+        self.held += grams.len();
+        self.waiting.push(grams);
+        if self.held >= HELD {
+            self.settle();
+        }
+    }
+
+    /// Moves the waiting grams into the lists, each map on its own thread.
+    fn settle(&mut self) {
+        let first = self.docs - self.waiting.len() as u32;
+        let (waiting, shards) = (&self.waiting, self.lists.len());
+        let fill = |s: usize, lists: &mut Lists| {
+            for (doc, grams) in (first..).zip(waiting) {
+                for &(key, len) in grams.iter().filter(|g| shard(g.0, g.1, shards) == s) {
+                    let list = lists.entry((key, len)).or_default();
+                    put_varint(&mut list.gaps, u64::from(doc - list.next));
+                    list.next = doc + 1;
+                    list.count += 1;
+                }
+            }
+        };
+        match &mut self.lists[..] {
+            [only] => fill(0, only),
+            all => std::thread::scope(|scope| {
+                for (s, lists) in all.iter_mut().enumerate() {
+                    scope.spawn(move || fill(s, lists));
+                }
+            }),
+        }
+        self.waiting.clear();
+        self.held = 0;
+    }
+}
+
+/// Builds an index in several passes over the same documents: one per
+/// gram length to learn which grams are common, then one to collect the
+/// posting lists. In each pass, hand every document to [`Pass::grams`] and
+/// the results to [`Found::add`] in document order, then call
+/// [`Indexer::next_pass`]. A document that must not be searched, such as a
+/// binary file, is passed as empty bytes so that later documents keep
+/// their numbers.
+pub struct Indexer {
+    options: Options,
+    pass: Pass,
+    found: Found,
+}
+
+impl Indexer {
+    pub fn new(options: Options) -> Self {
+        let longest = options.longest.clamp(3, MAX_GRAM);
+        let counting = (longest > 3).then_some(3);
+        Self {
+            options,
+            pass: Pass {
+                common: Common(Vec::new()),
+                longest,
+                counting,
+            },
+            found: Found {
+                counts: vec![0; counting.map_or(0, |_| BUCKETS)],
+                lists: (0..parallel::threads()).map(|_| Lists::default()).collect(),
+                docs: 0,
+                waiting: Vec::new(),
+                held: 0,
+            },
+        }
+    }
+
+    /// What the current pass looks for, and where its results go.
+    pub fn pass(&mut self) -> (&Pass, &mut Found) {
+        (&self.pass, &mut self.found)
+    }
+
+    /// Ends the pass. False when it was the last one and the index is
+    /// ready for [`Indexer::finish`].
+    pub fn next_pass(&mut self) -> bool {
+        let Some(len) = self.pass.counting else {
+            return false;
+        };
+        let mut bits = vec![0u64; BUCKETS / 64];
+        let mut any = false;
+        for (b, count) in self.found.counts.iter_mut().enumerate() {
+            if *count > self.options.common {
+                bits[b / 64] |= 1 << (b % 64);
+                any = true;
+            }
+            *count = 0;
+        }
+        if any {
+            self.pass.common.0.push(bits);
+        }
+        // Without a common gram of this length there is none longer.
+        self.pass.counting = Some(len + 1).filter(|&next| any && next < self.pass.longest);
+        if self.pass.counting.is_none() {
+            self.found.counts = Vec::new();
+        }
+        true
+    }
+
+    /// The index of the documents of the last pass.
+    pub fn finish(mut self) -> Built {
+        self.found.settle();
+        let Found { lists, docs, .. } = &self.found;
+        let mut keys: Vec<([u8; 8], usize)> = lists
+            .iter()
+            .flat_map(Lists::keys)
+            .map(|&(key, len)| (key.to_be_bytes(), len))
+            .collect();
+        keys.sort_unstable_by(|a, b| a.0[..a.1].cmp(&b.0[..b.1]));
+        let pages: Vec<_> = keys.chunks(self.options.leaf.max(1)).collect();
+        // Each leaf with its posting lists and the number of its postings.
+        let built = parallel::map(pages.len(), |page| {
+            let page = pages[page];
+            let mut leaf = Vec::new();
+            let mut postings = Vec::new();
+            let mut pairs = 0u64;
+            let mut numbers = Vec::new();
+            let mut previous: &[u8] = &[];
+            for (bytes, len) in page {
+                let key = &bytes[..*len];
+                let gram = u64::from_be_bytes(*bytes);
+                let list = &lists[shard(gram, *len, lists.len())][&(gram, *len)];
+                numbers.clear();
+                let (mut at, mut next) = (0, 0u32);
+                while at < list.gaps.len() {
+                    let doc = next + varint(&list.gaps, &mut at).expect("written above") as u32;
+                    numbers.push(doc);
+                    next = doc + 1;
+                }
+                let encoded = encode_postings(&numbers);
+                let shared = key.iter().zip(previous).take_while(|(a, b)| a == b).count();
+                leaf.push((shared << 4 | (key.len() - shared)) as u8);
+                leaf.extend_from_slice(&key[shared..]);
+                put_varint(&mut leaf, u64::from(list.count));
+                put_varint(&mut leaf, encoded.len() as u64);
+                postings.extend_from_slice(&encoded);
+                pairs += u64::from(list.count);
+                previous = key;
+            }
+            let leaf = Leaf {
+                first: page[0].0[..page[0].1].to_vec(),
+                bytes: leaf,
+                lists: postings.len() as u64,
+            };
+            (leaf, postings, pairs)
+        });
+        let mut index = Built {
+            leaves: Vec::new(),
+            lists: Vec::new(),
+            docs: *docs,
+            grams: keys.len(),
+            postings: 0,
+        };
+        for (leaf, postings, pairs) in built {
+            index.leaves.push(leaf);
+            index.lists.extend(postings);
+            index.postings += pairs;
+        }
+        index
+    }
+}
+
+/// Builds an index on one thread. `pass` must call its argument once per
+/// document, in document order, and is run once per pass of [`Indexer`].
 pub fn index<E>(
     options: Options,
     mut pass: impl FnMut(&mut dyn FnMut(&[u8])) -> Result<(), E>,
 ) -> Result<Built, E> {
-    let mut common = Common(Vec::new());
-    let mut folded = Vec::new();
-    let mut distinct = Distinct::default();
-    let longest = options.longest.clamp(3, MAX_GRAM);
-    for len in 3..longest {
-        let mut counts = vec![0u32; BUCKETS];
-        pass(&mut |bytes| {
-            folded.clear();
-            folded.extend(bytes.iter().map(u8::to_ascii_lowercase));
-            distinct.reset(folded.len());
-            for line in lines(&folded) {
-                for at in 0..line.len().saturating_sub(len - 1) {
-                    // Count grams of this length whose every prefix is common.
-                    let mut key = pack(line, at, 3);
-                    let mut have = 3;
-                    while have < len && common.has(key, have) {
-                        key |= u64::from(line[at + have]) << (56 - 8 * have);
-                        have += 1;
-                    }
-                    if have == len {
-                        distinct.add(key, len);
-                    }
-                }
-            }
-            for &(key, _) in &distinct.found {
-                counts[bucket(key)] += 1;
-            }
-        })?;
-        let mut bits = vec![0u64; BUCKETS / 64];
-        let mut any = false;
-        for (b, &count) in counts.iter().enumerate() {
-            if count > options.common {
-                bits[b / 64] |= 1 << (b % 64);
-                any = true;
-            }
+    let mut indexer = Indexer::new(options);
+    loop {
+        let (looks_for, found) = indexer.pass();
+        pass(&mut |bytes| found.add(looks_for.grams(bytes)))?;
+        if !indexer.next_pass() {
+            return Ok(indexer.finish());
         }
-        if !any {
-            break;
-        }
-        common.0.push(bits);
     }
-
-    let mut lists: HashMap<(u64, usize), List, BuildHasherDefault<Multiply>> = HashMap::default();
-    let mut docs = 0u32;
-    pass(&mut |bytes| {
-        let doc = docs;
-        docs = doc.checked_add(1).expect("fewer than 2^32 documents");
-        folded.clear();
-        folded.extend(bytes.iter().map(u8::to_ascii_lowercase));
-        distinct.reset(folded.len());
-        for line in lines(&folded) {
-            for at in 0..line.len() {
-                let Some((key, len)) = gram(line, at, &common, longest) else {
-                    break;
-                };
-                distinct.add(key, len);
-            }
-        }
-        for &key in &distinct.found {
-            let list = lists.entry(key).or_default();
-            put_varint(&mut list.gaps, u64::from(doc - list.next));
-            list.next = doc + 1;
-            list.count += 1;
-        }
-    })?;
-
-    let mut keys: Vec<([u8; 8], usize)> = lists
-        .keys()
-        .map(|&(key, len)| (key.to_be_bytes(), len))
-        .collect();
-    keys.sort_unstable_by(|a, b| a.0[..a.1].cmp(&b.0[..b.1]));
-    let mut leaves = Vec::new();
-    let mut postings = Vec::new();
-    let mut pairs = 0u64;
-    let mut numbers = Vec::new();
-    for page in keys.chunks(options.leaf.max(1)) {
-        let mut leaf = Vec::new();
-        let before = postings.len();
-        let mut previous: &[u8] = &[];
-        for (bytes, len) in page {
-            let key = &bytes[..*len];
-            let list = &lists[&(u64::from_be_bytes(*bytes), *len)];
-            numbers.clear();
-            let (mut at, mut next) = (0, 0u32);
-            while at < list.gaps.len() {
-                let doc = next + varint(&list.gaps, &mut at).expect("written above") as u32;
-                numbers.push(doc);
-                next = doc + 1;
-            }
-            let encoded = encode_postings(&numbers);
-            let shared = key.iter().zip(previous).take_while(|(a, b)| a == b).count();
-            leaf.push((shared << 4 | (key.len() - shared)) as u8);
-            leaf.extend_from_slice(&key[shared..]);
-            put_varint(&mut leaf, u64::from(list.count));
-            put_varint(&mut leaf, encoded.len() as u64);
-            postings.extend_from_slice(&encoded);
-            pairs += u64::from(list.count);
-            previous = key;
-        }
-        leaves.push(Leaf {
-            first: page[0].0[..page[0].1].to_vec(),
-            bytes: leaf,
-            lists: (postings.len() - before) as u64,
-        });
-    }
-    Ok(Built {
-        leaves,
-        lists: postings,
-        docs,
-        grams: keys.len(),
-        postings: pairs,
-    })
 }

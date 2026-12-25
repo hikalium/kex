@@ -34,7 +34,7 @@ mod build;
 mod query;
 pub mod scan;
 
-pub use build::{Built, Leaf, Options, index};
+pub use build::{Built, Found, Indexer, Leaf, Options, Pass, index};
 pub use query::{Candidates, Lists, Plan, Root, Span};
 
 /// The index bytes contradict the format.

@@ -9,7 +9,7 @@ use kex_text::{Candidates, Malformed, Plan, Root, Span, scan};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 
-pub use kex_text::{Built, Options, fold, index};
+pub use kex_text::{Built, Indexer, Options, fold, index};
 
 /// Tag of the index's root in a row of the release list.
 pub const TAG: &str = "text";

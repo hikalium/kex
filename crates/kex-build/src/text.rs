@@ -1,7 +1,8 @@
 //! Builds the text index of one commit (see `docs/text-index.md`).
 
+use crate::ordered::ordered;
 use crate::{BlobKey, Failure, read_blobs};
-use kex_data::text::{Built, DELTA_FILES_TAG, Delta, Options, TAG, index, searched};
+use kex_data::text::{Built, DELTA_FILES_TAG, Delta, Indexer, Options, TAG, searched};
 use kex_data::{Directory, Entry, Sink, Store, Writer};
 use kex_format::site::Location;
 use std::time::Instant;
@@ -34,17 +35,37 @@ fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
 }
 
 /// The index of `files`, each with the way it is published. Git is read
-/// once per pass of the indexer.
+/// once per pass of the indexer, and the files of a pass are read on every
+/// processor.
 fn scan(git_dir: &str, files: &[(&BlobKey, &Entry)]) -> Result<Built, Failure> {
     let ids: Vec<&BlobKey> = files.iter().map(|f| f.0).collect();
-    index(Options::default(), |add| {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut indexer = Indexer::new(Options::default());
+    loop {
+        let (pass, found) = indexer.pass();
         let mut kinds = files.iter().map(|f| f.1.kind);
-        read_blobs(git_dir, &ids, |_, raw| {
-            let kind = kinds.next().expect("one blob per file");
-            add(if searched(kind) { raw } else { &[] });
-            Ok(())
-        })
-    })
+        ordered(
+            threads,
+            |emit| {
+                read_blobs(git_dir, &ids, |_, raw| {
+                    let kind = kinds.next().expect("one blob per file");
+                    emit(if searched(kind) {
+                        raw.to_vec()
+                    } else {
+                        Vec::new()
+                    })
+                })
+            },
+            |raw| pass.grams(&raw),
+            |grams| {
+                found.add(grams);
+                Ok(())
+            },
+        )?;
+        if !indexer.next_pass() {
+            return Ok(indexer.finish());
+        }
+    }
 }
 
 /// Appends the text index of a tree and returns its tags for the release

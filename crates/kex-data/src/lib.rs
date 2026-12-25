@@ -16,6 +16,7 @@ pub mod uses;
 use kex_format::checked;
 use kex_format::defs;
 use kex_format::kbuild;
+use kex_format::parallel;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::Text;
 use std::fmt;
@@ -629,44 +630,6 @@ pub fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(packed)
 }
 
-/// `make(i)` for every `i` below `count`, in order, computed on every
-/// processor.
-fn on_every_processor<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(count);
-    if threads < 2 {
-        return (0..count).map(make).collect();
-    }
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let mut made: Vec<Option<T>> = Vec::new();
-    made.resize_with(count, || None);
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= count {
-                            break done;
-                        }
-                        done.push((i, make(i)));
-                    }
-                })
-            })
-            .collect();
-        for worker in workers {
-            for (i, result) in worker.join().expect("the work does not panic") {
-                made[i] = Some(result);
-            }
-        }
-    });
-    made.into_iter()
-        .map(|result| result.expect("every index is taken once"))
-        .collect()
-}
-
 /// Buckets of an index that [`Writer`] formats and compresses together.
 const BATCH: usize = 256;
 
@@ -766,7 +729,7 @@ impl<S: Sink> Writer<S> {
     /// and compresses them on every available processor. The pack is the
     /// same as when they are appended one by one.
     pub fn append_all<B: AsRef<[u8]> + Sync>(&mut self, objects: &[B]) -> Result<Vec<Location>> {
-        let packed = on_every_processor(objects.len(), |i| pack(objects[i].as_ref()));
+        let packed = parallel::map(objects.len(), |i| pack(objects[i].as_ref()));
         objects
             .iter()
             .zip(packed)
@@ -893,7 +856,7 @@ impl<S: Sink> Writer<S> {
             .collect();
         let mut table = String::new();
         for batch in buckets.chunks(BATCH) {
-            let packed = on_every_processor(batch.len(), |i| {
+            let packed = parallel::map(batch.len(), |i| {
                 let near = batch[i][0].name;
                 let text: String = batch[i].iter().map(defs::format_def).collect();
                 if text.len() as u64 > checked::MAX_FILE {
