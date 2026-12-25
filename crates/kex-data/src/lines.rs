@@ -14,6 +14,7 @@
 //! base release, and marks the lines the base already had. [`Lines::of`]
 //! also opens the index of the base release and looks those lines up there.
 
+use crate::history::unzip;
 use crate::{Error, Memory, Result, Sink, Site, Store, Writer};
 use kex_format::site::{self, Location};
 use kex_history::index::Span;
@@ -27,11 +28,6 @@ const MAX_ROOT: usize = 16 * 1024 * 1024;
 
 /// How many indexes one release may chain through its bases.
 const MAX_CHAIN: usize = 8;
-
-fn unzip(bytes: &[u8], limit: usize, what: &str) -> Result<Vec<u8>> {
-    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)
-        .map_err(|e| Error::Data(format!("{what}: {e}")))
-}
 
 /// Where the shards of an index are.
 #[derive(Clone, Copy)]
