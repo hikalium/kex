@@ -197,6 +197,10 @@ fn scan_all(source: &Source) -> io::Result<Scanned> {
                     Ok(())
                 })();
                 drop(sender);
+                // Git may be waiting for a reader, and the writer for Git.
+                if read.is_err() {
+                    let _ = batch.kill();
+                }
                 read
             });
             let status = batch.wait()?;

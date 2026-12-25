@@ -59,6 +59,8 @@ struct Aggregate {
     pending: Option<Tok>,
     /// A `struct`, `union` or `enum` keyword seen, with the tag after it.
     keyword: Option<(DefKind, Option<Tok>)>,
+    /// The last name was an attribute that takes parentheses.
+    attribute: bool,
     paren: u32,
     /// What closing the body does to the statement at file scope; `None`
     /// for a body nested in another.
@@ -72,6 +74,7 @@ impl Aggregate {
             expect: is_enum,
             pending: None,
             keyword: None,
+            attribute: false,
             paren: 0,
             after,
         }
@@ -331,10 +334,11 @@ impl<'a> Parser<'a> {
         {
             return;
         }
-        let alts = std::mem::replace(&mut self.state.alts, vec![Vec::new()]);
+        let alts = std::mem::take(&mut self.state.alts);
         for alt in alts.iter().filter(|alt| !alt.is_empty()) {
             self.statement(alt);
         }
+        self.state.alts = alts;
         self.state.reset_statement();
     }
 
@@ -376,8 +380,10 @@ impl<'a> Parser<'a> {
                 }
                 match kind {
                     TK::Punct(b';') if self.state.paren == 0 => {
-                        let alts = std::mem::replace(&mut self.state.alts, vec![Vec::new()]);
-                        if !self.state.overflow {
+                        let alts = std::mem::take(&mut self.state.alts);
+                        if self.state.overflow {
+                            self.health.overflow += 1;
+                        } else {
                             for alt in &alts {
                                 self.statement(alt);
                             }
@@ -449,8 +455,11 @@ impl<'a> Parser<'a> {
             }
             TK::Punct(b')') => {
                 agg.paren = agg.paren.saturating_sub(1);
-                // `(struct tag){…}` is a compound literal, not a definition.
-                agg.keyword = None;
+                // `(struct tag){…}` is a compound literal, not a definition,
+                // but `struct tag __aligned(8) {…}` is one.
+                if agg.paren > 0 || !std::mem::take(&mut agg.attribute) {
+                    agg.keyword = None;
+                }
             }
             _ if agg.paren > 0 => {
                 if tok.kind == TK::Punct(b'{') {
@@ -467,15 +476,18 @@ impl<'a> Parser<'a> {
                     b"enum" => Some(DefKind::Enum),
                     _ => None,
                 };
+                agg.attribute = false;
                 if let Some(kind) = kind {
                     agg.keyword = Some((kind, None));
                 } else if let Some((_, name)) = &mut agg.keyword {
                     // In `struct __packed tag`, the tag is the last name.
                     let attribute_first =
                         name.is_some_and(|t| src[t.start as usize..].starts_with(b"__"));
-                    if name.is_none() || attribute_first {
+                    if rules::bare_attribute(text) || rules::paren_attribute(text) {
+                        agg.attribute = rules::paren_attribute(text);
+                    } else if name.is_none() || attribute_first {
                         *name = Some(tok);
-                    } else if !rules::bare_attribute(text) && !rules::paren_attribute(text) {
+                    } else {
                         agg.keyword = None;
                     }
                 }
@@ -524,14 +536,19 @@ impl<'a> Parser<'a> {
 
     /// A `{` at file scope outside parentheses: decides what it opens.
     fn open_brace(&mut self) {
-        let alts = std::mem::replace(&mut self.state.alts, vec![Vec::new()]);
+        let alts = std::mem::take(&mut self.state.alts);
         let mut class = None;
         if self.state.overflow {
+            self.health.overflow += 1;
             class = Some(Class::Function);
         } else {
             for alt in &alts {
+                // A branch without text, or with text that says nothing,
+                // leaves the choice to the others.
                 let found = self.classify(alt);
-                class.get_or_insert(found);
+                if matches!(class, None | Some(Class::Other)) {
+                    class = Some(found);
+                }
             }
         }
         self.state.alts = alts;
@@ -765,8 +782,8 @@ impl<'a> Parser<'a> {
                 && top[at].kind == TK::Ident
                 && top[at + 1].kind == TK::Ident
                 && top[at + 2].kind == TK::Punct(b'(')
-                && self.rule(self.text(&top[at + 1])).is_some()
                 && !rules::keyword(self.text(&top[at]))
+                && self.rule(self.text(&top[at + 1])).is_some()
             {
                 at += 1;
             }
@@ -968,7 +985,9 @@ impl<'a> Parser<'a> {
                 && rules::paren_attribute(self.text(&before))
             {
                 // `typeof(…) name`: the operator is the whole type.
-                bare |= self.text(&before).windows(6).any(|w| w == b"typeof");
+                // So is `_Atomic(…)`.
+                let operator = self.text(&before);
+                bare |= operator == b"_Atomic" || operator.windows(6).any(|w| w == b"typeof");
                 continue;
             }
             let close = seg[i + 1..]

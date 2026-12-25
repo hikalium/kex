@@ -386,7 +386,9 @@ fn number(text: &str) -> Option<i64> {
     } else {
         (digits, 10)
     };
-    u64::from_str_radix(digits, radix).ok().map(|v| v as i64)
+    // A number above the signed range would compare as a negative one.
+    let value = u64::from_str_radix(digits, radix).ok()?;
+    i64::try_from(value).ok()
 }
 
 impl Parser<'_> {
@@ -594,6 +596,9 @@ mod tests {
     #[test]
     fn evaluates_with_three_values() {
         assert_eq!(eval("", &config), Some(true));
+        // A number above the signed range is not taken for a negative one.
+        assert_eq!(eval("0x8000000000000000UL > 0", &config), None);
+        assert_eq!(eval("0x7fffffffffffffffUL > 0", &config), Some(true));
         assert_eq!(eval("defined(CONFIG_SMP)", &config), Some(true));
         assert_eq!(eval("!defined(CONFIG_SMP)", &config), Some(false));
         assert_eq!(

@@ -889,3 +889,39 @@ struct other VALUE;
         ]
     );
 }
+
+#[test]
+fn syntax_that_a_review_found_misread() {
+    // `_Atomic(…)` is the whole type, as `typeof(…)` is.
+    assert_eq!(c("_Atomic(int) counter;\n"), ["1 variable counter"]);
+    // An empty branch does not decide what the brace opens.
+    let src = "\
+#ifdef A
+#else
+int late(void)
+#endif
+{
+	int local;
+}
+";
+    let found = c(src);
+    assert!(
+        found.iter().any(|d| d.contains("function late")),
+        "{found:?}"
+    );
+    assert!(!found.iter().any(|d| d.contains("local")), "{found:?}");
+    // An attribute is not a tag, and one with parentheses keeps the tag.
+    let src = "\
+void f(void)
+{
+	struct __packed { int a; } anonymous;
+	struct padded __aligned(8) { int b; } named;
+}
+";
+    assert_eq!(c(src), ["1 function f", "4 struct padded"]);
+    // A comment continued over a line that ends in CR LF hides the next line.
+    assert_eq!(
+        c("// note \\\r\nint hidden;\r\nint seen;\r\n"),
+        ["3 variable seen"]
+    );
+}

@@ -101,8 +101,9 @@ impl<'a> Lexer<'a> {
     fn line_comment(&mut self) {
         while self.pos < self.src.len() && self.src[self.pos] != b'\n' {
             // A backslash at the end of a line continues the comment.
-            if self.src[self.pos] == b'\\' && self.peek(1) == b'\n' {
-                self.pos += 1;
+            let ends = usize::from(self.peek(1) == b'\r');
+            if self.src[self.pos] == b'\\' && self.peek(1 + ends) == b'\n' {
+                self.pos += 1 + ends;
                 self.line += 1;
                 self.line_pos = self.pos + 1;
             }
@@ -237,10 +238,10 @@ impl<'a> Iterator for Lexer<'a> {
             loop {
                 let c = self.peek(0);
                 // A sign belongs to the number only after an exponent.
-                let exponent = matches!(c, b'+' | b'-')
-                    && matches!(self.src[self.pos - 1], b'e' | b'E' | b'p' | b'P')
-                    && !self.src[start..self.pos].starts_with(b"0x")
-                    && !self.src[start..self.pos].starts_with(b"0X");
+                // `e` is a digit of a hexadecimal number, whose exponent is `p`.
+                let hex = matches!(&self.src[start..self.pos], [b'0', b'x' | b'X', ..]);
+                let marks: &[u8] = if hex { b"pP" } else { b"eE" };
+                let exponent = matches!(c, b'+' | b'-') && marks.contains(&self.src[self.pos - 1]);
                 if exponent || is_ident(c) || c == b'.' {
                     self.pos += 1;
                 } else {
