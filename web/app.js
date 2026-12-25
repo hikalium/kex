@@ -790,25 +790,35 @@ async function lines(text) {
     console.error(error);
   }
 }
-// A name in the search box: list its definition candidates above the other matches.
-async function named(name, turn) {
+// A name in the search box: list its definition candidates above the other matches, and below
+// them the names that start with it. The names read more of the indexes, so they are asked for
+// once the definitions and the file paths are here, and only if the same text is still typed:
+// their bytes do not hold back the lists that come first.
+function named(name, turn) {
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
-  let html;
-  try {
-    // The definitions of the name itself, then the names that start with it.
-    html = (await Promise.all([definitions(name), settle(62, name)])).filter(list => list[0] === '<').join('');
-  } catch (error) {
-    return console.error(error);
-  }
-  if (turn !== lookups || results.hidden || !html) return;
-  const block = document.createElement('template');
-  block.innerHTML = html;
-  const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
-  for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
-  results.querySelector('.chosen')?.classList.remove('chosen');
-  results.prepend(...[...block.content.children].flatMap(list => [...list.childNodes]));
-  results.querySelector('a').classList.add('chosen');
-  results.scrollTop = index = 0;
+  let last;
+  const first = definitions(name);
+  const longer = Promise.allSettled([first, paths]).then(() => turn === lookups ? settle(62, name) : '');
+  [first, longer].forEach(async (list, below) => {
+    let html;
+    try {
+      html = await list;
+    } catch (error) {
+      return console.error(error);
+    }
+    if (turn !== lookups || results.hidden || html[0] !== '<') return;
+    const block = document.createElement('template');
+    block.innerHTML = html;
+    const rows = [...block.content.firstElementChild.childNodes];
+    const links = new Set(rows.map(a => a.hash));
+    for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
+    if (below && last?.isConnected) return last.after(...rows);
+    if (!below) last = rows.at(-1);
+    results.querySelector('.chosen')?.classList.remove('chosen');
+    results.prepend(...rows);
+    results.querySelector('a').classList.add('chosen');
+    results.scrollTop = index = 0;
+  });
 }
 // A commit ID, Message-ID or lore URL in the search box: show the commits
 // and the files they changed above the ordinary matches.
