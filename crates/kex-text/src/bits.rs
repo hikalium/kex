@@ -89,6 +89,11 @@ pub fn decode_postings(bytes: &[u8], count: usize, limit: u32) -> Result<Vec<u32
         return Err(Malformed("posting list header out of range"));
     }
     let total = stream.len() * 8;
+    // A document takes its `k` remainder bits and the zero that ends the
+    // quotient, so the bytes bound the count before anything is allocated.
+    if count > total / (usize::from(k) + 1) {
+        return Err(Malformed("truncated posting list"));
+    }
     let bit = |at: usize| stream[at / 8] >> (7 - at % 8) & 1;
     let mut at = 0;
     let mut next = 0u64;
@@ -186,5 +191,7 @@ mod tests {
         assert!(decode_postings(&[32, 0], 1, 10).is_err());
         assert!(decode_postings(&[0, 0xff, 0xff], 1, 10).is_err()); // unary never ends in range
         assert!(decode_postings(&[0, 0], 9, 8).is_err()); // more documents than exist
+        // More documents than the bytes can hold: refused before any is read.
+        assert!(decode_postings(&[0, 0], u32::MAX as usize, u32::MAX).is_err());
     }
 }
