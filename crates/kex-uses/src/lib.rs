@@ -130,7 +130,11 @@ impl Builder {
     /// file that does not, or a path with a line break.
     pub fn add(&mut self, path: &str, names: &[(&str, u32)]) -> bool {
         let ordered = self.paths.last().is_none_or(|last| last.as_str() < path);
-        let Ok(file) = u32::try_from(self.paths.len()) else {
+        // The count of the files is a u32 too, so the last index stays free.
+        let Some(file) = u32::try_from(self.paths.len())
+            .ok()
+            .filter(|&n| n < u32::MAX)
+        else {
             return false;
         };
         if !ordered || path.is_empty() || path.contains(['\n', '\r']) {
@@ -232,11 +236,12 @@ fn row_uses(text: &str, mut each: impl FnMut(FileUse)) -> Option<()> {
 /// The files that mention `name`, ascending, read from the text of the
 /// shard that covers the name; empty when no file mentions it. `None`
 /// when any row of the shard is malformed, names a file at or after
-/// `files`, or the names are not in ascending order.
+/// `files`, the names are not in ascending order, or the last row has no
+/// end.
 pub fn find(shard: &str, name: &str, files: u32) -> Option<Vec<FileUse>> {
     let mut found = Vec::new();
     let mut before = "";
-    for row in shard.lines() {
+    for row in shard.strip_suffix('\n')?.split('\n') {
         let (row_name, uses) = row.split_once('\t')?;
         if !valid_name(row_name) || before >= row_name {
             return None;
@@ -259,11 +264,13 @@ pub fn find(shard: &str, name: &str, files: u32) -> Option<Vec<FileUse>> {
 /// The paths in one chunk of the path list. `None` unless the chunk holds
 /// `expected` paths in ascending order.
 pub fn path_chunk(text: &str, expected: u32) -> Option<Vec<&str>> {
-    let paths: Vec<&str> = text.lines().collect();
+    if text.is_empty() {
+        return (expected == 0).then(Vec::new);
+    }
+    let paths: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
     let ordered = paths.windows(2).all(|pair| pair[0] < pair[1]);
-    let whole = text.ends_with('\n') || text.is_empty();
-    (paths.len() == expected as usize && ordered && whole && paths.iter().all(|p| !p.is_empty()))
-        .then_some(paths)
+    let plain = |p: &&str| !p.is_empty() && !p.contains('\r');
+    (paths.len() == expected as usize && ordered && paths.iter().all(plain)).then_some(paths)
 }
 
 /// Number of paths in chunk `chunk` of a list of `files` paths; zero when
@@ -343,6 +350,7 @@ impl Delta {
         let gone = unsteps(rows.next()?, gone)?;
         let valid = head.next().is_none()
             && rows.next().is_none()
+            && base_files.checked_add(files).is_some()
             && ranks.last().is_none_or(|&rank| rank <= base_files)
             && gone.last().is_none_or(|&file| file < base_files)
             && gone.windows(2).all(|pair| pair[0] < pair[1]);

@@ -47,11 +47,11 @@ fn rice_bits(gaps: &[u32], k: u8) -> u64 {
 /// Panics unless `docs` is strictly ascending.
 pub fn encode_postings(docs: &[u32]) -> Vec<u8> {
     let mut gaps = Vec::with_capacity(docs.len());
-    let mut next = 0;
+    let mut next = 0u64;
     for &doc in docs {
-        assert!(doc >= next, "documents must ascend");
-        gaps.push(doc - next);
-        next = doc + 1;
+        assert!(u64::from(doc) >= next, "documents must ascend");
+        gaps.push((u64::from(doc) - next) as u32);
+        next = u64::from(doc) + 1;
     }
     let mean = gaps.iter().map(|&g| u64::from(g)).sum::<u64>() / gaps.len().max(1) as u64;
     // The best parameter is near log2(mean * ln 2); try its neighbours too.

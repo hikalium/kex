@@ -18,8 +18,9 @@ pub fn matches<'a>(needle: &'a [u8], bytes: &'a [u8]) -> impl Iterator<Item = Ma
     lines.filter_map(move |(n, raw)| {
         let line = raw.strip_suffix(b"\n").unwrap_or(raw);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Nothing to look for is in no line.
         let column = line
-            .windows(needle.len())
+            .windows(needle.len().max(1))
             .position(|w| w.eq_ignore_ascii_case(needle))?;
         Some(Match {
             line: n + 1,
