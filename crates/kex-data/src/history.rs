@@ -28,7 +28,8 @@ const MAX_ROOT: usize = 16 * 1024 * 1024;
 /// How many indexes one release may chain through its bases.
 const MAX_CHAIN: usize = 8;
 
-fn unzip(bytes: &[u8], limit: usize, what: &str) -> Result<Vec<u8>> {
+/// Decompresses an object stored beside the pack, of at most `limit` bytes.
+pub(crate) fn unzip(bytes: &[u8], limit: usize, what: &str) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)
         .map_err(|e| Error::Data(format!("{what}: {e}")))
 }
