@@ -114,6 +114,10 @@ fn parse_rows(text: &str, blobs: &mut HashMap<BlobKey, Stored>) -> Option<()> {
         let [id, link, offset, packed, size, lines, kind] = fields[..] else {
             return None;
         };
+        // `format_state` files a row under the first digit of its ID.
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         let at = Location {
             offset: offset.parse().ok()?,
             packed: packed.parse().ok()?,
@@ -482,5 +486,14 @@ mod tests {
         assert!(parse_state("").is_none());
         assert!(parse_state("end 5\nabc 0 1 2\n").is_none());
         assert!(parse_rows("abc 0 1 2\n", &mut read).is_none());
+    }
+
+    #[test]
+    fn a_record_row_needs_a_blob_id() {
+        for id in ["", "\u{e9}123", "g123"] {
+            let mut blobs = HashMap::new();
+            let row = format!("{id} 0 4 9 20 3 text\n");
+            assert!(parse_rows(&row, &mut blobs).is_none(), "{id:?}");
+        }
     }
 }
