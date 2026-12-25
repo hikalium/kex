@@ -18,8 +18,9 @@ use std::fmt::Write;
 const PAGE: usize = 30;
 /// Most files read in one round.
 const BATCH: usize = 6;
-/// Shards kept between lookups.
-const SHARDS: usize = 8;
+/// Shards kept between lookups: those of the widest start of a name that
+/// is counted, in both layers, and a few more.
+const SHARDS: usize = 2 * crate::defs::WIDE + 8;
 /// Longest part of a line that is shown.
 const SHOWN: usize = 160;
 
@@ -58,6 +59,17 @@ pub enum Step {
     Ready,
     /// The published index does not fit the commit.
     Invalid,
+}
+
+/// The files that mention each name that starts with what was asked.
+#[derive(Debug, PartialEq)]
+pub enum Counts {
+    /// Objects to fetch, each to hand to [`Index::deliver`] with its token.
+    Need(Vec<(At, String)>),
+    /// The number of files by name. A name that no file mentions is absent.
+    Found(BTreeMap<String, u32>),
+    /// Too many names start so for their shards to be read.
+    Wide,
 }
 
 /// One table of shards with its path list, as far as it has been fetched.
@@ -189,6 +201,68 @@ impl Index {
         self.target = self.listed() + PAGE;
     }
 
+    // Forgets what was read of another commit.
+    fn open(&mut self, commit: &str, places: Places) {
+        if self.commit != commit || self.places != Some(places) {
+            *self = Self {
+                commit: commit.into(),
+                places: Some(places),
+                ..Self::default()
+            };
+        }
+    }
+
+    /// In how many files of `commit` each name that starts with `prefix` is
+    /// mentioned, for putting the names in order. With an index laid over
+    /// another the numbers of the two layers are added, so a file that
+    /// changed counts twice. The lookup that is under way stays as it is.
+    pub fn counts(&mut self, commit: &str, places: Places, prefix: &str) -> Counts {
+        if prefix.len() < 2 || !kex_format::defs::valid_name(prefix) {
+            return Counts::Wide;
+        }
+        self.open(commit, places);
+        let mut need = Vec::new();
+        let mut wanted = Vec::new();
+        for (n, at) in Self::objects(places).into_iter().enumerate() {
+            let Some((at, _)) = at else {
+                continue;
+            };
+            let Some(table) = &self.layers[n].table else {
+                need.push((at, format!("table {n}")));
+                continue;
+            };
+            // The shard of the prefix itself, then each next one whose
+            // first name starts with the prefix.
+            let after = table.partition_point(|row| row.0.as_str() <= prefix);
+            let more = table[after..]
+                .iter()
+                .take_while(|row| row.0.starts_with(prefix));
+            let shards = &table[after.saturating_sub(1)..after + more.count()];
+            if shards.len() > crate::defs::WIDE {
+                return Counts::Wide;
+            }
+            wanted.extend(shards.iter().map(|row| row.1));
+        }
+        let missing = wanted.iter().filter(|at| self.shard(**at).is_none());
+        need.extend(missing.map(|at| (*at, format!("z {} {}", at.offset, at.size))));
+        if !need.is_empty() {
+            return Counts::Need(need);
+        }
+        let mut found = BTreeMap::new();
+        for at in wanted {
+            let rows = self.shard(at).unwrap_or_default().lines();
+            let rows = rows.filter_map(|row| row.split_once('\t'));
+            for (name, uses) in rows.skip_while(|row| row.0 < prefix) {
+                if !name.starts_with(prefix) {
+                    break;
+                }
+                // One step per file.
+                *found.entry(name.to_string()).or_insert(0) += uses.split(' ').count() as u32;
+            }
+        }
+        Counts::Found(found)
+    }
+
     /// Moves the lookup of `name` in `commit` forward. `locate` says what
     /// the commit holds at a path. On `Ready`, [`Index::section`] has the
     /// answer.
@@ -199,13 +273,7 @@ impl Index {
         name: &str,
         locate: impl Fn(&str) -> Located,
     ) -> Step {
-        if self.commit != commit || self.places != Some(places) {
-            *self = Self {
-                commit: commit.into(),
-                places: Some(places),
-                ..Self::default()
-            };
-        }
+        self.open(commit, places);
         if self.name != name {
             self.name = name.into();
             self.uses = None;
@@ -618,6 +686,72 @@ mod tests {
         assert!(index.section(loc("a.c", 1)).contains("No C source"));
         assert_eq!(site.lookup(&mut index, places, "int"), 0);
         assert_eq!(index.section(loc("a.c", 1)), "");
+    }
+
+    #[test]
+    fn counts_the_files_of_every_name_that_starts_with_what_was_asked() {
+        let files: Files = vec![
+            (
+                "a.c",
+                "struct vm_area_struct *v = vm_area_alloc(mm);\nvm_area_free(v);\n",
+            ),
+            (
+                "b.c",
+                "struct vm_area_struct *a, *b;\nvm_area_free(a);\nvm_area_free(b);\n",
+            ),
+            (
+                "c.h",
+                "struct vm_area_struct;\nint vm_flags, vmalloc_total;\n",
+            ),
+        ];
+        let changed: Files = vec![("d.c", "struct vm_area_struct *d;\n")];
+        let mut site = Site::default();
+        let delta = Delta {
+            base_files: 3,
+            ranks: vec![3],
+            gone: vec![],
+        };
+        let places = Places {
+            base: site.layer(&files),
+            files: Some(site.put(delta.format().as_bytes())),
+            delta: Some(site.layer(&changed)),
+        };
+        let mut index = Index::default();
+        let mut counts = |prefix: &str| loop {
+            match index.counts(COMMIT, places, prefix) {
+                Counts::Need(objects) => {
+                    for (at, token) in objects {
+                        let bytes = site.objects[at.offset as usize].clone();
+                        assert!(index.deliver(&token, bytes), "{token}");
+                    }
+                }
+                Counts::Found(found) => {
+                    break found
+                        .into_iter()
+                        .map(|(name, n)| format!("{name} {n}"))
+                        .collect();
+                }
+                Counts::Wide => break Vec::new(),
+            }
+        };
+        // Files, not lines, and both layers together.
+        assert_eq!(
+            counts("vm_area"),
+            ["vm_area_alloc 1", "vm_area_free 2", "vm_area_struct 4"]
+        );
+        assert_eq!(counts("vm_f"), ["vm_flags 1"]);
+        assert_eq!(counts("vm").len(), 5);
+        assert!(counts("nothing").is_empty());
+        // One letter, or text that is no name, is not counted.
+        assert_eq!(index.counts(COMMIT, places, "v"), Counts::Wide);
+        assert_eq!(index.counts(COMMIT, places, "vm area"), Counts::Wide);
+        // A lookup of one name goes on as before.
+        assert_eq!(site.lookup(&mut index, places, "vm_area_free"), 1);
+        assert!(
+            index
+                .section(loc("a.c", 1))
+                .contains("<span class='count'>3</span>")
+        );
     }
 
     #[test]

@@ -441,14 +441,57 @@ test('a name in the code or the search box leads to its definitions from the ind
   await p.waitForSelector('#results h3:text("Names that start with schedule")');
   assert.match(await p.textContent('#results h3 >> nth=0'), /definitions? of schedule$/);
   const longer = await p.locator('#results h3:text("Names that start with") ~ a .badge + span').evaluateAll(all => all.map(span => span.firstChild.data));
-  // Eight names at most, in name order; the matches of the samples follow them.
-  assert.deepEqual(longer.slice(0, 8), ['schedule_3rdack_retransmission', 'schedule_and_wake_txq', 'schedule_autocommit', 'schedule_bh',
-    'schedule_block_write', 'schedule_chk_task', 'schedule_commit', 'schedule_console_callback']);
+  // Eight names at most, those that the most files mention first; the matches of the samples follow them.
+  assert.deepEqual(longer.slice(0, 8), ['schedule_work', 'schedule_delayed_work', 'schedule_timeout', 'schedule_timeout_uninterruptible',
+    'schedule_timeout_interruptible', 'scheduler_ipi', 'schedule_tail', 'schedule_hrtimeout']);
   // The rows of the list start at its left edge.
   const edges = await p.locator('#results a').evaluateAll(all => all.map(a => Math.round(a.firstElementChild.getBoundingClientRect().x - a.getBoundingClientRect().x)));
   assert.equal(new Set(edges).size, 1, edges.join());
   await p.fill('#query', 'vm_area_struc');
   await p.waitForSelector('#results h3:text("Names that start with vm_area_struc")');
+  await p.press('#query', 'Enter');
+  await p.waitForSelector('[data-path="include/linux/mm_types.h"] .selected');
+  assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);
+});
+
+test('the start of a frequent kernel name lists that name among the first', async t => {
+  const p = await launch(t, 1440);
+  // What is typed, the name that leads the list, and names that are in it as well.
+  const frequent = [
+    ['vm_area', 'vm_area_struct', 'vm_area_alloc', 'vm_area_free'],
+    ['vm_', 'vm_area_struct', 'vm_fault', 'vm_operations_struct'],
+    ['task_', 'task_struct', 'task_pid_nr'],
+    ['sk_b', 'sk_buff', 'sk_buff_head'],
+    ['net_dev', 'net_device', 'net_device_ops'],
+    ['file_op', 'file_operations'],
+    ['inode_', 'inode_operations', 'inode_lock', 'inode_unlock'],
+    ['pt_r', 'pt_regs'],
+    ['list_for', 'list_for_each_entry', 'list_for_each_entry_safe'],
+    ['kmal', 'kmalloc', 'kmalloc_array'],
+    ['kfr', 'kfree', 'kfree_skb'],
+    ['mutex_l', 'mutex_lock', 'mutex_lock_interruptible'],
+    ['spin_lock_', 'spin_lock_irqsave', 'spin_lock_init', 'spin_lock_bh', 'spin_lock_irq'],
+    ['rcu_read', 'rcu_read_unlock', 'rcu_read_lock'],
+    ['copy_from', 'copy_from_user'],
+    ['copy_to', 'copy_to_user'],
+    ['EXPORT_SYM', 'EXPORT_SYMBOL_GPL', 'EXPORT_SYMBOL'],
+    ['module_i', 'module_init'],
+    ['container', 'container_of'],
+    ['sched', 'schedule_work', 'schedule', 'schedule_timeout'],
+    // Two letters reach thousands of names, and still the frequent ones lead.
+    ['sc', 'scatterlist', 'schedule'],
+  ];
+  for (const [typed, first, ...others] of frequent) {
+    await p.fill('#query', typed);
+    await p.waitForSelector(`#results h3:text-is("Names that start with ${typed}")`);
+    const names = await p.locator('#results h3:text("Names that start with") ~ a .badge + span').evaluateAll(all => all.slice(0, 8).map(span => span.firstChild.data));
+    assert.equal(names[0], first, `${typed}: ${names}`);
+    for (const name of others) assert.ok(names.includes(name), `${typed} lacks ${name}: ${names}`);
+    assert.ok(names.every(name => name.startsWith(typed) && name !== typed), `${typed}: ${names}`);
+  }
+  // Enter opens the definition of the first name.
+  await p.fill('#query', 'vm_area');
+  await p.waitForSelector('#results .chosen:has-text("vm_area_struct")');
   await p.press('#query', 'Enter');
   await p.waitForSelector('[data-path="include/linux/mm_types.h"] .selected');
   assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);

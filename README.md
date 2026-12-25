@@ -6,6 +6,8 @@ that last changed it and to the mailing list thread behind that commit.
 
 Try it at <https://hikalium.github.io/kex/>.
 
+![kex showing schedule() in kernel/sched/core.c of Linux v6.12](docs/screenshot.png)
+
 Every link pins a commit, a path and a line range, so it keeps pointing
 at the same lines:
 
@@ -37,16 +39,63 @@ Set `CHROMIUM` if the browser is not at `/usr/bin/chromium`.
 ```sh
 cargo build --release -p kex-cli
 alias kex=target/release/kex
-
-kex revs
-kex ls v6.12:kernel/sched
-kex cat v6.12:kernel/sched/core.c:L6775-L6788 -C 3
-kex def v6.12 __switch_to --arch arm64
-kex uses v6.12 schedule --count
-kex log v6.12:kernel/sched/core.c
-kex refs v6.12:kernel/sched/core.c
-kex thread https://lore.kernel.org/r/20230908162254.999499-4-bigeasy@linutronix.de
 ```
+
+Print lines with context:
+
+```console
+$ kex cat v6.12:kernel/sched/core.c:L6775-L6777 -C 1
+6774-
+6775:asmlinkage __visible void __sched schedule(void)
+6776:{
+6777:	struct task_struct *tsk = current;
+6778-
+```
+
+Find where a name is defined. The last columns are the Kbuild condition
+and whether the candidate applies to the architecture:
+
+```console
+$ kex def v6.12 __switch_to --arch arm64
+v6.12:arch/arm64/kernel/process.c:L572	function	__switch_to		1	applies
+v6.12:arch/arm/kernel/entry-armv.S:L511	function	__switch_to			other
+v6.12:arch/arm/kernel/entry-v7m.S:L105	function	__switch_to			other
+...
+```
+
+Find where an identifier is used (`--count` prints lines and files):
+
+```console
+$ kex uses v6.12 schedule -n 3
+arch/alpha/kernel/entry.S:557:	jsr	$26, schedule
+arch/alpha/kernel/signal.c:528:			schedule();
+arch/arc/kernel/entry-compact.S:336:	; e.g. Task'A' user-code -> L2 intr -> schedule -> 'B' user-code ret
+$ kex uses v6.12 schedule --count
+780	446
+```
+
+Find the commit that last changed a line, and its mail:
+
+```console
+$ kex log v6.12:kernel/sched/core.c:L6775
+de1474b46d889ee0367f6e71d9adfeb0711e4a8d	2023-09-08	Thomas Gleixner	sched: Extract __schedule_loop()
+	lines	L6775
+	link	https://lore.kernel.org/all/20230908162254.999499-4-bigeasy@linutronix.de/
+```
+
+Find who maintains a file, with the `MAINTAINERS` line as evidence:
+
+```console
+$ kex refs v6.12:kernel/sched/core.c
+maintained-by	maintainer	Ingo Molnar <mingo@redhat.com>	SCHEDULER	MAINTAINERS:20564
+maintained-by	maintainer	Peter Zijlstra <peterz@infradead.org>	SCHEDULER	MAINTAINERS:20564
+...
+maintained-by	list	linux-kernel@vger.kernel.org	SCHEDULER	MAINTAINERS:20564
+...
+```
+
+Other commands: `revs`, `ls`, `stat`, `verify`, `commit`, `mail`, `thread`
+and `search`.
 
 `kex` reads `target/site/data` by default. `--data` or `$KEX_DATA` names
 another directory or an `http(s)://` URL. `--json` prints one object per
