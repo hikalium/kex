@@ -545,14 +545,15 @@ fn prune(out: &Path, keep: usize, stderr: &mut dyn Write) -> Result<Vec<String>,
     let mut gone: Vec<String> = (plan.delete.iter())
         .map(|n| kex_format::site::chunk_key(*n))
         .collect();
-    // Records of commits that no later index of uses can be based on.
+    // Records of commits that no later index can be based on. A commit
+    // built in this run is not in the listing yet.
     let mut records: Vec<String> = listing(out)?.unwrap_or_default().into_keys().collect();
-    if let Ok(local) = std::fs::read_dir(out.join("build/uses")) {
+    for kind in ["build/uses", "build/defs", "build/text"] {
+        let Ok(local) = std::fs::read_dir(out.join(kind)) else {
+            continue;
+        };
         for entry in local.flatten() {
-            records.push(format!(
-                "build/uses/{}",
-                entry.file_name().to_string_lossy()
-            ));
+            records.push(format!("{kind}/{}", entry.file_name().to_string_lossy()));
         }
     }
     records.sort();
