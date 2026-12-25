@@ -338,7 +338,8 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
         let kind = fields.next()?;
         let kind = *kex_format::index::KINDS.iter().find(|k| **k == kind)?;
         let whole = fields.next().is_none() && kex_format::index::valid_path(path);
-        (whole && at.packed > 0 && at.size <= site::MAX_TABLE).then(|| Doc {
+        checked::location_end(at.offset, at.packed, at.size, 1)?;
+        whole.then(|| Doc {
             path: path.into(),
             at,
             kind,
@@ -675,5 +676,23 @@ impl TextIndex<'_, '_> {
             }
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_document_must_lie_inside_the_pack() {
+        let rows = parse_part("a.c\t7 2 9 text\nb\t0 1 0 empty\n").unwrap();
+        assert_eq!((rows[0].path.as_str(), rows[0].at.offset), ("a.c", 7));
+        for bad in [
+            "a.c\t7 0 9 text\n",
+            "a.c\t7 2 33554433 text\n",
+            "a.c\t18446744073709551615 2 9 text\n",
+        ] {
+            assert!(parse_part(bad).is_none(), "{bad:?}");
+        }
     }
 }
