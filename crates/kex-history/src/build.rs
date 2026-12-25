@@ -166,7 +166,7 @@ pub fn link_commits(commits: &mut [Commit]) -> Result<(), Error> {
             commits[target].refs.push(r);
         }
     }
-    for c in commits.iter_mut() {
+    for c in commits.iter_mut().filter(|c| c.refs.len() > 1) {
         let mut seen = HashSet::new();
         c.refs.retain(|r| seen.insert(r.clone()));
     }
@@ -193,10 +193,11 @@ pub fn build(
 
     // Path logs: positions in `commits`, newest first.
     let mut logs: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for (n, c) in commits.iter().enumerate() {
-        let mut seen: HashSet<&str> = HashSet::new();
+        seen.clear();
         for t in &c.paths {
-            if !seen.insert(&t.path) || !live(&t.path) {
+            if !live(&t.path) || !seen.insert(&t.path) {
                 continue;
             }
             let (total, list) = logs.entry(&t.path).or_default();

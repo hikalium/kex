@@ -14,6 +14,8 @@
 //!
 //! A mail shard has one line per Message-ID: `<message-id> <commit> ...`.
 
+use std::fmt::Write;
+
 /// How a commit relates to a mail, a URL or another commit.
 ///
 /// The index stores only these kinds. Each one is read mechanically from the
@@ -186,8 +188,13 @@ fn one_line(s: &str) -> bool {
     !s.contains(['\n', '\r'])
 }
 
-fn number<T: std::str::FromStr + ToString>(s: &str) -> Option<T> {
-    s.parse().ok().filter(|n: &T| n.to_string() == s)
+/// A number as the writers print it: digits after at most one `-`, with no
+/// zero before them and no `-0`.
+fn number<T: std::str::FromStr>(s: &str) -> Option<T> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let plain =
+        digits.bytes().all(|b| b.is_ascii_digit()) && !(digits.starts_with('0') && s != "0");
+    s.parse().ok().filter(|_| plain)
 }
 
 impl Shard {
@@ -203,24 +210,21 @@ impl Shard {
             if !ok {
                 return None;
             }
-            out.push_str(&format!(
-                "C {} {} {}\t{}\n",
-                c.id, c.time, c.author, c.subject
-            ));
+            let _ = writeln!(out, "C {} {} {}\t{}", c.id, c.time, c.author, c.subject);
             for r in &c.refs {
                 if r.target.is_empty() || !one_line(&r.target) {
                     return None;
                 }
-                out.push_str(&format!("{} {}\n", r.kind.tag(), r.target));
+                let _ = writeln!(out, "{} {}", r.kind.tag(), r.target);
             }
             for t in &c.paths {
                 if !matches!(t.status, 'A' | 'M' | 'D' | 'T') || !one_line(&t.path) {
                     return None;
                 }
-                out.push_str(&format!("T {} {}\n", t.status, t.path));
+                let _ = writeln!(out, "T {} {}", t.status, t.path);
             }
             if c.more_paths > 0 {
-                out.push_str(&format!("+ {}\n", c.more_paths));
+                let _ = writeln!(out, "+ {}", c.more_paths);
             }
         }
         for p in &self.paths {
@@ -231,14 +235,17 @@ impl Shard {
             if !ok {
                 return None;
             }
-            let list: Vec<String> = p.commits.iter().map(usize::to_string).collect();
-            out.push_str(&format!("P {} {} {}\n", p.total, list.join(","), p.path));
+            let _ = write!(out, "P {} ", p.total);
+            for (i, n) in p.commits.iter().enumerate() {
+                let _ = write!(out, "{}{n}", if i > 0 { "," } else { "" });
+            }
+            let _ = writeln!(out, " {}", p.path);
         }
         for (from, to) in &self.aliases {
             if !full_id(from) || !full_id(to) {
                 return None;
             }
-            out.push_str(&format!("A {from} {to}\n"));
+            let _ = writeln!(out, "A {from} {to}");
         }
         Some(out)
     }
@@ -372,7 +379,12 @@ pub fn write_mails(rows: &[(&str, Vec<&str>)]) -> Option<String> {
         if !crate::lore::valid(id) || commits.is_empty() || !commits.iter().all(|c| full_id(c)) {
             return None;
         }
-        out.push_str(&format!("{id} {}\n", commits.join(" ")));
+        out.push_str(id);
+        for c in commits {
+            out.push(' ');
+            out.push_str(c);
+        }
+        out.push('\n');
     }
     Some(out)
 }
@@ -385,12 +397,18 @@ pub fn find_mail<'a>(text: &'a str, id: &str) -> Option<Vec<&'a str>> {
     for line in text.lines() {
         let mut words = line.split(' ');
         let key = words.next()?;
-        let commits: Vec<&str> = words.collect();
-        if key.is_empty() || commits.is_empty() || !commits.iter().all(|c| full_id(c)) {
-            return None;
+        let mut count = 0;
+        for commit in words {
+            if !full_id(commit) {
+                return None;
+            }
+            count += 1;
+            if key == id {
+                found.push(commit);
+            }
         }
-        if key == id {
-            found.extend(commits);
+        if key.is_empty() || count == 0 {
+            return None;
         }
     }
     Some(found)
@@ -490,10 +508,10 @@ impl Root {
             self.digits
         );
         for (path, s) in &self.path_shards {
-            out.push_str(&format!("P {} {} {path}\n", s.packed, s.size));
+            let _ = writeln!(out, "P {} {} {path}", s.packed, s.size);
         }
         for s in &self.commit_shards {
-            out.push_str(&format!("C {} {}\n", s.packed, s.size));
+            let _ = writeln!(out, "C {} {}", s.packed, s.size);
         }
         for s in &self.mail_shards {
             out.push_str(&format!("M {} {}\n", s.packed, s.size));

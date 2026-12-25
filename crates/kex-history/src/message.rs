@@ -142,7 +142,13 @@ pub fn parse(message: &str) -> Message {
         }
     }
     // "This reverts commit <id>" may wrap, so look at the body as one line.
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Few bodies have the word at all.
+    let reverts = |w: &[u8]| w.eq_ignore_ascii_case(b"reverts");
+    let flat = if body.as_bytes().windows(7).any(reverts) {
+        body.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        String::new()
+    };
     let lower = flat.to_ascii_lowercase();
     let mut from = 0;
     while let Some(at) = lower[from..].find("reverts commit ") {
