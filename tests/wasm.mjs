@@ -111,7 +111,9 @@ test('Wasm names the commits that last changed the selected lines', async () => 
   assert.equal(run(40, version), 'ready');
   assert.equal(run(40, 'v6.6'), '');
   assert.match(run(43, hash), /aria-busy/);
-  const range = run(41, hash);
+  // The commit whose index is asked, and the bytes of its pack.
+  const [commit, range] = run(41, hash).split(' ');
+  assert.equal(commit, 'adc218676eef25575469234709c2d87185ca223a');
   assert.match(range, /^\d+-\d+$/);
   upload(Buffer.from('C broken'));
   assert.equal(run(42, hash), '');
@@ -207,4 +209,25 @@ test('Wasm reads the history index of a published commit from the data pack', as
     assert.ok(step);
   }
   assert.match(run(26), /__schedule_loop/);
+  // The line index of the same commit is in the pack as well, and replaces
+  // the one that was installed from beside it.
+  const range = root + '-L6788';
+  const before = run(43, range);
+  assert.match(before, /<span class='count'>\d+<\/span>/);
+  assert.equal(run(44, 'v6.6'), '');
+  const lines = run(44, 'v6.12');
+  assert.match(lines, /^\d+:\d+:\d+(,\d+:\d+:\d+)?$/);
+  upload(Buffer.from('not an index'));
+  assert.equal(run(45, 'v6.12'), '');
+  upload(await object(lines));
+  assert.equal(run(45, 'v6.12'), 'ready');
+  // The sample index is complete: no other index continues it.
+  assert.equal(run(46, 'v6.12'), '');
+  assert.match(run(43, range), /aria-busy/);
+  const wanted = run(41, range);
+  assert.match(wanted, /^adc218676eef25575469234709c2d87185ca223a pack \d+:\d+:\d+/);
+  upload(await object(wanted.split(' pack ')[1]));
+  assert.equal(run(42, range), 'ready');
+  assert.equal(run(41, range), '');
+  assert.equal(run(43, range), before);
 });
