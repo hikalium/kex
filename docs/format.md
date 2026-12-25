@@ -12,7 +12,8 @@ uses `Range` when the server supports it.
 | --- | --- | --- |
 | `releases` | on every build | The list of published commits. Serve it with `Cache-Control: no-cache`. |
 | `pack/<n>` | never | Chunk `n` of the pack, `n` counted from 0 in decimal. May be cached forever. A chunk that holds only indexes is deleted when no kept index needs it (see [retention.md](retention.md)); its number is not used again. |
-| `build/blobs`, `build/blobs.<hex digit>` | on every build | The builder's record. Readers do not use it. |
+| `build/blobs`, `build/blobs.new`, `build/tables.new` | on every build | The builder's records: the end of the pack, and the rows a build added. Readers do not use them. |
+| `build/blobs.<hex digit>`, `build/tables.<hex digit>` | when the new rows pass one in eight of them | The builder's records. Readers do not use them. |
 | `build/index` | when index chunks are added or deleted | The numbers of the chunks that hold only indexes (see [retention.md](retention.md)). Readers do not use it. |
 | `ingest/files` | on every build | The Git blob ID, size and path of every published file (see [ingest.md](ingest.md)). Readers do not use it. |
 | `_headers` | rarely | Cloudflare Pages headers: CORS, `Range`, and caching of `pack/<n>`. |
@@ -43,7 +44,19 @@ an older `releases` may name a file that is gone; the file never comes
 back with other bytes.
 
 A file with the same Git blob ID is stored once and shared by every commit
-that contains it.
+that contains it. So is the listing of a directory whose Git tree ID is the
+same, which means the same files and subdirectories all the way down, and a
+part of the path search index with the same text. A commit adds the files
+that changed, the listings of their directories and of the directories
+above, its directory table, and the parts of the path search index from the
+first directory that gained or lost a file. For one day of Linux master
+between two release candidates (180 files changed) that is 2.3 MB of files
+and 0.19 MB of listings and table, where writing every listing again took
+2.0 MB.
+
+Within one commit the builder writes the files, the path search index, the
+listings and the directory table, and then the indexes, so a commit ends
+one chunk file of source and one of indexes.
 
 ## `releases`
 
@@ -112,6 +125,9 @@ sorted by name as bytes. Directories are sorted by path as bytes. A
 directory without files of its own has no rows.
 
 The index is cut between directories into parts of about 256 KiB of text.
+The cuts are counted from the start, so the parts before the first
+directory that gained or lost a file are the parts of the commit before,
+and are stored once.
 Part `n` is the object that the release row names with the tag
 `paths.<n>`, `n` counted from 0, and the parts continue each other in
 order. `kex_format::paths` reads and writes them. A reader fetches all
@@ -272,11 +288,16 @@ the pack.
 - A reader rejects a list, table or listing with any malformed row rather
   than skipping the row.
 
-## `build/blobs`
+## `build/blobs` and `build/tables`
 
 ```text
-build/blobs               end <offset where the next build appends>
-build/blobs.<hex digit>   <blob ID> <1 for a symbolic link, else 0> <offset> <packed> <size> <lines> <kind>
+build/blobs                end <offset where the next build appends>
+build/blobs.<hex digit>    <blob ID> <1 for a symbolic link, else 0> <offset> <packed> <size> <lines> <kind>
+build/blobs.new            rows
+                           <rows like those of build/blobs.<hex digit>>
+build/tables.<hex digit>   <ID> <offset> <packed> <size>
+build/tables.new           rows
+                           <rows like those of build/tables.<hex digit>>
 ```
 
 `build/blobs` is one line. The rows that say where each Git blob is stored
@@ -284,6 +305,21 @@ are spread over 16 files by the first hex digit of the blob ID, sorted
 within each file, so that no file comes near the 25 MiB that Cloudflare
 Pages accepts: for Linux a row is about 71 bytes, 145,000 blobs of two
 series make 10 MB in all, and a year of updates adds about 400,000 rows.
+
+`build/tables` says where the listings and the parts of the path search
+index are, in the same 16 files. The ID of a listing is the Git ID of the
+directory's tree, and the ID of a part of the path search index is the Git
+blob ID of its text. The builder uses a row only when its `<size>` is the
+size of the text it is about to write.
+
+A build does not write the 16 files of a record again. It writes the rows
+they do not hold to `<name>.new`, after the line `rows`, sorted. When those
+rows are more than one in eight of the rows in the 16 files, it writes all
+rows to the 16 files and leaves `<name>.new` with its first line alone. A
+publisher uploads the files that changed, so a day of Linux master costs
+20 kB of records instead of 7 MB. A data directory without `build/tables`
+or the `.new` files is one from an earlier builder: the next build writes
+every listing of its commit once and shares them from then on.
 
 With `releases` and these files `kex-build` adds a commit to an existing
 data directory without the chunk files: it reuses stored blobs and writes

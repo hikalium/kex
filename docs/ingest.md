@@ -45,7 +45,7 @@ kex-ingest update --releases releases.json --git target/linux.git --out target/d
 
 1. 各系列の参照を `git ls-remote` でコミット ID に解決し、`target/data/releases` にあるコミットと比べます。`kex-ingest plan` はここまでを行い、系列ごとに `new` か `published` を表示します。
 2. `new` のコミットだけを `git fetch --depth=1` で取得します。`master` は解決と取得の間に進むことがあるため、取得できたコミットを公開します。
-3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob と表を新しいチャンクに書きます。続けて、索引のない各コミットに `kex-history-build` を、行の索引のないコミットに `kex-lines-build` を呼びます。
+3. `kex-build` を 1 回呼びます。`kex-build` は既存のチャンクを書き換えず、新しい blob、変更のあったディレクトリの一覧、ディレクトリ表を新しいチャンクに書きます。自分の記録（`build/blobs`、`build/tables`）も、増えた行だけを `.new` のファイルに書きます。1 回の更新で増える量は [retention.md](retention.md) の「1 回の更新で増える量」にあります。続けて、索引のない各コミットに `kex-history-build` を、行の索引のないコミットに `kex-lines-build` を呼びます。
 4. 各系列の最新ではなくなったコミットの索引を落とします（[retention.md](retention.md)）。`releases` からその索引のタグを除き、どの最新のコミットからも辿れない索引のチャンクを消します。ソース本文、一覧、ディレクトリ表は消しません。元のリリース（`v6.12` など）は、ほかの系列の履歴の索引が続きとして読む索引だけを残します。`--keep-indexes <n>` で系列ごとに索引を残すコミットの数を変えられ（既定は 1）、0 にすると何も消しません。
 5. データのディレクトリを公開済みファイルの一覧 `ingest/files` と比べ、送るファイルを `upload.txt` に、消すファイルを `--delete-list` のファイルに書きます。送る順序は新しいチャンク、`build/` の下のファイル、`ingest/files`、`releases` で、`releases` を最後に送れば、読む側が途中の状態を見ません。消すのは送り終えた後です。
 
@@ -70,7 +70,7 @@ kex-files 1
 
 ## 前回の状態の復元
 
-`kex-build` が前回の実行から必要とするのは `releases` と、`build/` の下にある記録（`build/blobs`、`build/index` など）だけで、チャンクは要りません。索引を落とす手順は、`releases` のタグが指す表（定義の索引の表、参照の索引の表、履歴の索引のルートなど）を読むので、その表を含むチャンクだけが要ります（Linux の 2 系列で 24 個、24 MB）。
+`kex-build` が前回の実行から必要とするのは `releases` と、`build/` の下にある記録（`build/blobs`、`build/tables`、`build/index` など）だけで、チャンクは要りません。索引を落とす手順は、`releases` のタグが指す表（定義の索引の表、参照の索引の表、履歴の索引のルートなど）を読むので、その表を含むチャンクだけが要ります（Linux の 2 系列で 24 個、24 MB）。
 
 ワークフローは配信先から `ingest/files` を取得し、`kex-ingest missing` が挙げるファイルを取得します。これを 2 回行います。表を含むチャンクは `releases` を読んで初めて決まるので、`missing` は 1 回目に `releases` と `build/` の下のファイルを、2 回目にそのチャンクを挙げます。その後 `kex-ingest verify` で一覧と照合します。`--all` を付けると全ファイルが対象になり、配信先の内容を別の環境に復元して検査できます。
 

@@ -187,8 +187,8 @@ fn publishes_new_commits_and_uploads_only_new_files() {
     );
     assert!(!dir.join("data").exists());
 
-    // The first run uploads everything, with the release list last. Files
-    // and indexes go to separate chunks.
+    // The first run uploads everything, with the release list last. Each
+    // commit has one chunk of files and tables and one of indexes.
     let (code, out, err) = world.run("update", &[]);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -202,7 +202,6 @@ fn publishes_new_commits_and_uploads_only_new_files() {
             "pack/1",
             "pack/2",
             "pack/3",
-            "pack/4",
             "build/",
             "ingest/files",
             "releases"
@@ -257,10 +256,7 @@ fn publishes_new_commits_and_uploads_only_new_files() {
     world.restore();
     assert_eq!(world.run("missing", &[]), (0, String::new(), String::new()));
     assert_eq!(world.run("verify", &[]).0, 0);
-    assert_eq!(
-        world.run("missing", &["--all"]).1,
-        "pack/0\npack/2\npack/4\n"
-    );
+    assert_eq!(world.run("missing", &["--all"]).1, "pack/0\npack/2\n");
     assert_eq!(world.run("verify", &["--all"]).0, 1);
 
     // New commits arrive on both series. The commits they replace lose
@@ -274,7 +270,7 @@ fn publishes_new_commits_and_uploads_only_new_files() {
     assert!(out.starts_with(&format!("master\t{fourth}\trefs/heads/master\tnew\n")));
     assert!(err.contains("2 older commits lost indexes"), "{err}");
     let uploads = world.uploads();
-    assert_eq!(uploads[0], "pack/5");
+    assert_eq!(uploads[0], "pack/4");
     assert_eq!(uploads[uploads.len() - 2..], ["ingest/files", "releases"]);
     // With the chunks go the builder's records of the commits that no
     // later index can be laid over.
@@ -289,7 +285,7 @@ fn publishes_new_commits_and_uploads_only_new_files() {
         assert!(list.contains(id.as_str()), "{id} in {list}");
     }
     let files = std::fs::read_to_string(dir.join("data/ingest/files")).unwrap();
-    for (path, listed) in [("pack/0", true), ("pack/1", false), ("pack/5", true)] {
+    for (path, listed) in [("pack/0", true), ("pack/1", false), ("pack/4", true)] {
         assert_eq!(files.contains(&format!(" {path}\n")), listed, "{path}");
     }
     assert!(!files.contains(&record), "{files}");

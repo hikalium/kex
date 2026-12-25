@@ -507,24 +507,38 @@ fn prune(out: &Path, keep: usize, stderr: &mut dyn Write) -> Result<Vec<String>,
     let kept = retain::newest(site.releases(), keep, |name| !series::is_base(name));
     let plan = retain::plan(&site, &index, &kept)
         .map_err(|e| format!("cannot tell which indexes are still needed: {e}"))?;
-    // kex-build's records say where every file is stored: `build/blobs`
-    // and its parts `build/blobs.<hex digit>`. None of the files may lie in
-    // a chunk that goes.
-    let parts = (0..16).map(|part| format!("build/blobs.{part:x}"));
-    for key in std::iter::once("build/blobs".to_string()).chain(parts) {
-        let Some(blobs) = read_if_present(&out.join(&key))? else {
-            continue;
-        };
-        let text = String::from_utf8(blobs).map_err(|_| format!("{key} is not UTF-8"))?;
-        for row in text.lines().filter(|row| !row.starts_with("end ")) {
-            let mut fields = row.split(' ').skip(2).map(str::parse::<u64>);
-            let (Some(Ok(offset)), Some(Ok(packed))) = (fields.next(), fields.next()) else {
-                return Err(format!("{key}: bad row {row:?}"));
+    // kex-build's records say where every file, listing and part of the
+    // path index is stored: `build/blobs` and `build/tables`, each as
+    // files named by a hex digit and one named `new`. None of those
+    // objects may lie in a chunk that goes.
+    let mut keys = vec!["build/blobs".to_string()];
+    for (name, skip) in [("build/blobs", 2), ("build/tables", 1)] {
+        for part in (0..16)
+            .map(|part| format!("{part:x}"))
+            .chain(["new".into()])
+        {
+            keys.push(format!("{name}.{part}"));
+        }
+        for key in std::mem::take(&mut keys) {
+            let Some(rows) = read_if_present(&out.join(&key))? else {
+                continue;
             };
-            if plan.deletes(offset, packed) {
-                return Err(format!(
-                    "refusing to delete index chunks: one holds the file of {row:?} in {key}"
-                ));
+            let text = String::from_utf8(rows).map_err(|_| format!("{key} is not UTF-8"))?;
+            // `end <offset>` is the first line of `build/blobs`, and `rows`
+            // that of a file named `new`.
+            let rows = text
+                .lines()
+                .filter(|row| !row.starts_with("end ") && *row != "rows");
+            for row in rows {
+                let mut fields = row.split(' ').skip(skip).map(str::parse::<u64>);
+                let (Some(Ok(offset)), Some(Ok(packed))) = (fields.next(), fields.next()) else {
+                    return Err(format!("{key}: bad row {row:?}"));
+                };
+                if plan.deletes(offset, packed) {
+                    return Err(format!(
+                        "refusing to delete index chunks: one holds the object of {row:?} in {key}"
+                    ));
+                }
             }
         }
     }

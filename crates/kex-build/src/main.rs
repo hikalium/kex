@@ -15,13 +15,19 @@
 //! indexes of a commit go into chunk files of their own, which a later run
 //! of `kex-ingest` deletes when the commit is no longer the latest of its
 //! series (see `docs/retention.md`).
+//!
+//! What a build adds is in proportion to what the commit changes: a
+//! directory with the files it had in an earlier commit shares that
+//! commit's listing, a part of the path index with the same paths is
+//! shared too, and the builder's records are written as the rows that are
+//! new (see [`record`]).
 
 use kex_data::{Directory, Entry, Sink, Store, Writer};
 use kex_format::index::valid_path;
 use kex_format::paths;
 use kex_format::site::{self, Location, Releases};
 use kex_format::text::classify;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -29,23 +35,23 @@ use std::time::Instant;
 
 mod defs;
 mod ordered;
+mod record;
 mod text;
 mod uses;
 
 /// Key of the builder's own record: where the pack ends. The rows that say
-/// where every Git blob is stored are in [`PARTS`] files beside it, named
-/// by [`part_key`], so that no file outgrows what a static host accepts.
+/// where every Git blob is stored are in the files of the [`record`] of
+/// this name beside it, so that no file outgrows what a static host
+/// accepts and a build writes only the rows it adds.
 const STATE: &str = "build/blobs";
 
-/// Number of files the blob rows are spread over, by the first hex digit
-/// of the blob ID.
-const PARTS: usize = 16;
-
-/// Key of the file with the rows of the blobs whose ID starts with hex
-/// digit `part`.
-fn part_key(part: usize) -> String {
-    format!("{STATE}.{part:x}")
-}
+/// Name of the [`record`] of the listings and the parts of the path index
+/// that the pack holds, for sharing them between commits. A row is `<ID>
+/// <offset> <packed> <size>`. The ID of a listing is the Git ID of the
+/// directory's tree, which names the files of the directory and so the
+/// rows of the listing; the ID of a part of the path index is the Git blob
+/// ID of its text.
+const TABLES: &str = "build/tables";
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -74,31 +80,70 @@ fn output(cmd: &mut Command) -> Result<Vec<u8>, Failure> {
     Ok(out.stdout)
 }
 
-/// The builder's record as the text of [`STATE`], which is the end of the
-/// pack, and of each part: one row per stored blob, sorted.
-fn format_state(end: u64, blobs: &HashMap<BlobKey, Stored>) -> (String, Vec<String>) {
-    let mut parts = vec![Vec::new(); PARTS];
-    for ((id, link), s) in blobs {
-        let part = usize::from_str_radix(&id[..1], 16).unwrap_or(0);
-        parts[part].push(format!(
-            "{id} {} {} {} {} {} {}\n",
-            u8::from(*link),
-            s.at.offset,
-            s.at.packed,
-            s.at.size,
-            s.lines,
-            s.kind
-        ));
+/// The row of a stored blob in the record [`STATE`].
+fn blob_row((id, link): &BlobKey, s: &Stored) -> String {
+    format!(
+        "{id} {} {} {} {} {} {}\n",
+        u8::from(*link),
+        s.at.offset,
+        s.at.packed,
+        s.at.size,
+        s.lines,
+        s.kind
+    )
+}
+
+/// The row of a listing or of a part of the path index in the record
+/// [`TABLES`].
+fn table_row(id: &str, at: &Location) -> String {
+    format!("{id} {} {} {}\n", at.offset, at.packed, at.size)
+}
+
+/// Adds the rows of `text`, a file of the record [`TABLES`], to `tables`.
+fn parse_tables(text: &str, tables: &mut HashMap<String, Location>) -> Option<()> {
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let [id, offset, packed, size] = fields[..] else {
+            return None;
+        };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let at = Location {
+            offset: offset.parse().ok()?,
+            packed: packed.parse().ok()?,
+            size: size.parse().ok()?,
+        };
+        tables.insert(id.to_string(), at);
     }
-    let parts = parts.into_iter().map(|mut rows| {
-        rows.sort();
-        rows.concat()
-    });
-    (format!("end {end}\n"), parts.collect())
+    Some(())
+}
+
+/// The Git blob ID of `bytes`.
+fn blob_id(bytes: &[u8]) -> Result<String, Failure> {
+    let mut git = Command::new("git")
+        .args(["hash-object", "--no-filters", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = git.stdin.take().expect("piped");
+    let id = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(bytes));
+        let mut id = String::new();
+        let read = git.stdout.take().expect("piped").read_to_string(&mut id);
+        writer.join().expect("writer thread")?;
+        read.map(|_| id)
+    })?;
+    let id = id.trim_end();
+    if !git.wait()?.success() || id.len() < 40 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("git hash-object failed".into());
+    }
+    Ok(id.to_string())
 }
 
 /// Reads the end of the pack from the text of [`STATE`]. Blob rows may
-/// follow it, as in a record written before the rows moved to parts.
+/// follow it, as in a record written before the rows moved to files of
+/// their own.
 fn parse_state(text: &str) -> Option<(u64, HashMap<BlobKey, Stored>)> {
     let (first, rows) = text.split_once('\n').unwrap_or((text, ""));
     let end = first.strip_prefix("end ")?.parse().ok()?;
@@ -109,12 +154,21 @@ fn parse_state(text: &str) -> Option<(u64, HashMap<BlobKey, Stored>)> {
 
 /// Adds the blob rows of `text` to `blobs`.
 fn parse_rows(text: &str, blobs: &mut HashMap<BlobKey, Stored>) -> Option<()> {
+    parse_rows_with(text, blobs, |_| ())
+}
+
+/// Like [`parse_rows`], and hands the key of each row to `each`.
+fn parse_rows_with(
+    text: &str,
+    blobs: &mut HashMap<BlobKey, Stored>,
+    mut each: impl FnMut(&BlobKey),
+) -> Option<()> {
     for line in text.lines() {
         let fields: Vec<&str> = line.split(' ').collect();
         let [id, link, offset, packed, size, lines, kind] = fields[..] else {
             return None;
         };
-        // `format_state` files a row under the first digit of its ID.
+        // A row is filed under the first digit of its ID.
         if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
@@ -129,7 +183,9 @@ fn parse_rows(text: &str, blobs: &mut HashMap<BlobKey, Stored>) -> Option<()> {
             lines: lines.parse().ok()?,
             kind,
         };
-        blobs.insert((id.to_string(), link == "1"), stored);
+        let key = (id.to_string(), link == "1");
+        each(&key);
+        blobs.insert(key, stored);
     }
     Some(())
 }
@@ -198,28 +254,53 @@ fn build(
 ) -> Result<(), Failure> {
     let start = Instant::now();
     let dir = Directory(out.into());
-    let (mut writer, mut blobs) = if Path::new(out).join(site::RELEASES).is_file() {
+    // The stored blobs, and the ones whose rows the base files of the
+    // record do not hold.
+    let mut blobs = HashMap::new();
+    let mut new_blobs: HashSet<BlobKey> = HashSet::new();
+    let mut base_blobs = 0;
+    let mut writer = if Path::new(out).join(site::RELEASES).is_file() {
         let list = String::from_utf8(dir.get(site::RELEASES)?)?;
         let list = site::parse_releases(&list).ok_or("malformed release list")?;
         if chunk.is_some_and(|c| c != list.chunk) {
             return Err(format!("{out} uses chunks of {} bytes", list.chunk).into());
         }
         let state = String::from_utf8(dir.get(STATE)?)?;
-        let (end, mut blobs) = parse_state(&state).ok_or("malformed build/blobs")?;
-        for key in (0..PARTS).map(part_key) {
-            if Path::new(out).join(&key).is_file() {
-                let rows = String::from_utf8(dir.get(&key)?)?;
-                parse_rows(&rows, &mut blobs).ok_or_else(|| format!("malformed {key}"))?;
+        let (end, old) = parse_state(&state).ok_or("malformed build/blobs")?;
+        let stored = record::load(&dir, Path::new(out), STATE)?;
+        for rows in &stored.base {
+            parse_rows(rows, &mut blobs).ok_or("malformed build/blobs.<hex digit>")?;
+        }
+        base_blobs = blobs.len();
+        parse_rows_with(&stored.new, &mut blobs, |key| {
+            new_blobs.insert(key.clone());
+        })
+        .ok_or("malformed build/blobs.new")?;
+        for (key, stored) in old {
+            if blobs.insert(key.clone(), stored).is_none() {
+                new_blobs.insert(key);
             }
         }
-        (Writer::resume(dir, list, end)?, blobs)
+        Writer::resume(dir, list, end)?
     } else {
         let list = Releases {
             chunk: chunk.unwrap_or(site::DEFAULT_CHUNK),
             rows: Vec::new(),
         };
-        (Writer::resume(dir, list, 0)?, HashMap::new())
+        Writer::resume(dir, list, 0)?
     };
+    // The listings and parts of the path index that the pack holds.
+    let mut tables = HashMap::new();
+    let mut new_tables: HashSet<String> = HashSet::new();
+    let stored = record::load(&Directory(out.into()), Path::new(out), TABLES)?;
+    for rows in &stored.base {
+        parse_tables(rows, &mut tables).ok_or("malformed build/tables.<hex digit>")?;
+    }
+    let base_tables = tables.len();
+    let mut rows = HashMap::new();
+    parse_tables(&stored.new, &mut rows).ok_or("malformed build/tables.new")?;
+    new_tables.extend(rows.keys().cloned());
+    tables.extend(rows);
     let first = writer.end();
     for (name, rev) in targets {
         if !site::valid_name(name) {
@@ -237,12 +318,21 @@ fn build(
             println!("{name}: {commit} is already published");
             continue;
         }
-        let listing = String::from_utf8(output(git(git_dir).args(["ls-tree", "-rz", &commit]))?)?;
+        let root = output(git(git_dir).args(["rev-parse", &format!("{commit}^{{tree}}")]))?;
+        let listing = String::from_utf8(output(git(git_dir).args(["ls-tree", "-rtz", &commit]))?)?;
         let mut tree: Vec<(&str, BlobKey)> = Vec::new();
+        // The Git ID of each directory's tree, which names its listing.
+        let mut dirs: HashMap<&str, &str> = HashMap::new();
+        let root = String::from_utf8(root)?;
+        dirs.insert("", root.trim());
         for row in listing.split_terminator('\0') {
             let (info, path) = row
                 .split_once('\t')
                 .ok_or("unexpected row from git ls-tree")?;
+            if let Some(id) = info.strip_prefix("040000 tree ") {
+                dirs.insert(path, id);
+                continue;
+            }
             let (mode, id) = info
                 .split_once(" blob ")
                 .ok_or_else(|| format!("{path}: not a file ({info})"))?;
@@ -295,6 +385,7 @@ fn build(
         stored?;
         let (definitions, rules) = (definitions?, rules?);
         let new = added.len();
+        new_blobs.extend(added.keys().cloned());
         blobs.extend(added);
         let entries: Vec<Entry> = tree
             .iter()
@@ -309,6 +400,37 @@ fn build(
             })
             .collect();
         let files_end = writer.end();
+        // The rest of the source, before the indexes, so that the source
+        // of a commit ends one chunk file and not two.
+        let parts = paths::format_parts(tree.iter().map(|(path, _)| *path))
+            .ok_or_else(|| format!("{name}: a path appears twice"))?;
+        let mut path_parts = Vec::new();
+        let paths_start = writer.next_offset()?;
+        for (n, part) in parts.iter().enumerate() {
+            let id = blob_id(part.as_bytes())?;
+            let known = tables.get(&id).filter(|at| at.size == part.len() as u64);
+            let at = match known {
+                Some(at) => *at,
+                None => {
+                    let at = writer.append(part.as_bytes())?;
+                    tables.insert(id.clone(), at);
+                    new_tables.insert(id);
+                    at
+                }
+            };
+            path_parts.push((paths::tag(n), at));
+        }
+        let paths_end = writer.end();
+        let written = writer.tables(name, &entries, |dir| {
+            dirs.get(dir).and_then(|id| tables.get(*id)).copied()
+        })?;
+        let listings = written.written.len();
+        for (dir, at) in written.written {
+            let id = dirs.get(&*dir).ok_or_else(|| format!("{dir}: no tree"))?;
+            tables.insert(id.to_string(), at);
+            new_tables.insert(id.to_string());
+        }
+        let tables_end = writer.end();
         let index_start = writer.index(|writer| writer.next_offset())?;
         // Indexes of the commit, by their tag in the release list.
         let mut extra: Vec<(&str, Location)> = Vec::new();
@@ -363,39 +485,39 @@ fn build(
                 &mut writer,
             )?);
         }
-        let parts = paths::format_parts(tree.iter().map(|(path, _)| *path))
-            .ok_or_else(|| format!("{name}: a path appears twice"))?;
-        let mut path_parts = Vec::new();
-        let before_paths = writer.end();
-        for (n, part) in parts.iter().enumerate() {
-            path_parts.push((paths::tag(n), writer.append(part.as_bytes())?));
-        }
         extra.extend(path_parts.iter().map(|(tag, at)| (&**tag, *at)));
+        writer.release_tables(name, &commit, written.dirs, &extra)?;
         println!(
             "{name}: path index {} bytes in {} parts",
-            writer.end() - before_paths,
+            paths_end - paths_start,
             path_parts.len()
         );
-        let tables_start = writer.next_offset()?;
-        writer.release(name, &commit, &entries, &extra)?;
         println!(
-            "{name}: {commit} {} files, {new} new blobs in {} bytes, tables {} bytes",
+            "{name}: {commit} {} files, {new} new blobs in {} bytes, {listings} new listings of {} and the directory table in {} bytes",
             entries.len(),
             files_end - before,
-            writer.end() - tables_start
+            dirs.len(),
+            tables_end - paths_end
         );
     }
     writer.flush()?;
     let end = writer.end();
-    let (state, parts) = format_state(end, &blobs);
-    for (part, rows) in parts
-        .iter()
-        .enumerate()
-        .filter(|(_, rows)| !rows.is_empty())
-    {
-        writer.sink().put(&part_key(part), rows.as_bytes())?;
-    }
-    writer.sink().put(STATE, state.as_bytes())?;
+    let rows =
+        |keys: &HashSet<BlobKey>| keys.iter().map(|key| blob_row(key, &blobs[key])).collect();
+    record::save(writer.sink(), STATE, base_blobs, rows(&new_blobs), || {
+        blobs.iter().map(|(key, s)| blob_row(key, s)).collect()
+    })?;
+    let rows = |ids: &HashSet<String>| ids.iter().map(|id| table_row(id, &tables[id])).collect();
+    record::save(
+        writer.sink(),
+        TABLES,
+        base_tables,
+        rows(&new_tables),
+        || tables.iter().map(|(id, at)| table_row(id, at)).collect(),
+    )?;
+    writer
+        .sink()
+        .put(STATE, format!("end {end}\n").as_bytes())?;
     writer.finish()?;
     println!(
         "{out}: {} bytes added in {:.1}s, pack ends at {end}",
@@ -451,7 +573,6 @@ mod tests {
     fn the_build_record_round_trips() {
         let mut blobs = HashMap::new();
         let id = "0123456789abcdef0123456789abcdef01234567".to_string();
-        let other = "f123456789abcdef0123456789abcdef01234567".to_string();
         let at = Location {
             offset: 4,
             packed: 9,
@@ -462,43 +583,63 @@ mod tests {
             lines: 3,
             kind: "text",
         };
-        blobs.insert((id.clone(), false), text);
-        blobs.insert((other.clone(), false), text);
-        blobs.insert(
-            (id.clone(), true),
-            Stored {
-                at,
-                lines: 1,
-                kind: "link",
-            },
-        );
-        let (state, parts) = format_state(1024, &blobs);
-        assert_eq!(state, "end 1024\n");
-        assert_eq!(parts.len(), PARTS);
-        assert_eq!(
-            parts[0],
-            format!("{id} 0 4 9 20 3 text\n{id} 1 4 9 20 1 link\n")
-        );
-        assert_eq!(parts[15], format!("{other} 0 4 9 20 3 text\n"));
-        assert!(parts[1..15].iter().all(String::is_empty));
-        assert_eq!(part_key(0), "build/blobs.0");
-        assert_eq!(part_key(15), "build/blobs.f");
+        let link = Stored {
+            at,
+            lines: 1,
+            kind: "link",
+        };
+        let rows = [
+            blob_row(&(id.clone(), false), &text),
+            blob_row(&(id.clone(), true), &link),
+        ];
+        assert_eq!(rows[0], format!("{id} 0 4 9 20 3 text\n"));
+        assert_eq!(rows[1], format!("{id} 1 4 9 20 1 link\n"));
+        let mut seen = Vec::new();
+        parse_rows_with(&rows.concat(), &mut blobs, |key| seen.push(key.clone())).unwrap();
+        assert_eq!(seen, [(id.clone(), false), (id.clone(), true)]);
+        assert_eq!(blobs[&(id.clone(), true)].kind, "link");
+        assert_eq!(blobs[&(id.clone(), false)].at, at);
+        assert_eq!(blobs[&(id.clone(), false)].lines, 3);
 
-        let (end, mut read) = parse_state(&state).unwrap();
+        let (end, read) = parse_state("end 1024\n").unwrap();
         assert_eq!((end, read.len()), (1024, 0));
-        for rows in &parts {
-            parse_rows(rows, &mut read).unwrap();
-        }
-        assert_eq!(read.len(), 3);
-        assert_eq!(read[&(id.clone(), true)].kind, "link");
-        assert_eq!(read[&(id, false)].at, at);
-        assert_eq!(read[&(other, false)].lines, 3);
         // A record from before the rows moved keeps them after the end.
-        let (end, old) = parse_state(&format!("end 5\n{}", parts[0])).unwrap();
+        let (end, old) = parse_state(&format!("end 5\n{}", rows.concat())).unwrap();
         assert_eq!((end, old.len()), (5, 2));
         assert!(parse_state("").is_none());
         assert!(parse_state("end 5\nabc 0 1 2\n").is_none());
-        assert!(parse_rows("abc 0 1 2\n", &mut read).is_none());
+        assert!(parse_rows("abc 0 1 2\n", &mut blobs).is_none());
+    }
+
+    #[test]
+    fn the_record_of_tables_round_trips() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let at = Location {
+            offset: 4,
+            packed: 9,
+            size: 20,
+        };
+        let row = table_row(id, &at);
+        assert_eq!(row, format!("{id} 4 9 20\n"));
+        let mut tables = HashMap::new();
+        parse_tables(&row, &mut tables).unwrap();
+        assert_eq!(tables[id], at);
+        for bad in ["g1 4 9 20\n", " 4 9 20\n", "a1 4 9\n", "a1 4 9 x\n"] {
+            assert!(parse_tables(bad, &mut tables).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_blob_id_is_gits() {
+        // `git hash-object` of the empty blob and of "a\n".
+        assert_eq!(
+            blob_id(b"").unwrap(),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            blob_id(b"a\n").unwrap(),
+            "78981922613b2afb6025042ff6bd878ac1994e85"
+        );
     }
 
     #[test]

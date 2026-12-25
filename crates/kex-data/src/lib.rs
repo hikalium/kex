@@ -605,6 +605,15 @@ pub struct Entry {
     pub kind: &'static str,
 }
 
+/// What [`Writer::tables`] wrote for a tree.
+pub struct Tables {
+    /// The directory table.
+    pub dirs: Location,
+    /// The listings that were appended, by directory. The listings of the
+    /// other directories were in the pack already.
+    pub written: Vec<(String, Location)>,
+}
+
 /// Appends objects to the pack and publishes trees that refer to them.
 ///
 /// The pack only grows. Chunks that are full are written at once; the last,
@@ -942,6 +951,22 @@ impl<S: Sink> Writer<S> {
         if self.list.rows.iter().any(|r| r.commit == commit) {
             return Err(Error::Data(format!("{commit} is already published")));
         }
+        let tables = self.tables(name, files, |_| None)?;
+        self.release_tables(name, commit, tables.dirs, extra)
+    }
+
+    /// Writes the listings and the directory table of a tree, for
+    /// [`Writer::release_tables`]. `known` gives the location of a
+    /// directory's listing when the pack already holds one with the same
+    /// rows, as it does for a directory that an earlier commit has with the
+    /// same files; that listing is shared instead of written again. A
+    /// location whose size is not the listing's is not used.
+    pub fn tables(
+        &mut self,
+        name: &str,
+        files: &[Entry],
+        known: impl Fn(&str) -> Option<Location>,
+    ) -> Result<Tables> {
         let mut listings =
             std::collections::BTreeMap::<&str, std::collections::BTreeMap<&str, String>>::new();
         listings.entry("").or_default();
@@ -967,12 +992,20 @@ impl<S: Sink> Writer<S> {
             }
         }
         let mut table = String::new();
+        let mut written = Vec::new();
         for (dir, rows) in &listings {
             let text: String = rows.values().map(String::as_str).collect();
             if site::parse_listing(dir, &text).is_none() {
                 return Err(Error::Data(format!("{name}:{dir}/ cannot be published")));
             }
-            let at = self.append(text.as_bytes())?;
+            let at = match known(dir).filter(|at| at.size == text.len() as u64) {
+                Some(at) => at,
+                None => {
+                    let at = self.append(text.as_bytes())?;
+                    written.push((dir.to_string(), at));
+                    at
+                }
+            };
             table.push_str(&site::format_dir(dir, at));
         }
         if site::parse_dirs(&table).is_none() {
@@ -981,6 +1014,23 @@ impl<S: Sink> Writer<S> {
             )));
         }
         let dirs = self.append(table.as_bytes())?;
+        Ok(Tables { dirs, written })
+    }
+
+    /// Publishes a tree whose directory table [`Writer::tables`] wrote at
+    /// `dirs` as the latest commit of `name`, like [`Writer::release`].
+    /// The tables may be written before the indexes of `extra`, so that the
+    /// source of a commit lies in one run of chunk files.
+    pub fn release_tables(
+        &mut self,
+        name: &str,
+        commit: &str,
+        dirs: Location,
+        extra: &[(&str, Location)],
+    ) -> Result<()> {
+        if self.list.rows.iter().any(|r| r.commit == commit) {
+            return Err(Error::Data(format!("{commit} is already published")));
+        }
         let row = site::Release {
             name: name.into(),
             commit: commit.into(),
@@ -992,6 +1042,7 @@ impl<S: Sink> Writer<S> {
         };
         self.list.rows.insert(0, row);
         if site::parse_releases(&site::format_releases(&self.list)).is_none() {
+            self.list.rows.remove(0);
             return Err(Error::Data(format!(
                 "{name} at {commit} cannot be published"
             )));
@@ -1487,6 +1538,59 @@ mod tests {
                 "{missing}"
             );
         }
+    }
+
+    #[test]
+    fn shares_the_listing_of_a_directory_that_did_not_change() {
+        let mut writer = Writer::create(Memory::default(), 64).unwrap();
+        let mut entry = |path: &str, bytes: &[u8]| Entry {
+            path: path.into(),
+            at: writer.append(bytes).unwrap(),
+            lines: 1,
+            kind: "text",
+        };
+        let kept = entry("a/b/kept.c", b"kept\n");
+        let old = entry("a/old.c", b"old\n");
+        let new = entry("a/new.c", b"new\n");
+        let first = [kept.clone(), old];
+        let tables = writer.tables("v1", &first, |_| None).unwrap();
+        let dirs: Vec<&str> = tables.written.iter().map(|(dir, _)| &**dir).collect();
+        assert_eq!(dirs, ["", "a", "a/b"]);
+        let known: std::collections::HashMap<String, Location> =
+            tables.written.into_iter().collect();
+        writer.release_tables("v1", A, tables.dirs, &[]).unwrap();
+
+        // `a/b` and the root list what they listed; `a` has another file.
+        let second = [kept, new];
+        let wrong = Location {
+            size: 1,
+            ..known["a"]
+        };
+        let tables = writer
+            .tables("v1", &second, |dir| match dir {
+                "a" => Some(wrong),
+                dir => known.get(dir).copied(),
+            })
+            .unwrap();
+        let dirs: Vec<&str> = tables.written.iter().map(|(dir, _)| &**dir).collect();
+        assert_eq!(dirs, ["a"]);
+        writer.release_tables("v1", B, tables.dirs, &[]).unwrap();
+        assert!(writer.release_tables("v1", B, tables.dirs, &[]).is_err());
+
+        let m = writer.finish().unwrap();
+        let site = Site::open(&m).unwrap();
+        let (r1, r2) = (site.release(A).unwrap(), site.release(B).unwrap());
+        assert_eq!(r1.dir("a/b"), r2.dir("a/b"));
+        assert_eq!(r1.dir(""), r2.dir(""));
+        assert_ne!(r1.dir("a"), r2.dir("a"));
+        let paths = |r: &Release| -> Vec<String> {
+            let files = r.walk("").unwrap();
+            files.into_iter().map(|f| f.path).collect()
+        };
+        assert_eq!(paths(&r1), ["a/old.c", "a/b/kept.c"]);
+        assert_eq!(paths(&r2), ["a/new.c", "a/b/kept.c"]);
+        let file = r2.stat("a/b/kept.c").unwrap();
+        assert_eq!(r2.bytes(&file).unwrap(), b"kept\n");
     }
 
     #[test]
