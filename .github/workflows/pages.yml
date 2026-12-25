@@ -44,9 +44,35 @@ jobs:
           fi
           sed -i "s#<html #<html data-site=\"$SITE\" #" target/pages/index.html
           grep -q "data-site=\"$SITE\"" target/pages/index.html
+      # With KEX_UI_PAGES_PROJECT, the page is also published to that Cloudflare Pages project,
+      # which then serves the page under its custom domain (docs/ingest.md).
+      - name: Publish the page to Cloudflare Pages
+        id: cloudflare
+        if: vars.KEX_UI_PAGES_PROJECT != '' && github.ref == 'refs/heads/main'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.KEX_UI_PAGES_PROJECT }}
+        run: |
+          npm ci --ignore-scripts --prefix deploy/wrangler
+          deploy/wrangler/publish-page.sh target/pages
+      - name: Check the page on Cloudflare Pages
+        if: steps.cloudflare.outputs.url != '' && vars.KEX_PAGE_DATA_URL != ''
+        # Reported in the log; the page is published either way.
+        continue-on-error: true
+        env:
+          PAGE: ${{ steps.cloudflare.outputs.url }}
+          SITE: ${{ vars.KEX_PAGE_DATA_URL }}
+        run: deploy/check-hosts.sh "$PAGE" "$SITE"
+      # With KEX_PAGE_URL, GitHub Pages only sends visitors of the former address to that URL.
+      - name: Write the redirect for GitHub Pages
+        if: vars.KEX_PAGE_URL != ''
+        env:
+          PAGE: ${{ vars.KEX_PAGE_URL }}
+        run: deploy/moved.sh "$PAGE" target/moved
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
-          path: target/pages
+          path: ${{ vars.KEX_PAGE_URL != '' && 'target/moved' || 'target/pages' }}
 
   deploy:
     if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/mock/kernel-explorer'
@@ -66,6 +92,7 @@ jobs:
       # The browser asks for parts of data/pack/<n> with Range. A host that ignores Range sends
       # whole chunks, and the first view then transfers megabytes instead of about 300 KiB.
       - name: Check that the published pack honors byte ranges
+        if: vars.KEX_PAGE_URL == ''
         env:
           PAGE_URL: ${{ steps.deployment.outputs.page_url }}
         run: |

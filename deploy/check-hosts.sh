@@ -114,6 +114,14 @@ if [ -n "$former" ]; then
   get former "$former" || true
   case "$(status former):$(header former location)" in
     30[1278]:"$page"*) ok "$former redirects to $page" ;;
+    200:*)
+      # deploy/moved.sh: a page whose script goes to the new address.
+      if grep -qF "location.replace(\"$page\" + location.hash)" "$tmp/former"; then
+        ok "$former sends its visitors to $page"
+      else
+        bad "$former is served and does not send its visitors to $page"
+      fi
+      ;;
     *) bad "$former answered $(status former) and does not redirect to $page" ;;
   esac
 fi
