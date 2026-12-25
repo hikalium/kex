@@ -146,7 +146,11 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
     let row = |row: &str| {
         let (path, rest) = row.split_once('\t')?;
         let mut fields = rest.split(' ');
-        let mut number = || fields.next()?.parse::<u64>().ok();
+        // As everywhere in the format: no sign and no leading zeros.
+        let mut number = || {
+            let field = fields.next()?;
+            field.parse().ok().filter(|n: &u64| n.to_string() == field)
+        };
         let at = At {
             offset: number()?,
             packed: number()?,
@@ -155,7 +159,8 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
         let kind = fields.next()?;
         let known = kex_format::index::KINDS.contains(&kind);
         let whole = fields.next().is_none() && kex_format::index::valid_path(path);
-        (known && whole && at.packed > 0 && at.size <= kex_format::site::MAX_TABLE).then(|| Doc {
+        kex_format::checked::location_end(at.offset, at.packed, at.size, 1)?;
+        (known && whole).then(|| Doc {
             path: path.into(),
             at,
             searched: !matches!(kind, "hex" | "empty"),
@@ -376,10 +381,10 @@ impl Index {
                     }
                     let mut lists = Vec::new();
                     for (n, plan) in plans {
-                        let leaves: Vec<Vec<u8>> = plan
+                        let leaves: Vec<&[u8]> = plan
                             .leaves(root(n))
                             .iter()
-                            .map(|at| self.objects[&at.offset].clone())
+                            .map(|at| self.objects[&at.offset].as_slice())
                             .collect();
                         let Ok(found) = plan.lists(root(n), &leaves) else {
                             return Step::Invalid;
@@ -406,10 +411,10 @@ impl Index {
                     }
                     let mut found = Vec::new();
                     for (n, lists) in lists {
-                        let postings: Vec<Vec<u8>> = lists
+                        let postings: Vec<&[u8]> = lists
                             .spans()
                             .iter()
-                            .map(|span| self.objects[&span.offset].clone())
+                            .map(|span| self.objects[&span.offset].as_slice())
                             .collect();
                         let Ok(candidates) = lists.candidates(&postings) else {
                             return Step::Invalid;
@@ -628,6 +633,21 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_document_must_lie_inside_the_pack() {
+        let rows = parse_part("a.c\t7 2 9 text\nb\t0 1 0 empty\n").unwrap();
+        assert_eq!((rows[0].path.as_str(), rows[0].at.offset), ("a.c", 7));
+        for bad in [
+            "a.c\t7 0 9 text\n",
+            "a.c\t7 2 33554433 text\n",
+            "a.c\t18446744073709551615 2 9 text\n",
+            "a.c\t+7 2 9 text\n",
+            "a.c\t7 02 9 text\n",
+        ] {
+            assert!(parse_part(bad).is_none(), "{bad:?}");
+        }
+    }
     use kex_text::bits::put_varint;
     use kex_text::{Options, index};
 

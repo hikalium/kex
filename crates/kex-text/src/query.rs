@@ -191,7 +191,7 @@ impl Plan {
 
     /// Step 2: reads the fetched leaves, decompressed, and picks the posting
     /// lists.
-    pub fn lists(self, root: &Root, leaves: &[Vec<u8>]) -> Result<Lists, Malformed> {
+    pub fn lists(self, root: &Root, leaves: &[impl AsRef<[u8]>]) -> Result<Lists, Malformed> {
         if leaves.len() != self.leaves.len() {
             return Err(Malformed("wrong number of leaves"));
         }
@@ -207,6 +207,7 @@ impl Plan {
             miss(tail, first);
         }
         for (position, (&leaf, bytes)) in self.leaves.iter().zip(leaves).enumerate() {
+            let bytes = bytes.as_ref();
             let row = &root.leaves[leaf];
             if bytes.len() as u64 != row.at.size {
                 return Err(Malformed("leaf has the wrong length"));
@@ -310,7 +311,7 @@ impl Lists {
     }
 
     /// Step 3: the documents present in every fetched list.
-    pub fn candidates(self, lists: &[Vec<u8>]) -> Result<Candidates, Malformed> {
+    pub fn candidates(self, lists: &[impl AsRef<[u8]>]) -> Result<Candidates, Malformed> {
         if let Some(settled) = self.settled {
             return Ok(settled);
         }
@@ -319,6 +320,7 @@ impl Lists {
         }
         let mut docs: Option<Vec<u32>> = None;
         for (&(count, span), bytes) in self.chosen.iter().zip(lists) {
+            let bytes = bytes.as_ref();
             if bytes.len() as u64 != span.len {
                 return Err(Malformed("posting list has the wrong length"));
             }
