@@ -644,27 +644,26 @@ impl<'a> Parser<'a> {
     /// `DEFINE_EVENT(xfs_inode_class, name, ...)`.
     fn learn_wrapper(&mut self, body: &'a [u8], name: &crate::lex::Token, lexer: Lexer<'a>) {
         let text = |t: &crate::lex::Token| &body[t.start as usize..t.end as usize];
-        let mut tokens = Vec::new();
-        for item in lexer {
-            if let Item::Token(token) = item {
-                tokens.push(token);
-            }
-        }
-        if tokens.first().is_some_and(|t| t.kind == Kind::Punct(b'{')) {
+        let mut tokens = lexer.filter_map(|item| match item {
+            Item::Token(token) => Some(token),
+            Item::Directive(_) => None,
+        });
+        let Some(first) = tokens.next() else {
+            return;
+        };
+        if first.kind == Kind::Punct(b'{') {
             self.bodies.push(text(name));
             return;
         }
         // A function-like macro has its `(` directly after the name.
-        if tokens
-            .first()
-            .is_none_or(|t| t.kind != Kind::Punct(b'(') || t.start != name.end)
-        {
+        if first.kind != Kind::Punct(b'(') || first.start != name.end {
             return;
         }
+        let tokens: Vec<crate::lex::Token> = tokens.collect();
         let Some(close) = tokens.iter().position(|t| t.kind == Kind::Punct(b')')) else {
             return;
         };
-        let params: Vec<&[u8]> = tokens[1..close]
+        let params: Vec<&[u8]> = tokens[..close]
             .iter()
             .filter(|t| t.kind == Kind::Ident)
             .map(text)
