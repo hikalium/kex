@@ -45,6 +45,12 @@ field() {
            const v = r[process.argv[2]]; if (v) console.log(typeof v === "string" ? v : "yes");' \
     "$tmp/project.json" "$1"
 }
+# Tells whether the host of a URL is one of the project's domains.
+domain() {
+  node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).result || {};
+           process.exit((r.domains || []).includes(new URL(process.argv[2]).host) ? 0 : 1);' \
+    "$tmp/project.json" "$1"
+}
 
 status=$(project)
 if [ "$data" = --check ]; then
@@ -84,15 +90,27 @@ wrangler pages deploy "$data" --project-name "$PAGES_PROJECT" --branch main --co
 # The name can be taken on pages.dev; the project then gets another host.
 host=$(field subdomain)
 url="https://$host/"
+# DATA_URL can name a custom domain of the project instead (docs/ingest.md).
+# The next run restores from it, so it has to serve this deployment too.
+urls=("$url")
+if [ -n "$data_url" ] && [ "${data_url%/}/" != "$url" ] && domain "$data_url"; then
+  urls+=("${data_url%/}/")
+fi
+served() {
+  local site
+  for site in "${urls[@]}"; do
+    curl --fail --silent --show-error -o "$tmp/files" "${site}ingest/files" &&
+      cmp -s "$tmp/files" "$data/ingest/files" || return 1
+  done
+}
 for attempt in $(seq 1 20); do
-  if curl --fail --silent --show-error -o "$tmp/files" "${url}ingest/files" &&
-    cmp -s "$tmp/files" "$data/ingest/files"; then
-    echo "Published $url"
+  if served; then
+    echo "Published ${urls[*]}"
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
       {
         echo
-        echo "Published to $url"
-        if [ "${data_url%/}/" != "$url" ]; then
+        echo "Published to ${urls[*]}"
+        if [ "${#urls[@]}" = 1 ] && [ "${data_url%/}/" != "$url" ]; then
           echo "Set the repository variable \`KEX_DATA_URL\` to \`$url\` so that the next run starts from this site."
         fi
       } >> "$GITHUB_STEP_SUMMARY"
@@ -101,5 +119,5 @@ for attempt in $(seq 1 20); do
   fi
   sleep 15
 done
-echo "$url does not serve the new ingest/files yet" >&2
+echo "${urls[*]} do not all serve the new ingest/files yet" >&2
 exit 1

@@ -93,7 +93,7 @@ kex-files 1
 1. Cloudflare の API でプロジェクトを読み、なければ `wrangler pages project create` で作ります（production ブランチは `main`）。
 2. `kex-ingest verify --all` で、`ingest/files` の全ファイルが手元にあることを照合します。Pages のデプロイはサイト全体を置き換えるため、手元にないファイルは配信先から消えます。このため、送信する実行は最初に配信先の全ファイルを取得します。
 3. `wrangler pages deploy` でディレクトリ全体をデプロイします。wrangler は内容が同じファイルを送り直しません。サイトは一度に切り替わるので、読む側は古いサイトか新しいサイトのどちらかを見ます。消すファイルは `update` が手元から消しているので、新しいサイトには含まれません。
-4. 配信先の `ingest/files` が手元と一致するまで待ち、実際の URL を Summary に表示します。プロジェクト名が `pages.dev` で使われていると、ホスト名に文字が足されます。
+4. 配信先の `ingest/files` が手元と一致するまで待ち、実際の URL を Summary に表示します。プロジェクト名が `pages.dev` で使われていると、ホスト名に文字が足されます。`KEX_DATA_URL` がプロジェクトのカスタムドメインなら、そのドメインでも一致するまで待ちます。次の実行がそこから復元するためです。
 
 トークンの権限は、[Cloudflare の手順](https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/)が wrangler での送信に指定する Account、Cloudflare Pages、Edit の 1 つだけです。ファイルの送信にこれより弱い権限はありません。
 
@@ -102,3 +102,27 @@ kex-files 1
 `KEX_DATA_URL` が空で、プロジェクトに既にデプロイがある場合、送信は失敗します。空の状態から作ったデータで公開中のサイトを置き換えないためです。置き換える場合は `replace_site` も選びます。Pages は以前のデプロイを保持するので、ダッシュボードから前のデプロイに戻せます。
 
 wrangler は `deploy/wrangler/package-lock.json` で版を固定し、`npm ci --ignore-scripts` で入れます。`deploy/data/_headers` は Cloudflare Pages 用の設定で、別オリジンからの取得と `Range` を許可し、チャンクを長期間キャッシュさせます。
+
+## 独自ドメイン
+
+画面とデータは、それぞれ独自ドメインで配信できます。リポジトリの中にホスト名は書かれていません。画面は相対パスだけを使い、データの場所は `KEX_PAGE_DATA_URL` で決まります。`deploy/data/_headers` はどのオリジンからの取得も許可します。
+
+| 対象 | 設定する場所 | DNS |
+| --- | --- | --- |
+| データ | Cloudflare の Pages プロジェクトの Custom domains | `CNAME` で `<プロジェクト>.pages.dev` へ |
+| 画面 | GitHub のリポジトリの Settings、Pages、Custom domain | `CNAME` で `<所有者>.github.io` へ |
+
+データを先に切り替えます。`pages.dev` のホストはカスタムドメインを足した後も同じ内容を配信するので、画面がどちらを読んでいても動きます。
+
+1. Pages プロジェクトにカスタムドメインを足し、有効になるのを待ちます。
+2. `KEX_DATA_URL` と `KEX_PAGE_DATA_URL` を新しい URL にし、公開ジョブ（Publish kex）を実行します。
+3. 画面のホスト名の `CNAME` を作り、GitHub Pages の Custom domain に設定します。証明書が発行されたら Enforce HTTPS を選びます。Actions から公開する構成では、`CNAME` ファイルは要りません。
+4. [`deploy/check-hosts.sh`](../deploy/check-hosts.sh) で確かめます。
+
+```sh
+deploy/check-hosts.sh https://kex.hikalium.dev/ https://kex-data.hikalium.dev/ https://hikalium.github.io/kex/
+```
+
+このスクリプトは、データのホストが別オリジンからの取得と `Range` に応じること、チャンクを圧縮せずに送ること、画面がそのデータを読む設定で公開されていること、`kex.wasm` の種類、以前の URL からの転送を確かめます。
+
+GitHub Pages は、カスタムドメインを設定すると以前の `https://<所有者>.github.io/<リポジトリ>/` を新しいホストへ転送します。`#` 以降はブラウザーが引き継ぐので、以前の URL のリンクはそのまま使えます。ブックマークはブラウザーがオリジンごとに保存するので、新しいホストには引き継がれません。
