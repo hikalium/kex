@@ -66,6 +66,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check the Cloudflare token before the long build
+        if: env.PUBLISH == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT: ${{ vars.KEX_PAGES_PROJECT || 'kex-data' }}
+        run: deploy/wrangler/publish.sh --check
       # The data, three kernel repositories and the build need about 25 GB.
       - name: Free disk space
         run: |

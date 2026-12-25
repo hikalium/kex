@@ -3,6 +3,8 @@
 # Cloudflare Pages project.
 #
 #   publish.sh <data dir>
+#   publish.sh --check     only ask Cloudflare for the project, to find a
+#                          wrong token or account before the long build
 #
 # A Pages deployment is the whole site: files that are not in the directory
 # are gone from the site afterwards. So the directory has to hold every file
@@ -18,7 +20,8 @@ data=$1
 data_url=${DATA_URL:-}
 : "${CLOUDFLARE_API_TOKEN:?the repository secret CLOUDFLARE_API_TOKEN is not set}"
 : "${CLOUDFLARE_ACCOUNT_ID:?the repository secret CLOUDFLARE_ACCOUNT_ID is not set}"
-: "${PAGES_PROJECT:?}" "${KEX_INGEST:?}"
+: "${PAGES_PROJECT:?}"
+[ "$data" = --check ] || : "${KEX_INGEST:?}"
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/pages/projects/$PAGES_PROJECT"
@@ -38,6 +41,20 @@ field() {
 }
 
 status=$(project)
+if [ "$data" = --check ]; then
+  case "$status" in
+    200) echo "The Pages project $PAGES_PROJECT exists at $(field subdomain)" ;;
+    404) echo "The Pages project $PAGES_PROJECT does not exist yet and will be created" ;;
+    *)
+      echo "Cloudflare answered $status for the project $PAGES_PROJECT:" >&2
+      node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+               for (const e of r.errors || []) console.error(`${e.code}: ${e.message}`);' "$tmp/project.json" || true
+      echo "The token needs the permission Account, Cloudflare Pages, Edit for this account." >&2
+      exit 1
+      ;;
+  esac
+  exit 0
+fi
 if [ "$status" = 404 ]; then
   echo "Creating the Pages project $PAGES_PROJECT"
   wrangler pages project create "$PAGES_PROJECT" --production-branch main
