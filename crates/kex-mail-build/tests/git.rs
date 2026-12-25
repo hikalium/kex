@@ -468,9 +468,20 @@ fn fetches_the_epochs_a_period_needs_and_then_only_the_open_ones() {
     );
     commit(
         "arch/lkml/1",
-        steps(&[at("old@x", None, T0 - 400 * DAY), at("a@x", None, T0)]),
+        steps(&[
+            at("older@x", None, T0 - 500 * DAY),
+            at("old@x", None, T0 - 400 * DAY),
+            at("a@x", None, T0),
+        ]),
     );
-    commit("arch/lkml/2", steps(&[at("b@x", Some("a@x"), T0 + DAY)]));
+    // One mail of the newest epoch carries a date of years ago.
+    commit(
+        "arch/lkml/2",
+        steps(&[
+            at("stray@x", None, T0 - 9000 * DAY),
+            at("b@x", Some("a@x"), T0 + DAY),
+        ]),
+    );
     let archive = work.0.join("arch");
     let fetch = || {
         work.ok(&[
@@ -492,7 +503,8 @@ fn fetches_the_epochs_a_period_needs_and_then_only_the_open_ones() {
             .map(|l| l.split(' ').nth(1).unwrap().to_string())
             .collect()
     };
-    // Epoch 1 reaches back before the day, so epoch 0 is not needed.
+    // Most of epoch 1 is from before the day, so epoch 0 is not needed.
+    // The stray mail of epoch 2 does not end the walk there.
     let said = fetch();
     assert_eq!(epochs(&said), ["2", "1"], "{said}");
     assert!(!work.0.join("state/lkml.0.z").exists());

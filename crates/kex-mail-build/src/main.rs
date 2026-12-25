@@ -41,8 +41,8 @@ extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
 fetch    clones the epochs of a list from the archive into <work>, one at
          a time, runs extract on each and removes the clone. It starts
-         with the newest epoch and stops after the first one that holds a
-         mail from before --since. An epoch that was read before and has a
+         with the newest epoch and stops after the first one whose mails
+         are mostly from before --since. An epoch that was read before and has a
          later epoch after it is not cloned again
 index    builds the index from every file in <state>. --out writes it to
          <out>/mail.z and <out>/mail.pack. --data appends it to the pack of
@@ -378,11 +378,17 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
     ))
 }
 
-/// The earliest time of a mail in a state file; `None` without mails.
-fn earliest(state: &State) -> Option<i64> {
-    (state.lines.lines())
-        .filter_map(|line| Record::parse(line).map(|r| r.time))
-        .min()
+/// Whether more than half of the mails of a state file say they were sent
+/// before `since`. A few mails of every epoch carry a wrong date, often one
+/// years in the past, so the earliest mail says nothing about the epoch.
+fn mostly_before(state: &State, since: i64) -> bool {
+    let times = (state.lines.lines()).filter_map(|line| Record::parse(line).map(|r| r.time));
+    let (mut all, mut before) = (0usize, 0usize);
+    for time in times {
+        all += 1;
+        before += usize::from(time < since);
+    }
+    before * 2 > all
 }
 
 fn fetch(words: &[String]) -> Result<io::Result<()>, String> {
@@ -455,7 +461,7 @@ fn fetch(words: &[String]) -> Result<io::Result<()>, String> {
                 println!("{}, clone {clone:.1} s", said?);
             }
             let state = State::read(&State::path(&dir, &list, epoch))?;
-            if since != 0 && earliest(&state).is_some_and(|time| time < since) {
+            if since != 0 && mostly_before(&state, since) {
                 break;
             }
         }
