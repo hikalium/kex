@@ -328,13 +328,19 @@ impl Root {
             && fits(self.series_digits, self.series.len())
             && self.days.windows(2).all(|pair| pair[0].0 < pair[1].0)
             && self.sources.iter().all(Source::valid)
+            && self.packed().try_fold(0u64, u64::checked_add).is_some()
+    }
+
+    /// The length in the pack of every shard, in pack order.
+    fn packed(&self) -> impl Iterator<Item = u64> + '_ {
+        let days = self.days.iter().map(|&(_, packed, _)| packed as u64);
+        let rest = self.ids.iter().chain(&self.series).map(|&(p, _)| p as u64);
+        days.chain(rest)
     }
 
     /// Bytes in the pack.
     pub fn pack_len(&self) -> u64 {
-        let days = self.days.iter().map(|&(_, packed, _)| packed as u64);
-        let rest = self.ids.iter().chain(&self.series).map(|&(p, _)| p as u64);
-        days.chain(rest).sum()
+        self.packed().sum()
     }
 
     pub fn write(&self) -> Option<String> {
@@ -770,6 +776,14 @@ mod tests {
                 "{from} -> {to}"
             );
         }
+        // Three shards whose lengths do not add up in 64 bits.
+        let huge = i64::MAX.to_string();
+        let mut long = good.clone();
+        for packed in ["10", "20", "5"] {
+            long = long.replacen(&format!(" {packed} "), &format!(" {huge} "), 1);
+        }
+        assert_ne!(long, good);
+        assert_eq!(Root::parse(&long), None);
         let mut bad = root();
         bad.ids.pop();
         assert_eq!(bad.write(), None);
