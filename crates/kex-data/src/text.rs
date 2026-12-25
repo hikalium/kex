@@ -329,7 +329,11 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
     let row = |row: &str| {
         let (path, rest) = row.split_once('\t')?;
         let mut fields = rest.split(' ');
-        let mut number = || fields.next()?.parse::<u64>().ok();
+        let mut number = || {
+            let digits = fields.next()?;
+            let n: u64 = digits.parse().ok()?;
+            (n.to_string() == digits).then_some(n)
+        };
         let at = Location {
             offset: number()?,
             packed: number()?,
@@ -691,6 +695,8 @@ mod tests {
             "a.c\t7 0 9 text\n",
             "a.c\t7 2 33554433 text\n",
             "a.c\t18446744073709551615 2 9 text\n",
+            "a.c\t+7 2 9 text\n",
+            "a.c\t7 02 9 text\n",
         ] {
             assert!(parse_part(bad).is_none(), "{bad:?}");
         }
