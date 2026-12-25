@@ -35,11 +35,12 @@ field() {
     "$tmp/project.json" "$1"
 }
 
+# The project is created by hand, so that this script only ever deploys.
 status=$(project)
 if [ "$status" = 404 ]; then
-  echo "Creating the Pages project $PAGES_PROJECT"
-  wrangler pages project create "$PAGES_PROJECT" --production-branch main
-  status=$(project)
+  echo "There is no Pages project named $PAGES_PROJECT in this account." >&2
+  echo "Create it in the Cloudflare dashboard (Direct Upload, production branch main) and run again." >&2
+  exit 1
 fi
 if [ "$status" != 200 ]; then
   echo "Cloudflare answered $status for the project $PAGES_PROJECT" >&2
