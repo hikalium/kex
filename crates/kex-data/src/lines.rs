@@ -210,7 +210,7 @@ impl<'s> Lines<'s> {
     /// Every file of this index alone, without its base, in the order of
     /// the index.
     pub fn files(&self) -> Result<Vec<Blamed>> {
-        let mut files = Vec::with_capacity(self.root.files);
+        let mut files = Vec::new();
         for &(_, span) in &self.root.shards {
             let shard = self.shard(span)?;
             files.extend(shard.files.iter().map(|file| shard.blamed(file)));
@@ -485,6 +485,19 @@ mod tests {
         let root = miniz_oxide::deflate::compress_to_vec_zlib(b"kex-lines 2\n", 6);
         other.objects.insert("v1/lines.z".into(), root);
         assert!(matches!(Lines::open(&other, "v1"), Err(Error::Data(_))));
+    }
+
+    #[test]
+    fn a_root_that_overstates_its_files_still_lists_them() {
+        let mut m = store();
+        let root = unzip(&m.objects["v1/lines.z"], MAX_ROOT, "root").unwrap();
+        let root = String::from_utf8(root).unwrap();
+        let root = root.replace("files 2\n", &format!("files {}\n", usize::MAX));
+        let root = miniz_oxide::deflate::compress_to_vec_zlib(root.as_bytes(), 6);
+        m.objects.insert("v1/lines.z".into(), root);
+        let lines = Lines::open(&m, "v1").unwrap();
+        assert_eq!(lines.root.files, usize::MAX);
+        assert_eq!(lines.files().unwrap(), files());
     }
 
     /// `v1` at HEAD and `v1.y` at STABLE, which is based on HEAD.
