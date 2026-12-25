@@ -1,7 +1,7 @@
 //! Builds the index of uses of one commit (see `docs/uses.md`).
 
 use crate::ordered::ordered;
-use crate::{BlobKey, Failure, read_blobs};
+use crate::{BlobKey, Failure, parse_record, read_blobs};
 use kex_data::{Directory, Sink, Store, Writer};
 use kex_format::site::Location;
 use std::time::Instant;
@@ -51,17 +51,6 @@ fn format_record(files: &[Indexed]) -> String {
         .iter()
         .map(|(path, key)| format!("{}\t{path}\n", key.0))
         .collect()
-}
-
-/// Reads a record as blob ID and path. `None` unless the paths ascend.
-fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
-    let rows: Vec<(&str, &str)> = text
-        .lines()
-        .map(|row| row.split_once('\t'))
-        .collect::<Option<_>>()?;
-    rows.windows(2)
-        .all(|pair| pair[0].1.as_bytes() < pair[1].1.as_bytes())
-        .then_some(rows)
 }
 
 /// How `files` differ from the files of a base: the delta, and the files
