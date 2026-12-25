@@ -345,6 +345,8 @@ impl Parser<'_> {
             '[' => self.class(*fold)?,
             '(' => {
                 let mut inner = *fold;
+                // A flag set inside a group ends with the group.
+                let extended = self.extended;
                 if self.eat('?') {
                     if self.eat('=') || self.eat('!') {
                         let ahead = self.chars[self.at - 1] == '=';
@@ -352,6 +354,7 @@ impl Parser<'_> {
                         if !self.eat(')') {
                             return self.fail("unclosed group");
                         }
+                        self.extended = extended;
                         return Ok(Some(Node::Look(Box::new(node), ahead)));
                     }
                     if self.eat('#') {
@@ -376,6 +379,7 @@ impl Parser<'_> {
                 if !self.eat(')') {
                     return self.fail("unclosed group");
                 }
+                self.extended = extended;
                 node
             }
             '*' | '+' | '?' => {
@@ -803,6 +807,12 @@ mod tests {
         let plain = Pattern::new("a b", false).unwrap();
         assert!(plain.is_match("a b").unwrap());
         assert!(!plain.is_match("ab").unwrap());
+        // The flag of a group ends with the group.
+        for source in ["(?x:a b) c", "((?x)a b) c"] {
+            let scoped = Pattern::new(source, false).unwrap();
+            assert!(scoped.is_match("ab c").unwrap(), "{source}");
+            assert!(!scoped.is_match("abc").unwrap(), "{source}");
+        }
     }
 
     #[test]

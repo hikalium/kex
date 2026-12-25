@@ -205,7 +205,10 @@ fn object(out: &mut dyn BufRead, buffer: &mut Vec<u8>) -> io::Result<Option<()>>
         .ok_or_else(|| other(format!("git cat-file: unexpected answer {line:?}")))?;
     buffer.clear();
     if size > MAX_MAIL {
-        io::copy(&mut out.take(size as u64 + 1), &mut io::sink())?;
+        let all = size as u64 + 1;
+        if io::copy(&mut out.take(all), &mut io::sink())? != all {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
         return Ok(Some(()));
     }
     buffer.resize(size + 1, 0);
@@ -279,7 +282,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
             let id = words.next()?;
             let sent: i64 = words.next()?.parse().ok()?;
             let received: i64 = words.next()?.parse().ok()?;
-            let time = if (sent - received).abs() <= MAX_SKEW {
+            let time = if sent.abs_diff(received) <= MAX_SKEW.unsigned_abs() {
                 sent
             } else {
                 received
@@ -614,10 +617,14 @@ fn in_data(
             Some((row.commit.clone(), at))
         };
         // The index of the same state is already there: name it again.
-        let old = site.releases().iter().find_map(tagged).filter(|(_, at)| {
+        // The commit itself is asked first, then every other release.
+        let same = |(_, at): &(String, _)| {
             Mail::in_pack(&site, *at)
                 .is_ok_and(|mail| mail.root.since == since && mail.root.sources == sources)
-        });
+        };
+        let old = tagged(row)
+            .filter(same)
+            .or_else(|| site.releases().iter().filter_map(tagged).find(same));
         let list = site::parse_releases(&site::format_releases(&Releases {
             chunk: site.chunk(),
             rows: site.releases().to_vec(),
@@ -729,11 +736,14 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
         let mut deleted: HashSet<String> = HashSet::new();
         let mut sources = Vec::new();
         let mut early = 0usize;
-        for state in &states {
+        // What a list removed and did not bring back in a later epoch is
+        // gone from every list, in whatever order the lists are read.
+        let mut removed: HashSet<&str> = HashSet::new();
+        for (n, state) in states.iter().enumerate() {
             let before = records.len();
             for line in state.lines.lines() {
                 if let Some(id) = line.strip_prefix("D ") {
-                    deleted.insert(id.to_string());
+                    removed.insert(id);
                     continue;
                 }
                 let record = Record::parse(line).ok_or_else(|| {
@@ -743,7 +753,7 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
                     ))
                 })?;
                 // A mail that comes back after its removal stays.
-                deleted.remove(&record.id);
+                removed.remove(record.id.as_str());
                 if since != 0 && record.time < since {
                     early += 1;
                 } else {
@@ -756,6 +766,9 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
                 head: state.head.clone(),
                 mails: records.len() - before,
             });
+            if states.get(n + 1).is_none_or(|next| next.list != state.list) {
+                deleted.extend(removed.drain().map(String::from));
+            }
         }
         drop(states);
         let read = records.len();

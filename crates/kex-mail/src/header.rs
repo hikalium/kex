@@ -70,7 +70,8 @@ fn quoted(text: &str) -> Option<Vec<u8>> {
         match bytes[i] {
             b'_' => out.push(b' '),
             b'=' => {
-                let hex = text.get(i + 1..i + 3)?;
+                // Two digits: a sign is no part of an escape.
+                let hex = text.get(i + 1..i + 3).filter(|hex| !hex.starts_with('+'))?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 2;
             }

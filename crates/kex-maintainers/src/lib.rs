@@ -461,13 +461,17 @@ impl<'a> Section<'a> {
                     // address and then prints nothing for it. The address
                     // between the brackets is what the line means.
                     let (name, address, rest) = match person(entry.value) {
-                        (name, address) if !name.is_empty() => (name, address, ""),
+                        (name, address) if !name.is_empty() => {
+                            let rest = entry.value.rsplit_once('>').map_or("", |cut| cut.1);
+                            (name, address, rest)
+                        }
                         _ => {
                             let (address, rest) = entry
                                 .value
                                 .split_once(char::is_whitespace)
                                 .unwrap_or((entry.value, ""));
-                            ("", address, rest)
+                            let bare = address.strip_prefix('<').and_then(|a| a.strip_suffix('>'));
+                            ("", bare.unwrap_or(address), rest)
                         }
                     };
                     let (role, word) = if rest.contains("subscribers-only") {
