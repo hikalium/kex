@@ -6,11 +6,12 @@
 //! that fails in transit, or that the origin answers with 429 or a 5xx
 //! status, is sent again up to [`ATTEMPTS`] times in total. Every other
 //! unexpected answer is a data error at once. Connections are kept open and
-//! reused by the agent for the life of the store.
+//! reused by the agent for the life of the store. Ranges asked for together
+//! go out on up to [`PARALLEL`] connections at a time.
 
 use kex_data::{Error, Result, Store};
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
@@ -22,6 +23,10 @@ const ATTEMPTS: u32 = 3;
 
 /// Pause before the second attempt. Each later pause is twice as long.
 const PAUSE: Duration = Duration::from_millis(200);
+
+/// How many requests [`Store::ranges`] keeps in flight: what a browser
+/// opens to one origin.
+const PARALLEL: usize = 6;
 
 /// The parts of a response the store looks at.
 struct Answer {
@@ -54,7 +59,7 @@ pub struct Http {
     /// The data root, ending in `/`.
     base: String,
     agent: ureq::Agent,
-    whole: RefCell<Option<(String, Vec<u8>)>>,
+    whole: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 /// The certificates in the PEM file at `path`, as the only trusted roots.
@@ -100,7 +105,7 @@ impl Http {
         Ok(Self {
             base: format!("{}/", base.trim_end_matches('/')),
             agent: config.into(),
-            whole: RefCell::new(None),
+            whole: Mutex::new(None),
         })
     }
 
@@ -173,7 +178,7 @@ impl Store for Http {
         if len == 0 {
             return Ok(Vec::new());
         }
-        if let Some((kept, object)) = &*self.whole.borrow()
+        if let Some((kept, object)) = &*self.whole.lock().expect("no reader panics")
             && kept == key
         {
             return slice(key, object, offset, len);
@@ -199,11 +204,36 @@ impl Store for Http {
             (206, _) => Ok(answer.body),
             (200, _) => {
                 let part = slice(key, &answer.body, offset, len);
-                *self.whole.borrow_mut() = Some((key.into(), answer.body));
+                *self.whole.lock().expect("no reader panics") = Some((key.into(), answer.body));
                 part
             }
             (status, _) => wrong(format!("HTTP {status}")),
         }
+    }
+
+    fn ranges(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>>> {
+        let read = |(key, offset, len): &(String, u64, u64)| self.range(key, *offset, *len);
+        if ranges.len() < 2 {
+            return ranges.iter().map(read).collect();
+        }
+        let answers: Vec<OnceLock<Result<Vec<u8>>>> =
+            ranges.iter().map(|_| OnceLock::new()).collect();
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..PARALLEL.min(ranges.len()) {
+                scope.spawn(|| {
+                    while let Some((i, range)) = Some(next.fetch_add(1, Ordering::Relaxed))
+                        .and_then(|i| Some((i, ranges.get(i)?)))
+                    {
+                        let _ = answers[i].set(read(range));
+                    }
+                });
+            }
+        });
+        answers
+            .into_iter()
+            .map(|answer| answer.into_inner().expect("every range was read"))
+            .collect()
     }
 }
 

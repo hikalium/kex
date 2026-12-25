@@ -206,19 +206,41 @@ impl Uses<'_, '_> {
     /// index was built, so the result has as many lines as [`FileUse`]
     /// says unless the file is shown as something other than text.
     pub fn lines(&self, path: &str, name: &str) -> Result<Vec<(u64, String)>> {
-        let file = self.release.stat(path)?;
-        if !matches!(file.kind, "text" | "bytes") {
-            return Ok(Vec::new());
-        }
-        let bytes = self.release.bytes(&file)?;
-        let found = kex_uses::lines(&bytes, name);
-        let text = Text::decode(file.kind, bytes)
-            .ok_or_else(|| Error::Data(format!("{path}: not valid {}", file.kind)))?;
-        Ok(found
+        Ok(self.lines_all(&[path], name)?.pop().unwrap_or_default())
+    }
+
+    /// [`Uses::lines`] for each of `paths`, in the order given. Reads the
+    /// listings and the files together (see [`crate::Site::read_all`]).
+    pub fn lines_all(&self, paths: &[&str], name: &str) -> Result<Vec<Vec<(u64, String)>>> {
+        let files = self
+            .release
+            .stat_all(paths)
             .into_iter()
-            .filter(|&line| line as usize <= text.len())
-            .map(|line| (u64::from(line), text.line(line as usize).to_string()))
-            .collect())
+            .collect::<Result<Vec<_>>>()?;
+        let shown: Vec<_> = files
+            .iter()
+            .filter(|file| matches!(file.kind, "text" | "bytes"))
+            .cloned()
+            .collect();
+        let mut bytes = self.release.bytes_all(&shown).into_iter();
+        files
+            .iter()
+            .map(|file| {
+                if !matches!(file.kind, "text" | "bytes") {
+                    return Ok(Vec::new());
+                }
+                let bytes = bytes.next().expect("one result per shown file")?;
+                let found = kex_uses::lines(&bytes, name);
+                let text = Text::decode(file.kind, bytes).ok_or_else(|| {
+                    Error::Data(format!("{}: not valid {}", file.path, file.kind))
+                })?;
+                Ok(found
+                    .into_iter()
+                    .filter(|&line| line as usize <= text.len())
+                    .map(|line| (u64::from(line), text.line(line as usize).to_string()))
+                    .collect())
+            })
+            .collect()
     }
 }
 

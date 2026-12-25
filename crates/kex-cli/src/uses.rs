@@ -36,32 +36,48 @@ pub(crate) fn uses(
         return Ok(());
     }
     let mut left = o.limit.unwrap_or(usize::MAX);
-    for u in found {
+    // Files are read a batch at a time, so that a store on a network gets
+    // their requests together and `-n` still stops early.
+    for batch in found.chunks(64) {
         if left == 0 {
             break;
         }
-        let path = index.path(u.file)?;
+        let paths = batch
+            .iter()
+            .map(|u| index.path(u.file))
+            .collect::<Result<Vec<String>, _>>()?;
         if o.files {
-            left -= 1;
-            if o.json {
-                writeln!(
-                    out,
-                    "{head},\"path\":{},\"lines\":{}}}",
-                    json(&path),
-                    u.lines
-                )?;
-            } else {
-                writeln!(out, "{}\t{path}", u.lines)?;
+            for (u, path) in batch.iter().zip(&paths).take(left) {
+                left -= 1;
+                if o.json {
+                    writeln!(
+                        out,
+                        "{head},\"path\":{},\"lines\":{}}}",
+                        json(path),
+                        u.lines
+                    )?;
+                } else {
+                    writeln!(out, "{}\t{path}", u.lines)?;
+                }
             }
             continue;
         }
-        for (line, text) in index.lines(&path, name)?.into_iter().take(left) {
+        let names: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let lines = index.lines_all(&names, name)?;
+        for (path, (line, text)) in paths
+            .iter()
+            .zip(lines)
+            .flat_map(|(path, lines)| lines.into_iter().map(move |row| (path, row)))
+        {
+            if left == 0 {
+                break;
+            }
             left -= 1;
             if o.json {
                 writeln!(
                     out,
                     "{head},\"path\":{},\"line\":{line},\"text\":{}}}",
-                    json(&path),
+                    json(path),
                     json(&text)
                 )?;
             } else {

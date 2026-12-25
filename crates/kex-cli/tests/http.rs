@@ -40,7 +40,7 @@ fn kex(data: &str, args: &[&str]) -> (i32, String, String) {
 }
 
 #[test]
-fn reads_the_same_data_as_a_directory_over_one_connection() {
+fn reads_the_same_data_as_a_directory_over_few_connections() {
     let origin = origin(Mode::Honest);
     assert_eq!(
         kex(&origin.url, &["revs"]),
@@ -53,10 +53,10 @@ fn reads_the_same_data_as_a_directory_over_one_connection() {
     let before = origin.connections();
     let (code, out, err) = kex(&format!("{}/", origin.url), &["verify"]);
     assert_eq!((code, err.as_str()), (0, ""), "{out}");
-    assert_eq!(
-        origin.connections(),
-        before + 1,
-        "one command reuses one connection"
+    let opened = origin.connections() - before;
+    assert!(
+        (1..=6).contains(&opened),
+        "one command reuses at most six connections, not {opened}"
     );
     let requests = origin.requests();
     assert!(requests.iter().any(|r| r.range.is_some()));

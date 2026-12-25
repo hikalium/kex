@@ -387,8 +387,13 @@ fn verify(out: &mut dyn Write, o: &Options, site: &Site, rev: Option<&str>) -> O
         let r = site.release(&commit)?;
         let all = r.walk("")?;
         let (mut files, mut bytes, mut lines) = (0u64, 0u64, 0u64);
-        for f in &all {
-            match r.text(f) {
+        // Batches bound the memory; neighbours in a batch share a request.
+        let texts = all.chunks(256).flat_map(|files| {
+            let bytes = r.bytes_all(files);
+            files.iter().zip(bytes)
+        });
+        for (f, read) in texts {
+            match read.and_then(|read| Release::decode(f, read)) {
                 Ok(_) => {
                     files += 1;
                     bytes += f.at.size;

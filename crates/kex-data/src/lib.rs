@@ -27,7 +27,7 @@ pub use kex_format::site::{Child, File};
 
 /// Why a query produced no data. Callers must keep "nothing matches" apart
 /// from "the data could not be read".
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The release, path or line does not exist in the published data.
     NotFound(String),
@@ -54,6 +54,15 @@ pub trait Store {
     fn get(&self, key: &str) -> Result<Vec<u8>>;
     /// `len` bytes of the object stored under `key`, starting at `offset`.
     fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>>;
+    /// Each `(key, offset, len)` of `ranges` as [`Store::range`] reads it,
+    /// in the order given. A store that waits on a network overrides this
+    /// to send the requests side by side.
+    fn ranges(&self, ranges: &[(String, u64, u64)]) -> Vec<Result<Vec<u8>>> {
+        ranges
+            .iter()
+            .map(|(key, offset, len)| self.range(key, *offset, *len))
+            .collect()
+    }
 }
 
 /// Where a [`Writer`] puts the files it produces.
@@ -124,6 +133,10 @@ fn inflate(bytes: &[u8], size: u64, what: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Most bytes between two objects that [`Site::read_all`] fetches together:
+/// fetching the gap costs less than another request.
+const GAP: u64 = 32 * 1024;
+
 /// The published commits of one data root.
 pub struct Site<'s> {
     store: &'s dyn Store,
@@ -152,15 +165,67 @@ impl<'s> Site<'s> {
 
     /// The decompressed object at `at`, read chunk by chunk.
     pub fn read(&self, at: Location, what: &str) -> Result<Vec<u8>> {
-        let mut packed = Vec::new();
-        let (mut offset, mut left) = (at.offset, at.packed);
-        while let Some(piece) = checked::first_piece(offset, left, self.list.chunk) {
-            let key = site::chunk_key(piece.chunk);
-            packed.extend(self.store.range(&key, piece.skip, piece.take)?);
-            offset += piece.take;
-            left -= piece.take;
+        self.read_all(&[at], |_| what.to_string())
+            .pop()
+            .expect("one object asked for")
+    }
+
+    /// The decompressed objects at `at`, in the order given, each named by
+    /// `what` in its error. Objects that lie within [`GAP`] bytes of each
+    /// other in the pack are fetched as one range per chunk, so neighbours
+    /// such as the listings of a tree or the files of a directory do not
+    /// cost a request each, and the store gets all ranges at once.
+    pub fn read_all(
+        &self,
+        at: &[Location],
+        what: impl Fn(usize) -> String,
+    ) -> Vec<Result<Vec<u8>>> {
+        let end = |at: &Location| at.offset.saturating_add(at.packed);
+        let mut order: Vec<usize> = (0..at.len()).collect();
+        order.sort_by_key(|&i| at[i].offset);
+        // Each run of neighbours: its objects, where it starts in the pack,
+        // and its ranges, which follow those of the run before.
+        let mut runs: Vec<(&[usize], u64, usize)> = Vec::new();
+        let mut ranges = Vec::new();
+        let mut rest = order.as_slice();
+        while let Some(&first) = rest.first() {
+            let start = at[first].offset;
+            let mut stop = end(&at[first]);
+            let mut run = 1;
+            while let Some(next) = rest.get(run).map(|&i| &at[i])
+                && next.offset <= stop.saturating_add(GAP)
+            {
+                stop = stop.max(end(next));
+                run += 1;
+            }
+            let (mut offset, mut left) = (start, stop - start);
+            while let Some(piece) = checked::first_piece(offset, left, self.list.chunk) {
+                ranges.push((site::chunk_key(piece.chunk), piece.skip, piece.take));
+                offset += piece.take;
+                left -= piece.take;
+            }
+            runs.push((&rest[..run], start, ranges.len()));
+            rest = &rest[run..];
         }
-        inflate(&packed, at.size, what)
+        let mut pieces = self.store.ranges(&ranges).into_iter();
+        let mut out: Vec<Result<Vec<u8>>> = at.iter().map(|_| Ok(Vec::new())).collect();
+        let mut taken = 0;
+        for (objects, start, until) in runs {
+            let span: Result<Vec<Vec<u8>>> = pieces.by_ref().take(until - taken).collect();
+            let span = span.map(|pieces| pieces.concat());
+            taken = until;
+            for &i in objects {
+                let from = (at[i].offset - start) as usize;
+                out[i] = match &span {
+                    Ok(span) => span
+                        .get(from..from.saturating_add(at[i].packed as usize))
+                        .ok_or_else(|| Error::Data(format!("{}: short read", what(i))))
+                        .and_then(|packed| inflate(packed, at[i].size, &what(i))),
+                    Err(error) => Err(error.clone()),
+                };
+            }
+        }
+        out
     }
 
     fn text(&self, at: Location, what: &str) -> Result<String> {
@@ -187,12 +252,11 @@ impl<'s> Site<'s> {
             None => return Err(Error::NotFound(format!("release {rev}"))),
         };
         let dirs = self.text(row.dirs, &format!("{}: directory table", row.name))?;
-        if site::parse_dirs(&dirs).is_none() {
-            return Err(Error::Data(format!(
-                "{}: malformed directory table",
-                row.name
-            )));
-        }
+        let dirs = site::parse_dirs(&dirs)
+            .ok_or_else(|| Error::Data(format!("{}: malformed directory table", row.name)))?
+            .into_iter()
+            .map(|(path, at)| (path.to_string(), at))
+            .collect();
         Ok(Release {
             site: self,
             name: row.name.clone(),
@@ -209,7 +273,8 @@ pub struct Release<'s> {
     /// The name the commit is published under, such as `v6.12`.
     pub name: String,
     commit: String,
-    dirs: String,
+    /// Every directory with the location of its listing, sorted by path.
+    dirs: Vec<(String, Location)>,
     /// Further objects of the commit by tag, such as the definition table.
     extra: Vec<(String, Location)>,
 }
@@ -307,10 +372,6 @@ impl Release<'_> {
         &self.commit
     }
 
-    fn dirs(&self) -> Vec<(&str, Location)> {
-        site::parse_dirs(&self.dirs).expect("validated in Site::release")
-    }
-
     fn listing(&self, dir: &str, at: Location) -> Result<Vec<Child>> {
         let what = format!("{}:{dir}/", self.name);
         let text = self.site.text(at, &what)?;
@@ -318,15 +379,22 @@ impl Release<'_> {
             .ok_or_else(|| Error::Data(format!("{what}: malformed listing")))
     }
 
+    /// The location of the listing of `dir`.
+    fn dir(&self, dir: &str) -> Option<Location> {
+        let i = self
+            .dirs
+            .binary_search_by(|row| row.0.as_str().cmp(dir))
+            .ok()?;
+        Some(self.dirs[i].1)
+    }
+
     /// The immediate children of `dir` (`""` for the root; a trailing slash
     /// is ignored), directories first, each group sorted by name.
     pub fn list(&self, dir: &str) -> Result<Vec<Child>> {
         let dir = dir.trim_end_matches('/');
-        let dirs = self.dirs();
-        let at = dirs
-            .binary_search_by(|row| row.0.cmp(dir))
-            .map(|i| dirs[i].1)
-            .map_err(|_| Error::NotFound(format!("{}:{dir}", self.name)))?;
+        let at = self
+            .dir(dir)
+            .ok_or_else(|| Error::NotFound(format!("{}:{dir}", self.name)))?;
         let mut children = self.listing(dir, at)?;
         children.sort_by_key(|c| matches!(c, Child::File(_)));
         Ok(children)
@@ -334,25 +402,53 @@ impl Release<'_> {
 
     /// The path of every directory of the commit, sorted. The root is `""`.
     pub fn directories(&self) -> Vec<&str> {
-        self.dirs().into_iter().map(|(path, _)| path).collect()
+        self.dirs.iter().map(|(path, _)| path.as_str()).collect()
     }
 
     /// The listing row for an exact file path.
     pub fn stat(&self, path: &str) -> Result<File> {
-        let (dir, _) = path.rsplit_once('/').unwrap_or(("", path));
-        let missing = || Error::NotFound(format!("{}:{path}", self.name));
-        let dirs = self.dirs();
-        let at = dirs
-            .binary_search_by(|row| row.0.cmp(dir))
-            .map(|i| dirs[i].1)
-            .map_err(|_| missing())?;
-        self.listing(dir, at)?
+        self.stat_all(&[path]).pop().expect("one path asked for")
+    }
+
+    /// The listing row for each exact file path of `paths`, in the order
+    /// given. Reads the listing of each directory once.
+    pub fn stat_all(&self, paths: &[&str]) -> Vec<Result<File>> {
+        fn dir_of(path: &str) -> &str {
+            path.rsplit_once('/').map_or("", |(dir, _)| dir)
+        }
+        let mut dirs: Vec<&str> = paths.iter().map(|path| dir_of(path)).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        dirs.retain(|dir| self.dir(dir).is_some());
+        let at: Vec<Location> = dirs.iter().filter_map(|dir| self.dir(dir)).collect();
+        let what = |i: usize| format!("{}:{}/", self.name, dirs[i]);
+        let listings: Vec<Result<Vec<Child>>> = self
+            .site
+            .read_all(&at, what)
             .into_iter()
-            .find_map(|c| match c {
-                Child::File(f) if f.path == path => Some(f),
-                _ => None,
+            .enumerate()
+            .map(|(i, bytes)| {
+                String::from_utf8(bytes?)
+                    .ok()
+                    .and_then(|text| site::parse_listing(dirs[i], &text))
+                    .ok_or_else(|| Error::Data(format!("{}: malformed listing", what(i))))
             })
-            .ok_or_else(missing)
+            .collect();
+        paths
+            .iter()
+            .map(|path| {
+                let missing = || Error::NotFound(format!("{}:{path}", self.name));
+                let i = dirs.binary_search(&dir_of(path)).map_err(|_| missing())?;
+                let children = listings[i].as_ref().map_err(Error::clone)?;
+                children
+                    .iter()
+                    .find_map(|c| match c {
+                        Child::File(f) if f.path == *path => Some(f.clone()),
+                        _ => None,
+                    })
+                    .ok_or_else(missing)
+            })
+            .collect()
     }
 
     /// Every file at or below `dir`, directory by directory in path order.
@@ -365,20 +461,22 @@ impl Release<'_> {
                     .strip_prefix(dir)
                     .is_some_and(|rest| rest.starts_with('/'))
         };
-        let mut files = Vec::new();
-        let mut found = false;
-        for (path, at) in self.dirs() {
-            if below(path) {
-                found = true;
-                for child in self.listing(path, at)? {
-                    if let Child::File(f) = child {
-                        files.push(f);
-                    }
-                }
-            }
-        }
-        if !found {
+        let dirs: Vec<&(String, Location)> = self.dirs.iter().filter(|row| below(&row.0)).collect();
+        if dirs.is_empty() {
             return Err(Error::NotFound(format!("{}:{dir}", self.name)));
+        }
+        let at: Vec<Location> = dirs.iter().map(|row| row.1).collect();
+        let what = |i: usize| format!("{}:{}/", self.name, dirs[i].0);
+        let mut files = Vec::new();
+        for (i, listing) in self.site.read_all(&at, what).into_iter().enumerate() {
+            let text = String::from_utf8(listing?)
+                .map_err(|_| Error::Data(format!("{}: not UTF-8", what(i))))?;
+            let children = site::parse_listing(&dirs[i].0, &text)
+                .ok_or_else(|| Error::Data(format!("{}: malformed listing", what(i))))?;
+            files.extend(children.into_iter().filter_map(|child| match child {
+                Child::File(f) => Some(f),
+                Child::Dir(_) => None,
+            }));
         }
         Ok(files)
     }
@@ -456,9 +554,21 @@ impl Release<'_> {
         self.site.read(file.at, &file.path)
     }
 
+    /// The bytes of each of `files`, in the order given. Files stored next
+    /// to each other are fetched together (see [`Site::read_all`]).
+    pub fn bytes_all(&self, files: &[File]) -> Vec<Result<Vec<u8>>> {
+        let at: Vec<Location> = files.iter().map(|f| f.at).collect();
+        self.site.read_all(&at, |i| files[i].path.clone())
+    }
+
     /// The file as lines, decoded the way the browser shows it.
     pub fn text(&self, file: &File) -> Result<Text> {
-        let text = Text::decode(file.kind, self.bytes(file)?)
+        Self::decode(file, self.bytes(file)?)
+    }
+
+    /// `bytes` as the lines of `file`, checked against its listing row.
+    pub fn decode(file: &File, bytes: Vec<u8>) -> Result<Text> {
+        let text = Text::decode(file.kind, bytes)
             .ok_or_else(|| Error::Data(format!("{}: not valid {}", file.path, file.kind)))?;
         if text.len() as u64 != file.lines {
             return Err(Error::Data(format!(
@@ -1321,6 +1431,57 @@ mod tests {
                 "{missing}"
             );
         }
+    }
+
+    /// Counts the ranges a store is asked for.
+    struct Counted<'a>(&'a Memory, std::cell::Cell<usize>);
+
+    impl Store for Counted<'_> {
+        fn get(&self, key: &str) -> Result<Vec<u8>> {
+            self.0.get(key)
+        }
+        fn range(&self, key: &str, offset: u64, len: u64) -> Result<Vec<u8>> {
+            self.1.set(self.1.get() + 1);
+            self.0.range(key, offset, len)
+        }
+    }
+
+    #[test]
+    fn reads_neighbours_together_in_the_order_asked_for() {
+        let m = store();
+        let counted = Counted(&m, Default::default());
+        let site = Site::open(&counted).unwrap();
+        let r = site.release(A).unwrap();
+        let mut paths: Vec<&str> = V1.iter().map(|file| file.0).collect();
+        paths.reverse();
+        paths.push("nope");
+        let files = r.stat_all(&paths);
+        assert!(matches!(files.last(), Some(Err(Error::NotFound(_)))));
+        let files: Vec<File> = files.into_iter().flatten().collect();
+        assert_eq!(files.len(), V1.len());
+        let before = counted.1.get();
+        let together = r.bytes_all(&files);
+        let ranges = counted.1.get() - before;
+        for (file, bytes) in files.iter().zip(together) {
+            assert_eq!(bytes, r.bytes(file), "{}", file.path);
+            let (_, _, expected) = V1.iter().find(|v| v.0 == file.path).unwrap();
+            assert_eq!(bytes.unwrap(), *expected);
+        }
+        // One range per chunk between the first byte and the last.
+        let start = files.iter().map(|f| f.at.offset).min().unwrap();
+        let end = files
+            .iter()
+            .map(|f| f.at.offset + f.at.packed)
+            .max()
+            .unwrap();
+        assert_eq!(ranges as u64, end.div_ceil(16) - start / 16);
+
+        let mut damaged = files[0].clone();
+        damaged.at.size += 1;
+        let read = r.bytes_all(&[damaged, files[1].clone()]);
+        assert!(matches!(read[0], Err(Error::Data(_))));
+        assert_eq!(read[1], r.bytes(&files[1]));
+        assert!(r.bytes_all(&[]).is_empty());
     }
 
     #[test]
