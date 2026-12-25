@@ -68,17 +68,23 @@ impl Config {
     }
 }
 
+/// A value that signed arithmetic gets right. A larger one is unknown
+/// rather than negative.
+fn signed(value: u64) -> Option<i64> {
+    i64::try_from(value).ok()
+}
+
 fn number(text: &str) -> Option<i64> {
     let digits = text.trim_end_matches(['u', 'U', 'l', 'L']);
     if let Some(hex) = digits
         .strip_prefix("0x")
         .or_else(|| digits.strip_prefix("0X"))
     {
-        u64::from_str_radix(hex, 16).ok().map(|v| v as i64)
+        u64::from_str_radix(hex, 16).ok().and_then(signed)
     } else if digits.len() > 1 && digits.starts_with('0') {
-        u64::from_str_radix(&digits[1..], 8).ok().map(|v| v as i64)
+        u64::from_str_radix(&digits[1..], 8).ok().and_then(signed)
     } else {
-        digits.parse::<u64>().ok().map(|v| v as i64)
+        digits.parse::<u64>().ok().and_then(signed)
     }
 }
 

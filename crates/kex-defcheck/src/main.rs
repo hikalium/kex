@@ -144,6 +144,13 @@ fn run_compare(mut args: Args) -> Result<ExitCode, String> {
         .collect();
     let partial_truth = args.flag("--partial-truth");
     let source = args.value("--source")?;
+    // Every line of a tree that is not there would look made by a macro.
+    if let Some(dir) = source
+        .as_deref()
+        .filter(|dir| !std::path::Path::new(dir).is_dir())
+    {
+        return Err(format!("--source {dir} is not a directory"));
+    }
     let config = match args.value("--config")? {
         Some(path) => {
             let config = cond::Config::read(open(&path)?).map_err(text)?;

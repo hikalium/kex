@@ -33,8 +33,11 @@ pub fn convert(input: impl BufRead) -> io::Result<(BTreeSet<Def>, u64)> {
         let cols: Vec<&str> = line.split('\t').collect();
         let def = match cols[..] {
             [name, k, language, path, number] if !name.starts_with("__anon") => kind(language, k)
-                .zip(number.parse().ok())
-                .map(|(k, n)| Def::new(name, k, path.strip_prefix("./").unwrap_or(path), n)),
+                .zip(number.parse().ok().filter(|&n: &u32| n > 0))
+                .map(|(k, n)| (k, path.strip_prefix("./").unwrap_or(path), n))
+                // What the list of definitions would not read back.
+                .filter(|(_, path, _)| !name.is_empty() && !path.is_empty())
+                .map(|(k, path, n)| Def::new(name, k, path, n)),
             _ => None,
         };
         match def {

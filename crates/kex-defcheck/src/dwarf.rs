@@ -137,7 +137,7 @@ struct Parser<'a> {
 impl Parser<'_> {
     fn finish(&mut self) {
         let die = std::mem::take(&mut self.die);
-        let (Some(kind), Some(name)) = (die.kind, die.name) else {
+        let (Some(kind), Some(name)) = (die.kind, die.name.filter(|n| !n.is_empty())) else {
             return;
         };
         self.stats.named += 1;
@@ -195,7 +195,7 @@ impl Parser<'_> {
             b"DW_AT_decl_line" => {
                 self.die.line = value(rest).and_then(|v| v.parse().ok()).unwrap_or(0)
             }
-            b"DW_AT_declaration" => self.die.declaration = true,
+            b"DW_AT_declaration" => self.die.declaration = value(rest) != Some("false"),
             _ => {}
         }
     }

@@ -131,6 +131,9 @@ fn is_word(b: u8) -> bool {
 }
 
 fn has_word(line: &[u8], word: &[u8]) -> bool {
+    if word.is_empty() {
+        return false;
+    }
     let mut from = 0;
     while let Some(at) = line[from..]
         .windows(word.len())
@@ -168,13 +171,16 @@ fn leading_call(line: &[u8]) -> Option<&str> {
 }
 
 impl Source<'_> {
+    /// The line of the definition; empty when the tree has no such line,
+    /// as for a file that the build generated.
     fn line(&mut self, def: &Def) -> &[u8] {
         if self.path != def.path {
             self.path.clone_from(&def.path);
             self.text = std::fs::read(self.root.join(&def.path)).unwrap_or_default();
         }
         let mut lines = self.text.split(|b| *b == b'\n');
-        lines.nth(def.line as usize - 1).unwrap_or(b"")
+        let at = (def.line as usize).checked_sub(1);
+        at.and_then(|at| lines.nth(at)).unwrap_or(b"")
     }
 
     /// `pasted` when the name is not written on its line, so a macro must
