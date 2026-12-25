@@ -80,8 +80,9 @@ pub enum Child {
 }
 
 /// A decimal number without a sign or leading zeros.
-pub(crate) fn number(s: &str) -> Option<u64> {
-    s.parse().ok().filter(|n: &u64| n.to_string() == s)
+pub fn number(s: &str) -> Option<u64> {
+    let plain = (s == "0" || !s.starts_with('0')) && s.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| s.parse().ok())?
 }
 
 fn hex40(s: &str) -> bool {

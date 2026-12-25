@@ -175,7 +175,7 @@ pub fn link_commits(commits: &mut [Commit]) -> Result<(), Error> {
 
 fn digits_for(count: usize, per_shard: usize) -> usize {
     (1..5)
-        .find(|d| count <= per_shard.max(1) << (4 * d))
+        .find(|d| count <= per_shard.max(1).saturating_mul(1 << (4 * d)))
         .unwrap_or(5)
 }
 
@@ -309,7 +309,7 @@ pub fn build(
             }
         }
         let keep = c.paths.len().min(options.commit_paths);
-        c.more_paths = c.paths.len() - keep;
+        c.more_paths += c.paths.len() - keep;
         c.paths.truncate(keep);
         groups[slot(&c.id)].commits.push(c);
     }

@@ -137,6 +137,9 @@ fn commit_object(raw: &[u8]) -> Option<(String, i64, String)> {
 /// Reads the commit objects `ids` in order: the author name, the author
 /// time and what the message says.
 fn read_commits(repo: &Path, ids: &[String]) -> io::Result<Vec<(String, i64, Message)>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
     pipe(cmd, (ids.join("\n") + "\n").into_bytes(), |out| {

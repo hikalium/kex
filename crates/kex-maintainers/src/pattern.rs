@@ -569,7 +569,11 @@ impl Run<'_> {
                 let right = self.char_at(at).is_some_and(word);
                 ((left != right) == *want) && then(at)
             }
-            Node::Look(inner, want) => (self.walk(inner, at, &mut |_| true) == *want) && then(at),
+            Node::Look(inner, want) => {
+                // A walk that ran out of budget says nothing about the text.
+                let hit = self.walk(inner, at, &mut |_| true);
+                !self.failed.get() && hit == *want && then(at)
+            }
             Node::Concat(nodes) => self.chain(nodes, at, then),
             Node::Alt(nodes) => nodes.iter().any(|branch| self.walk(branch, at, then)),
             Node::Repeat {
@@ -850,6 +854,9 @@ mod tests {
         assert_eq!(slow.is_match(&"x".repeat(60)), Err(Error::Exhausted));
         let deep = Pattern::new("(?:ab)*c", true).unwrap();
         assert_eq!(deep.is_match(&"ab".repeat(100_000)), Err(Error::Exhausted));
+        // A lookahead that gave up does not count as one that did not match.
+        let ahead = Pattern::new("(?!(?:ab)*c)", true).unwrap();
+        assert_eq!(ahead.is_match(&"ab".repeat(100_000)), Err(Error::Exhausted));
     }
 
     #[test]

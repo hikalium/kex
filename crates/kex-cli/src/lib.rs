@@ -349,6 +349,9 @@ fn cat(out: &mut dyn Write, o: &Options, site: &Site, arg: &str) -> Outcome {
         Some((start, end)) => (start as u64, end as u64),
         None => (1, f.lines),
     };
+    if whole && f.lines == 0 {
+        return Ok(());
+    }
     if !checked::line_range_ok(start, end, f.lines) {
         return Err(Error::NotFound(format!(
             "{}:{}:L{start}-L{end} ({} lines)",

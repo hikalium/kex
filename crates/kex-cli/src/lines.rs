@@ -57,7 +57,11 @@ pub fn log(
     let changes = lines.changed_by(&p.path, first, last)?;
     // The line index answers on its own; without a history index the
     // answer is the bare commit IDs.
-    let history = History::of(site, store, row).ok();
+    let history = match History::of(site, store, row) {
+        Ok(history) => Some(history),
+        Err(Error::NotFound(_)) => None,
+        Err(e) => return Err(e.into()),
+    };
     let mut rows: Vec<(Change, Option<Commit>)> = Vec::new();
     for change in changes {
         let commit = describe(history.as_ref(), &change)?;

@@ -29,18 +29,18 @@ fn histories<'s>(
         return Ok(vec![open(site, store, rev)?]);
     }
     let mut found: Vec<History> = Vec::new();
-    let mut failure = Error::NotFound("releases with a history index".into());
     for row in site.releases() {
         if found.iter().any(|h| h.name == row.name) {
             continue;
         }
         match History::alone(site, store, row) {
             Ok(history) => found.push(history),
-            Err(e) => failure = e,
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
         }
     }
     if found.is_empty() {
-        return Err(failure.into());
+        return Err(Error::NotFound("releases with a history index".into()).into());
     }
     Ok(found)
 }

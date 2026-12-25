@@ -167,6 +167,9 @@ fn count_lines(bytes: &[u8]) -> Option<usize> {
 
 /// [`count_lines`] of every blob in `blobs`.
 fn line_counts(repo: &Path, blobs: &[&str]) -> io::Result<Vec<Option<usize>>> {
+    if blobs.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
     let input = blobs.join("\n").into_bytes();

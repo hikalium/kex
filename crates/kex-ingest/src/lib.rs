@@ -622,8 +622,10 @@ fn index_history(
 ) -> Result<(), Failure> {
     let git_dir = need(&options.history_git, "--history-git")?;
     let out = need(&options.out, "--out")?;
-    let done = published(out)?;
-    let indexed = |commit: &String| done.iter().any(|(id, indexed)| id == commit && *indexed);
+    let indexed = |done: &[(String, bool)], commit: &String| {
+        done.iter().any(|(id, indexed)| id == commit && *indexed)
+    };
+    let mut done = published(out)?;
     let commit_of = |series: &str| {
         planned
             .iter()
@@ -638,7 +640,7 @@ fn index_history(
     // What the indexes below read: the commits to index, and `master` when
     // a stable series is among them. One request per repository.
     let todo: Vec<usize> = (0..planned.len())
-        .filter(|&at| !indexed(&commits[at]))
+        .filter(|&at| !indexed(&done, &commits[at]))
         .collect();
     let stable = todo
         .iter()
@@ -671,7 +673,9 @@ fn index_history(
         )?;
     }
     for (at, p) in planned.iter().enumerate() {
-        if indexed(&commits[at]) {
+        // A series before its first point release is the commit of its
+        // base, which the run has indexed by now.
+        if indexed(&done, &commits[at]) {
             continue;
         }
         let mut command = Command::new(program);
@@ -685,11 +689,8 @@ fn index_history(
             command.args(["--upstream", &commits[master]]);
         }
         build(program, &mut command)?;
-        let done = published(out)?;
-        if !done
-            .iter()
-            .any(|(id, indexed)| *id == commits[at] && *indexed)
-        {
+        done = published(out)?;
+        if !indexed(&done, &commits[at]) {
             return Err(format!(
                 "{} did not index {} at {}",
                 program.display(),

@@ -17,7 +17,7 @@ use kex_format::checked;
 use kex_format::defs;
 use kex_format::kbuild;
 use kex_format::parallel;
-use kex_format::site::{self, Location, Releases};
+use kex_format::site::{self, Location, Releases, number};
 use kex_format::text::Text;
 use std::fmt;
 use std::fs::File as OsFile;
@@ -125,11 +125,6 @@ impl Sink for Directory {
         std::fs::write(&partial, bytes).map_err(fail)?;
         std::fs::rename(&partial, &path).map_err(fail)
     }
-}
-
-/// A decimal number without a sign or leading zeros.
-fn number(s: &str) -> Option<u64> {
-    s.parse().ok().filter(|n: &u64| n.to_string() == s)
 }
 
 fn inflate(bytes: &[u8], size: u64, what: &str) -> Result<Vec<u8>> {
@@ -980,13 +975,16 @@ impl<S: Sink> Writer<S> {
             while !child.is_empty() {
                 let (parent, base) = child.rsplit_once('/').unwrap_or(("", child));
                 let row = site::format_subdir(base);
-                if listings
+                match listings
                     .entry(parent)
                     .or_default()
-                    .insert(base, row)
-                    .is_some()
+                    .insert(base, row.clone())
                 {
-                    break;
+                    None => {}
+                    Some(old) if old == row => break,
+                    Some(_) => {
+                        return Err(Error::Data(format!("{child} is a file and a directory")));
+                    }
                 }
                 child = parent;
             }

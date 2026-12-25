@@ -115,7 +115,9 @@ fn normalize(body: &[u8]) -> String {
         let after = &rest[at + 7..];
         out.push_str(&rest[..at + 7]);
         rest = after;
-        if !before_ok {
+        // `undefined` and `defined_x` are other names.
+        let after_ok = !after.bytes().next().is_some_and(lex::is_ident);
+        if !before_ok || !after_ok {
             continue;
         }
         let trimmed = after.trim_start();
@@ -644,6 +646,7 @@ mod tests {
             "defined(FOO) && !defined(BAR)"
         );
         assert_eq!(normalize(b" A \\\n || B"), "A || B");
+        assert_eq!(normalize(b"defined_x FOO"), "defined_x FOO");
         assert_eq!(negate("defined(A)"), "!defined(A)");
         assert_eq!(negate("!defined(A)"), "defined(A)");
         assert_eq!(negate("A || B"), "!(A || B)");

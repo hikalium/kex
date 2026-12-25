@@ -278,7 +278,10 @@ impl Shard {
                         "T" => 'T',
                         _ => return None,
                     };
-                    if !shard.paths.is_empty() || commit.more_paths != 0 {
+                    if !shard.paths.is_empty()
+                        || !shard.aliases.is_empty()
+                        || commit.more_paths != 0
+                    {
                         return None;
                     }
                     commit.paths.push(Touch {
@@ -288,7 +291,10 @@ impl Shard {
                 }
                 '+' => {
                     let commit = shard.commits.last_mut()?;
-                    if commit.more_paths != 0 || !shard.paths.is_empty() {
+                    if commit.more_paths != 0
+                        || !shard.paths.is_empty()
+                        || !shard.aliases.is_empty()
+                    {
                         return None;
                     }
                     commit.more_paths = number(rest).filter(|&n: &usize| n > 0)?;
@@ -321,7 +327,8 @@ impl Shard {
                     let kind = Kind::from_tag(tag)?;
                     let commit = shard.commits.last_mut()?;
                     let started_paths = !commit.paths.is_empty() || commit.more_paths != 0;
-                    if rest.is_empty() || started_paths || !shard.paths.is_empty() {
+                    let later = !shard.paths.is_empty() || !shard.aliases.is_empty();
+                    if rest.is_empty() || started_paths || later {
                         return None;
                     }
                     commit.refs.push(Ref {
