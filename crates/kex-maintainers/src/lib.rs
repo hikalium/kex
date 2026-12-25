@@ -154,7 +154,11 @@ fn matcher(letter: u8, value: &str, directories: &Directories) -> Matcher {
             let directory = text.ends_with('/');
             let slashes = text.matches('/').count();
             let special = |c: char| "\\.[](){}|^$*+?".contains(c);
-            let literal = text.find(special).unwrap_or(text.len());
+            // An alternative after `|` need not start the way the text does.
+            let literal = match text.contains('|') {
+                true => 0,
+                false => text.find(special).unwrap_or(text.len()),
+            };
             // A quantifier applies to the character before it, so that
             // character is not part of the literal start either.
             let quantified = text[literal..].starts_with(['*', '+', '?', '{']);
@@ -810,6 +814,16 @@ F:\t*/
         let refused: Vec<_> = m.unsupported().iter().map(|(e, _)| e.line).collect();
         assert_eq!(refused, [3, 4]);
         assert_eq!(names(&m, "lib/a.c", Some("ab")), ["S 1"]);
+    }
+
+    #[test]
+    fn an_alternative_in_a_glob_is_not_held_to_the_start_of_the_first_one() {
+        // The script matches `^a/b|c/d`, whose second branch is not anchored.
+        let dirs = Directories::default();
+        let m = Maintainers::parse("S\nF:\ta/b|c/d\n", &dirs);
+        assert_eq!(names(&m, "x/c/d", None), ["S 3"]);
+        assert_eq!(names(&m, "a/b/e", None), ["S 3"]);
+        assert!(names(&m, "x/c", None).is_empty());
     }
 
     #[test]
