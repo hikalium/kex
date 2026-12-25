@@ -5,8 +5,9 @@ Linux のコードを検索し、定義・参照とパッチの議論を辿る�
 
 ## 起動
 
-Rust stable（edition 2024）、`wasm32-unknown-unknown` ターゲット、Git、GNU Make 4.3 以上、Node.js 22.18 以上を使います。
-`rustup target add wasm32-unknown-unknown` でターゲットを追加し、`make serve` で起動します。
+Rust（edition 2024）、`wasm32-unknown-unknown` ターゲット、Git、GNU Make 4.3 以上、Node.js 22.18 以上を使います。
+Rust のバージョンは `rust-toolchain.toml` で固定してあり、rustup が clippy、rustfmt、Wasm のターゲットと一緒に入れます。公開ジョブも同じファイルを読むので、手元の `make check` と同じコンパイラと lint で検査されます。バージョンを上げるときは、このファイルだけを変えるコミットにします。
+`make serve` で起動します。
 [ローカルのモック](http://127.0.0.1:8080/) を開いてください。
 初回は GitHub から Linux v6.12 を取得して配信用のデータを生成します。`make build` で作る `target/site/` を別のサーバーで配信する場合、`.wasm` の MIME 型を `application/wasm` に設定してください。ブラウザは `data/pack/<n>` に `Range` ヘッダーで必要なバイトだけを要求します。サーバーが HTTP 206 を返せばその範囲だけを、`Range` を無視して HTTP 200 を返せばチャンク全体を受け取って必要な部分を切り出します。サーバーが `data/pack/<n>` を gzip などで圧縮して送ると、要求した範囲と違うバイトが届きます。
 

@@ -228,8 +228,8 @@ impl Index {
         if self.uses.is_none() {
             // One shard of each layer holds the row of the name.
             let mut wanted = Vec::new();
-            for n in 0..2 {
-                let Some(table) = &self.layers[n].table else {
+            for (n, layer) in self.layers.iter().enumerate() {
+                let Some(table) = &layer.table else {
                     continue;
                 };
                 let Some(at) = parse_table(table).and_then(|t| bucket_of(&t, name)) else {

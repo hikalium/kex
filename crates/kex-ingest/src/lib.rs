@@ -65,6 +65,14 @@ options for update:
                         (required with --lines-build)
   --lines-limit <n>     build at most <n> line indexes from nothing in one run
                         and leave the rest to the next run (default: no limit)
+  --mail-build <path>   the kex-mail-build program; names the mail index built from
+                        the state files in <data dir>/build/mail on the latest
+                        commit of master
+  --mail-work <dir>     where to clone the epochs of the mail archive; without it
+                        no mail is fetched and the index stays as it is
+  --mail-list <name>    a list of the archive to fetch (default: lkml); repeatable
+  --mail-since <day>    leave out mails sent before this day, as YYYY-MM-DD
+  --mail-archive <url>  where the lists are (default: lore.kernel.org)
   --kex-build-arg <arg> an extra argument for kex-build, such as --text, when it
                         builds master and the stable series; base releases are
                         built without it; repeatable
@@ -88,6 +96,11 @@ struct Options {
     lines_git: Option<PathBuf>,
     lines_limit: Option<usize>,
     kex_build_args: Vec<String>,
+    mail_build: Option<PathBuf>,
+    mail_work: Option<PathBuf>,
+    mail_lists: Vec<String>,
+    mail_since: Option<String>,
+    mail_archive: Option<String>,
     with_bases: bool,
     delete_list: Option<PathBuf>,
     keep_indexes: Option<usize>,
@@ -147,6 +160,11 @@ fn options(args: &[String]) -> Result<Options, Failure> {
                 options.lines_limit = Some(count);
             }
             "--kex-build-arg" => options.kex_build_args.push(value()?),
+            "--mail-build" => options.mail_build = Some(value()?.into()),
+            "--mail-work" => options.mail_work = Some(value()?.into()),
+            "--mail-list" => options.mail_lists.push(value()?),
+            "--mail-since" => options.mail_since = Some(value()?),
+            "--mail-archive" => options.mail_archive = Some(value()?),
             "--with-stable" => options.with_stable = true,
             "--with-bases" => options.with_bases = true,
             "--all" => options.all = true,
@@ -864,6 +882,49 @@ fn index_lines(
     Ok(())
 }
 
+/// Where `kex-mail-build` keeps what it read of each epoch. It is under
+/// `build/`, so a run gets it back from the site like the other records.
+const MAIL_STATE: &str = "build/mail";
+
+/// Fetches the new mails when `--mail-work` says where to, and names the
+/// mail index on the latest commit of master. The index is not
+/// tied to a commit, but a commit that stops being the latest of its
+/// series loses its tags, so every run names the index again;
+/// `kex-mail-build` writes nothing when the mails are the same.
+fn index_mail(options: &Options, program: &Path) -> Result<(), Failure> {
+    let out = need(&options.out, "--out")?;
+    let state = out.join(MAIL_STATE);
+    let since = options.mail_since.iter().flat_map(|day| ["--since", day]);
+    if let Some(work) = &options.mail_work {
+        let lists = match options.mail_lists.as_slice() {
+            [] => &["lkml".to_string()][..],
+            lists => lists,
+        };
+        for list in lists {
+            let mut command = Command::new(program);
+            command.args(["fetch", "--list", list]);
+            command.arg("--state").arg(&state).arg("--work").arg(work);
+            command.args(since.clone());
+            if let Some(archive) = &options.mail_archive {
+                command.args(["--archive", archive]);
+            }
+            build(program, &mut command)?;
+        }
+    }
+    // Before the first fetch there is nothing to index.
+    let read = std::fs::read_dir(&state).is_ok_and(|mut files| files.next().is_some());
+    if !read || published(out)?.is_empty() {
+        return Ok(());
+    }
+    let mut command = Command::new(program);
+    command.arg("index").arg("--state").arg(&state);
+    // Master is always a series, and the latest commit of a series keeps
+    // its tags.
+    command.arg("--data").arg(out).args(["--rev", "master"]);
+    command.args(since);
+    Ok(build(program, &mut command)?)
+}
+
 fn update(
     options: &Options,
     stdout: &mut dyn Write,
@@ -929,6 +990,9 @@ fn update(
     }
     if let Some(program) = &options.lines_build {
         index_lines(options, program, &planned, &commits, stderr)?;
+    }
+    if let Some(program) = &options.mail_build {
+        index_mail(options, program)?;
     }
     let pruned = prune(out, options.keep_indexes.unwrap_or(1), stderr)?;
     let (upload, delete) = stage(out, &pruned)?;

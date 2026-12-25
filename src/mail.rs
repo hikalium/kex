@@ -5,7 +5,7 @@
 //! and turns them into HTML.
 
 use crate::catalog::encode;
-use crate::render::{bookmark, escape, icon, saved};
+use crate::render::{attr, bookmark, escape, icon, saved};
 use crate::source::{Location, Tree};
 use kex_history::index::{Commit, PathLog, Root, Shard, Span, find_mail, hex};
 use kex_history::{iso_date, lore};
@@ -264,7 +264,14 @@ pub fn section(t: &Tree, loc: Location, view: &View) -> String {
                     )
                     .unwrap();
                 }
-                entry(&mut html, c, "");
+                // The page shows the button when a mail index is published.
+                let thread = c.mails().first().map(|id| {
+                    format!(
+                        "<button class='meta thread-open' data-thread='{}'>Show thread</button>",
+                        attr(id)
+                    )
+                });
+                entry(&mut html, c, &thread.unwrap_or_default());
             }
             if commits.len() > SHOWN {
                 html.push_str("</details>");

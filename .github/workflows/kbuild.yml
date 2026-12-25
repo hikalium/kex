@@ -31,8 +31,7 @@ jobs:
           persist-credentials: false
       - name: Prepare Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
       - name: Test
         run: cargo test --locked -p kex-kbuild
       - name: Fetch Linux v6.12
@@ -55,8 +54,7 @@ jobs:
           persist-credentials: false
       - name: Prepare Rust
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
       - name: Scan master and every longterm release
         shell: bash
         run: |
@@ -77,8 +75,7 @@ jobs:
           persist-credentials: false
       - name: Prepare Rust and the kernel toolchain
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup override set stable
+          rustup toolchain install # the version of rust-toolchain.toml
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld llvm make flex bison bc libelf-dev libssl-dev
       - name: Fetch Linux v6.12

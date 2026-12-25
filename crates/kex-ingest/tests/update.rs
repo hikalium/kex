@@ -638,3 +638,119 @@ fn indexes_the_lines_of_series_and_of_the_bases_under_stable_releases() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn fetches_mail_and_keeps_its_index_on_the_latest_master() {
+    use kex_data::mail::Mail;
+    use kex_data::{Directory, Site};
+    let dir = std::env::temp_dir().join(format!("kex-ingest-mail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    let epoch = dir.join("archive/lkml/0");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&epoch).unwrap();
+    wrapper(&dir, "kex-build");
+    wrapper(&dir, "kex-mail-build");
+
+    git(&source, &["init", "-q", "-b", "master"]);
+    commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12.1", "v6.12.1"]);
+    let first = commit(&source, "kernel/b.c", "int b;\n");
+    // An epoch of a public-inbox archive: every commit replaces the file m.
+    git(&epoch, &["init", "-q", "-b", "master"]);
+    let letter = |id: &str, parent: &str| {
+        format!(
+            "From: A <a@example.org>\nSubject: [PATCH] {id}\nMessage-ID: <{id}>\nIn-Reply-To: <{parent}>\n\nbody\n"
+        )
+    };
+    commit(&epoch, "m", &letter("one@example.org", "none@example.org"));
+    commit(&epoch, "m", &letter("two@example.org", "one@example.org"));
+
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    releases(&dir, "6.12.1");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let with_fetch = [
+        "--mail-build".to_string(),
+        path("kex-mail-build"),
+        "--mail-archive".into(),
+        path("archive"),
+        "--mail-work".into(),
+        path("mail-work"),
+    ];
+    let args = |all: &'static [usize]| -> Vec<String> {
+        all.iter().map(|&n| with_fetch[n].clone()).collect()
+    };
+    let update = |all: &'static [usize]| {
+        let args = args(all);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        world.run("update", &args)
+    };
+    let tagged = |commit: &str| {
+        let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+        let row = list
+            .lines()
+            .find(|row| row.contains(commit))
+            .unwrap()
+            .to_string();
+        row.contains("\tmail:")
+    };
+    let thread = |root: &str| {
+        let data = Directory(dir.join(root));
+        let site = Site::open(&data).unwrap();
+        let found = Mail::of(&site, &data)
+            .unwrap()
+            .thread("two@example.org")
+            .unwrap();
+        found.into_iter().map(|m| m.id).collect::<Vec<_>>()
+    };
+
+    // The next run starts from the list of files alone, as on a new runner.
+    let forget = || {
+        std::fs::remove_dir_all(dir.join("data/pack")).unwrap();
+        std::fs::remove_dir_all(dir.join("data/build")).unwrap();
+        std::fs::remove_file(dir.join("data/releases")).unwrap();
+        world.restore();
+        world.restore();
+    };
+    let (code, _, err) = update(&[0, 1, 2, 3, 4, 5]);
+    assert_eq!(code, 0, "{err}");
+    assert!(tagged(&first));
+    assert_eq!(thread("data"), ["one@example.org", "two@example.org"]);
+    assert!(
+        world
+            .upload_paths()
+            .contains(&"build/mail/lkml.0.z".to_string())
+    );
+    world.deploy();
+    assert_eq!(thread("site"), ["one@example.org", "two@example.org"]);
+
+    // Master moves and no mail is fetched: the index moves to the new
+    // commit, and what the old commit named is not deleted.
+    let second = commit(&source, "kernel/c.c", "int c;\n");
+    forget();
+    let (code, _, err) = update(&[0, 1]);
+    assert_eq!(code, 0, "{err}");
+    assert!(tagged(&second));
+    assert!(
+        !world
+            .upload_paths()
+            .iter()
+            .any(|path| path.starts_with("build/mail/"))
+    );
+    world.deploy();
+    assert_eq!(thread("site"), ["one@example.org", "two@example.org"]);
+
+    // New mail and no new commit: a new index replaces the old one.
+    commit(&epoch, "m", &letter("three@example.org", "two@example.org"));
+    forget();
+    let (code, _, err) = update(&[0, 1, 2, 3, 4, 5]);
+    assert_eq!(code, 0, "{err}");
+    world.deploy();
+    assert_eq!(thread("site").len(), 3);
+    assert!(!world.deletes().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}

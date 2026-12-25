@@ -1,0 +1,18 @@
+# A few mails for `make build`, so that the pages have a mail index to show.
+# Only the Message-IDs outside example.org are real: each is the one the
+# Link: trailer of a commit in history-v6.12.txt names, and its title is that
+# commit's. The times come from those Message-IDs. Every sender, every
+# reply and every later version is made up. The complete index comes from
+# the archive; see docs/mail-index.md.
+# <time> <Message-ID> <parent> <from> <subject>, with tabs between them.
+1723588816	20240813224016.051225657@infradead.org		Sample Author <author@example.org>	[PATCH 3/9] sched: Rework pick_next_task()
+1723625000	sample-reply-1@example.org	20240813224016.051225657@infradead.org	Sample Reviewer <reviewer@example.org>	Re: [PATCH 3/9] sched: Rework pick_next_task()
+1723630000	sample-reply-2@example.org	sample-reply-1@example.org	Sample Author <author@example.org>	Re: [PATCH 3/9] sched: Rework pick_next_task()
+1723640000	sample-reply-3@example.org	20240813224016.051225657@infradead.org	Sample Tester <tester@example.org>	Re: [PATCH 3/9] sched: Rework pick_next_task()
+1722500000	sample-v1@example.org		Sample Sender <sender@example.org>	[RFC PATCH] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()
+1722590000	sample-v1-reply@example.org	sample-v1@example.org	Sample Reviewer <reviewer@example.org>	Re: [RFC PATCH] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()
+1723195360	20240809092240.6921-1-kprateek.nayak@amd.com		Sample Sender <sender@example.org>	[PATCH v2] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()
+1723200000	sample-v2-reply@example.org	20240809092240.6921-1-kprateek.nayak@amd.com	Sample Reviewer <reviewer@example.org>	Re: [PATCH v2] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()
+1694190171	sample-cover@example.org		Sample Poster <poster@example.org>	[PATCH v3 0/7] sched: A sample series
+1694190174	20230908162254.999499-4-bigeasy@linutronix.de	sample-cover@example.org	Sample Poster <poster@example.org>	[PATCH v3 4/7] sched: Extract __schedule_loop()
+1694250000	sample-ack@example.org	20230908162254.999499-4-bigeasy@linutronix.de	Sample Reviewer <reviewer@example.org>	Re: [PATCH v3 4/7] sched: Extract __schedule_loop()

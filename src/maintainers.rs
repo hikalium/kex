@@ -5,7 +5,7 @@
 //! reader opens the Maintainers section, and `kex-maintainers` applies the
 //! rules of `scripts/get_maintainer.pl` to the path.
 
-use crate::render::{escape, icon};
+use crate::render::{attr, escape, icon};
 use crate::source::Location;
 use kex_maintainers::{Directories, FILE, Maintainers, Role};
 use std::fmt::Write;
@@ -76,7 +76,7 @@ impl Index {
                     body,
                     "<article><a href='{}' title='{}'>{}</a>",
                     kex_format::address::format(loc.sha, FILE, x.evidence_line, x.evidence_line),
-                    escape(x.evidence_text),
+                    attr(x.evidence_text),
                     escape(x.subsystem)
                 )
                 .unwrap();
@@ -105,7 +105,7 @@ impl Index {
                 _ => write!(
                     body,
                     "<a class='meta' href='mailto:{}'>{role}: {who}</a>",
-                    escape(x.to.value)
+                    attr(x.to.value)
                 ),
             }
             .unwrap();

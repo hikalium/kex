@@ -32,7 +32,8 @@ Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
                               --state <dir>
        kex-mail-build fetch --list <name> --state <dir> --work <dir>
                             [--since <YYYY-MM-DD>] [--archive <URL>]
-       kex-mail-build index --state <dir> (--out <dir> | --data <dir> [--rev <rev>])
+       kex-mail-build index (--state <dir> | --records <file>)
+                            (--out <dir> | --data <dir> [--rev <rev>])
                             [--since <YYYY-MM-DD>]
        kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
@@ -40,15 +41,18 @@ extract  reads the mails that one epoch of a list gained since the last run
          and adds their header fields to <state>/<name>.<n>.z
 fetch    clones the epochs of a list from the archive into <work>, one at
          a time, runs extract on each and removes the clone. It starts
-         with the newest epoch and stops after the first one that holds a
-         mail from before --since. An epoch that was read before and has a
+         with the newest epoch and stops after the first one whose mails
+         are mostly from before --since. An epoch that was read before and has a
          later epoch after it is not cloned again
 index    builds the index from every file in <state>. --out writes it to
          <out>/mail.z and <out>/mail.pack. --data appends it to the pack of
          a data directory that kex-build wrote and names it in the release
-         list on the commit --rev, or on the first commit of the list. When
+         list on --rev (a series name or a full commit ID), or on the first
+         commit of the list. When
          the data directory already holds the index of the same state, the
-         pack does not grow.
+         pack does not grow. --records takes the mails from a text file in
+         place of <state>: one mail a line in the form of the state files,
+         with lines that start with # left out
 covers   counts how many of the Message-IDs in <file>, one per line, each
          list's state files hold and how many each list adds to the lists
          before it, and writes the Message-IDs none holds to --missing
@@ -272,8 +276,8 @@ fn extract(words: &[String]) -> Result<io::Result<()>, String> {
 /// its state file in `dir`. Returns what to tell the caller.
 fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<String> {
     let started = Instant::now();
-    fs::create_dir_all(&dir)?;
-    let path = State::path(&dir, &list, epoch);
+    fs::create_dir_all(dir)?;
+    let path = State::path(dir, list, epoch);
     let mut state = if path.exists() {
         State::read(&path)?
     } else {
@@ -285,19 +289,19 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
         }
     };
 
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
     let head = output(cmd)
         .map_err(|_| other(format!("{}: HEAD is not a commit", repo.display())))?
         .trim()
         .to_string();
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["log", "--reverse", "--format=%H %at %ct"]);
     if state.head.is_empty() {
         cmd.arg(&head);
     } else {
         // A fetch that is too shallow lacks the commit read last time.
-        let mut check = git(&repo);
+        let mut check = git(repo);
         check.args(["merge-base", "--is-ancestor", &state.head, &head]);
         if !check.stderr(Stdio::null()).status()?.success() {
             return Err(other(format!(
@@ -331,7 +335,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
     for (id, _) in &commits {
         input.push_str(&format!("{id}:m\n{id}:d\n"));
     }
-    let mut cmd = git(&repo);
+    let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
     let (mut added, mut removed, mut skipped) = (0usize, 0usize, 0usize);
     let lines = &mut state.lines;
@@ -365,7 +369,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
         Ok(())
     })?;
     state.head = head.clone();
-    state.write(&dir)?;
+    state.write(dir)?;
     Ok(format!(
         "{list} {epoch} {head}: {} commits, {added} mails, {removed} removals, \
          {skipped} skipped, {:.1} s",
@@ -374,11 +378,17 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
     ))
 }
 
-/// The earliest time of a mail in a state file; `None` without mails.
-fn earliest(state: &State) -> Option<i64> {
-    (state.lines.lines())
-        .filter_map(|line| Record::parse(line).map(|r| r.time))
-        .min()
+/// Whether more than half of the mails of a state file say they were sent
+/// before `since`. A few mails of every epoch carry a wrong date, often one
+/// years in the past, so the earliest mail says nothing about the epoch.
+fn mostly_before(state: &State, since: i64) -> bool {
+    let times = (state.lines.lines()).filter_map(|line| Record::parse(line).map(|r| r.time));
+    let (mut all, mut before) = (0usize, 0usize);
+    for time in times {
+        all += 1;
+        before += usize::from(time < since);
+    }
+    before * 2 > all
 }
 
 fn fetch(words: &[String]) -> Result<io::Result<()>, String> {
@@ -451,7 +461,7 @@ fn fetch(words: &[String]) -> Result<io::Result<()>, String> {
                 println!("{}, clone {clone:.1} s", said?);
             }
             let state = State::read(&State::path(&dir, &list, epoch))?;
-            if since != 0 && earliest(&state).is_some_and(|time| time < since) {
+            if since != 0 && mostly_before(&state, since) {
                 break;
             }
         }
@@ -630,12 +640,17 @@ fn in_data(
     let dir = Directory(data.to_path_buf());
     let (list, commit, old) = {
         let site = Site::open(&dir).map_err(data_error)?;
-        let commit = match rev {
-            Some(rev) => site.release(rev).map_err(data_error)?.commit().to_string(),
-            None => (site.releases().first())
-                .map(|row| row.commit.clone())
-                .ok_or_else(|| other("the data directory publishes no commit"))?,
+        // Found in the list alone: the files of the commit may not be here.
+        let rows = site.releases();
+        let row = match rev {
+            Some(rev) => (rows.iter().find(|row| row.name == rev))
+                .or_else(|| rows.iter().find(|row| row.commit == rev))
+                .ok_or_else(|| other(format!("the data directory publishes no {rev}")))?,
+            None => {
+                (rows.first()).ok_or_else(|| other("the data directory publishes no commit"))?
+            }
         };
+        let commit = row.commit.clone();
         let tagged = |row: &site::Release| {
             let at = row.extra.iter().find(|(tag, _)| tag == TAG)?.1;
             Some((row.commit.clone(), at))
@@ -718,8 +733,22 @@ fn in_data(
 }
 
 fn index(words: &[String]) -> Result<io::Result<()>, String> {
-    let found = options(words, &["--state", "--out", "--since", "--data", "--rev"])?;
-    let dir = PathBuf::from(need(&found[0], "--state")?);
+    let found = options(
+        words,
+        &[
+            "--state",
+            "--out",
+            "--since",
+            "--data",
+            "--rev",
+            "--records",
+        ],
+    )?;
+    let (dir, sample) = match (&found[0], &found[5]) {
+        (Some(dir), None) => (PathBuf::from(dir), None),
+        (None, Some(file)) => (PathBuf::new(), Some(PathBuf::from(file))),
+        _ => return Err("give one of --state and --records".into()),
+    };
     let (out, data) = match (&found[1], &found[3]) {
         (Some(out), None) if found[4].is_none() => (PathBuf::from(out), None),
         (None, Some(data)) => (PathBuf::new(), Some(PathBuf::from(data))),
@@ -733,7 +762,10 @@ fn index(words: &[String]) -> Result<io::Result<()>, String> {
     };
     Ok((|| {
         let started = Instant::now();
-        let states = states(&dir)?;
+        let states = match &sample {
+            Some(file) => vec![sample_state(file)?],
+            None => states(&dir)?,
+        };
 
         let mut records = Vec::new();
         let mut deleted: HashSet<String> = HashSet::new();
@@ -878,6 +910,25 @@ fn states(dir: &Path) -> io::Result<Vec<State>> {
     }
     states.sort_by(|a, b| (&a.list, a.epoch).cmp(&(&b.list, b.epoch)));
     Ok(states)
+}
+
+/// The mails of a text file as the state of a list named `sample`.
+fn sample_state(file: &Path) -> io::Result<State> {
+    let text = fs::read_to_string(file)?;
+    let mut lines = String::new();
+    for line in text
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        lines.push_str(line);
+        lines.push('\n');
+    }
+    Ok(State {
+        list: "sample".into(),
+        epoch: 0,
+        head: "0".repeat(40),
+        lines,
+    })
 }
 
 fn covers(words: &[String]) -> Result<io::Result<()>, String> {
