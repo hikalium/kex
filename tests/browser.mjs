@@ -340,6 +340,28 @@ test('a name in the code or the search box leads to its definitions from the ind
   assert.ok(await p.locator('#results a').first().evaluate(a => a.classList.contains('chosen')));
   await p.press('#query', 'Enter');
   await p.waitForSelector('[data-path="include/linux/numa.h"][data-range=L13] .selected');
+  // The start of a name is enough: the names that begin with it come with their definitions.
+  await p.fill('#query', 'vm_area_struc');
+  await p.waitForSelector('#results h3:text("Names that start with vm_area_struc")');
+  const named = await p.locator('#results h3:text("Names that start with") ~ a span').allTextContents();
+  assert.match(named[0], /^vm_area_structinclude\/linux\/mm_types\.h:\d+ · struct/);
+  assert.ok(await p.locator('#results a').first().evaluate(a => a.classList.contains('chosen')));
+  // The whole name lists its own definitions first, then the longer names.
+  await p.fill('#query', 'schedule');
+  await p.waitForSelector('#results h3:text("Names that start with schedule")');
+  assert.match(await p.textContent('#results h3 >> nth=0'), /definitions? of schedule$/);
+  const longer = await p.locator('#results h3:text("Names that start with") ~ a .badge + span').evaluateAll(all => all.map(span => span.firstChild.data));
+  // Eight names at most, in name order; the matches of the samples follow them.
+  assert.deepEqual(longer.slice(0, 8), ['schedule_3rdack_retransmission', 'schedule_and_wake_txq', 'schedule_autocommit', 'schedule_bh',
+    'schedule_block_write', 'schedule_chk_task', 'schedule_commit', 'schedule_console_callback']);
+  // The rows of the list start at its left edge.
+  const edges = await p.locator('#results a').evaluateAll(all => all.map(a => Math.round(a.firstElementChild.getBoundingClientRect().x - a.getBoundingClientRect().x)));
+  assert.equal(new Set(edges).size, 1, edges.join());
+  await p.fill('#query', 'vm_area_struc');
+  await p.waitForSelector('#results h3:text("Names that start with vm_area_struc")');
+  await p.press('#query', 'Enter');
+  await p.waitForSelector('[data-path="include/linux/mm_types.h"] .selected');
+  assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);
 });
 
 test('a click on a name counts its references, and the list leads to each line', async t => {

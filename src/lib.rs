@@ -697,13 +697,23 @@ impl Explorer {
             // there are none, or `unavailable` without an index.
             // 61 asks for what every lookup reads, ahead of the first one, and
             // answers `ready` once it is there.
-            50 | 61 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
+            // 62 lists the first other names that start with the input, each
+            // with the definition a reader here would be taken to.
+            50 | 61 | 62 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
                 Some((index, places)) => {
+                    let mut names = String::new();
                     let step = match action {
                         50 => self.defs.step(loc.sha, places, input.trim(), loc.path),
-                        _ => match self.defs.prepare(places) {
+                        61 => match self.defs.prepare(places) {
                             need if need.is_empty() => defs::Step::Ready,
                             need => defs::Step::Need(need),
+                        },
+                        _ => match self.defs.names(loc.sha, places, input.trim(), loc.path) {
+                            Ok(html) => {
+                                names = html;
+                                defs::Step::Ready
+                            }
+                            Err(need) => defs::Step::Need(need),
                         },
                     };
                     match step {
@@ -713,6 +723,7 @@ impl Explorer {
                             })
                         }
                         defs::Step::Ready if action == 61 => "ready".into(),
+                        defs::Step::Ready if action == 62 => names,
                         defs::Step::Ready => self.defs.found.as_ref().unwrap().choices(),
                     }
                 }

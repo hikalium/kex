@@ -100,6 +100,8 @@ pub struct Index {
 }
 
 const BUCKETS: usize = 32;
+/// The names that a search lists beyond the one that was typed.
+const NAMES: usize = 8;
 
 // Generic kernel code first, then one architecture's, then copies kept for tools and examples.
 fn tier(path: &str) -> u8 {
@@ -268,6 +270,133 @@ impl Index {
                 condition: d.condition.into(),
             })
             .collect())
+    }
+
+    // The definitions of the first names that start with `prefix` in the
+    // index whose table is at `table`, in name order, or the object to fetch
+    // first. Every definition of more names than a search lists is read.
+    fn starting(
+        &self,
+        table: Object,
+        prefix: &str,
+    ) -> Result<Vec<(String, Candidate)>, (Role, Object)> {
+        let text = self.text(Role::Table, table).ok_or((Role::Table, table))?;
+        // The bucket of the prefix itself, then each next one whose first
+        // name starts with the prefix.
+        let after = partition(text, |first| first <= prefix);
+        let start = text[..after].trim_end_matches('\n').rfind('\n');
+        let mut found: Vec<(String, Candidate)> = Vec::new();
+        let mut names = 0;
+        for (n, row) in text[start.map_or(0, |i| i + 1)..].lines().enumerate() {
+            let mut fields = row.split(['\t', ' ']);
+            if !fields
+                .next()
+                .is_some_and(|first| n == 0 || first.starts_with(prefix))
+            {
+                break;
+            }
+            let mut number = || fields.next()?.parse().ok();
+            let (Some(offset), Some(packed), Some(size)) = (number(), number(), number()) else {
+                break;
+            };
+            let at = Object {
+                offset,
+                packed,
+                size,
+            };
+            let bucket = self.text(Role::Bucket, at).ok_or((Role::Bucket, at))?;
+            let from = partition(bucket, |row| row < prefix);
+            for line in bucket[from..].lines() {
+                // `take` checked the bucket, so one of its rows reads alone.
+                let Some(d) = defs::parse_bucket(line).and_then(|mut row| row.pop()) else {
+                    return Ok(found);
+                };
+                names += usize::from(found.last().is_none_or(|f| f.0 != d.name));
+                // The name itself and one more are read beyond those listed.
+                if !d.name.starts_with(prefix) || names > NAMES + 2 {
+                    return Ok(found);
+                }
+                found.push((
+                    d.name.into(),
+                    Candidate {
+                        kind: d.kind,
+                        path: d.path.into(),
+                        line: d.line as usize,
+                        condition: d.condition.into(),
+                    },
+                ));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The first names of `commit` that start with `prefix`, other than
+    /// `prefix` itself, as rows for the search list: each with the
+    /// definition that a reader standing in the file `here` would be taken
+    /// to. Empty when there is none; the objects to fetch when some are
+    /// missing.
+    pub fn names(
+        &self,
+        commit: &str,
+        places: Places,
+        prefix: &str,
+        here: &str,
+    ) -> Result<String, Vec<(Role, Object)>> {
+        // One letter starts thousands of names.
+        if prefix.len() < 2 || !defs::valid_name(prefix) {
+            return Ok(String::new());
+        }
+        let mut need = Vec::new();
+        let gone = match places.gone {
+            Some(at) => self.text(Role::Gone, at).or_else(|| {
+                need.push((Role::Gone, at));
+                None
+            }),
+            None => Some(""),
+        };
+        let base = self.starting(places.base, prefix).map_err(|n| need.push(n));
+        let delta = match places.delta {
+            Some(table) => self.starting(table, prefix).map_err(|n| need.push(n)),
+            None => Ok(Vec::new()),
+        };
+        let (Some(gone), Ok(mut all), Ok(delta)) = (gone, base, delta) else {
+            return Err(need);
+        };
+        let gone: Vec<&str> = gone.lines().collect();
+        all.retain(|c| gone.binary_search(&c.1.path.as_str()).is_err());
+        all.extend(delta);
+        all.retain(|c| c.0 != prefix);
+        // Each index was read to the same number of names, so the first
+        // names of the two together are complete.
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut html = String::new();
+        for rows in all.chunk_by(|a, b| a.0 == b.0).take(NAMES) {
+            let name = &rows[0].0;
+            let (ranked, _) = rank(rows.iter().map(|r| r.1.clone()).collect(), here);
+            let c = &ranked[0];
+            let more = match ranked.len() {
+                1 => String::new(),
+                n => format!(" · {n} definitions"),
+            };
+            write!(
+                html,
+                "<a href='{}'><b class='badge'>{}</b><span>{}<small>{}:{} · {}{more}</small></span></a>",
+                address::format(commit, &c.path, c.line, c.line),
+                mark(c.kind),
+                escape(name),
+                escape(&c.path),
+                c.line,
+                c.kind
+            )
+            .unwrap();
+        }
+        if html.is_empty() {
+            return Ok(html);
+        }
+        Ok(format!(
+            "<div><h3>Names that start with {}</h3>{html}</div>",
+            escape(prefix)
+        ))
     }
 
     /// The objects that every lookup reads, whatever the name: the tables
@@ -496,6 +625,60 @@ mod tests {
         assert!(index.found.as_ref().unwrap().rows.is_empty());
         assert_eq!(index.step("c", places, "not a name", "b.c"), Step::Ready);
         assert!(index.found.as_ref().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn lists_the_names_that_start_with_what_was_typed_across_buckets_and_layers() {
+        let first = "bar\tmacro\ta.h\t3\t\nfoo\tfunction\ta.c\t7\t\nfoo_a\tfunction\tb.c\t9\t\n";
+        let second = "foo_b\tstruct\tb.c\t2\t\nfoo_b\tstruct\tz.h\t5\t\nfop\tmacro\ta.h\t1\t\n";
+        let delta = "foo_c\tfunction\tnew.c\t2\t\n";
+        let (one, two, three) = (object(10, first), object(20, second), object(30, delta));
+        let table = defs::format_table_row("", one) + &defs::format_table_row("foo_b", two);
+        let delta_table = defs::format_table_row("", three);
+        let gone = "z.h\n";
+        let places = Places {
+            base: object(40, &table),
+            delta: Some(object(50, &delta_table)),
+            gone: Some(object(60, gone)),
+        };
+        let mut index = Index::default();
+        // The tables and the void paths first, then every bucket the prefix reaches.
+        assert_eq!(index.names("c", places, "fo", "b.c").unwrap_err().len(), 3);
+        assert!(index.take(Role::Table, places.base, table.into_bytes()));
+        assert!(index.take(Role::Table, places.delta.unwrap(), delta_table.into_bytes()));
+        assert!(index.take(Role::Gone, places.gone.unwrap(), gone.into()));
+        let need = index.names("c", places, "fo", "b.c").unwrap_err();
+        assert_eq!(need, [(Role::Bucket, one), (Role::Bucket, three)]);
+        assert!(index.take(Role::Bucket, one, first.into()));
+        assert!(index.take(Role::Bucket, three, delta.into()));
+        assert_eq!(
+            index.names("c", places, "fo", "b.c").unwrap_err(),
+            [(Role::Bucket, two)]
+        );
+        assert!(index.take(Role::Bucket, two, second.into()));
+        let html = index.names("c", places, "foo", "b.c").unwrap();
+        // The name itself is not repeated, the void path is left out, and
+        // the names of both layers come in name order.
+        let names: Vec<&str> = html
+            .split("<span>")
+            .skip(1)
+            .map(|row| row.split('<').next().unwrap())
+            .collect();
+        assert_eq!(names, ["foo_a", "foo_b", "foo_c"]);
+        assert!(
+            html.starts_with("<div><h3>Names that start with foo</h3><a href='#/linux/c/b.c:L9'>")
+        );
+        assert!(html.contains("foo_b<small>b.c:2 · struct</small>"));
+        assert!(
+            index
+                .names("c", places, "fo", "b.c")
+                .unwrap()
+                .contains(">fop<")
+        );
+        // Nothing for one letter, for text that is no name, and for no match.
+        for prefix in ["f", "not a name", "fox"] {
+            assert_eq!(index.names("c", places, prefix, "b.c").unwrap(), "");
+        }
     }
 
     #[test]

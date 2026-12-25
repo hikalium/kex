@@ -726,17 +726,18 @@ async function named(name, turn) {
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
   let html;
   try {
-    html = await definitions(name);
+    // The definitions of the name itself, then the names that start with it.
+    html = (await Promise.all([definitions(name), settle(62, name)])).filter(list => list[0] === '<').join('');
   } catch (error) {
     return console.error(error);
   }
-  if (turn !== lookups || results.hidden || !html || html === 'unavailable' || html === 'sample') return;
+  if (turn !== lookups || results.hidden || !html) return;
   const block = document.createElement('template');
   block.innerHTML = html;
   const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
   for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
   results.querySelector('.chosen')?.classList.remove('chosen');
-  results.prepend(...block.content.firstElementChild.childNodes);
+  results.prepend(...[...block.content.children].flatMap(list => [...list.childNodes]));
   results.querySelector('a').classList.add('chosen');
   results.scrollTop = index = 0;
 }
