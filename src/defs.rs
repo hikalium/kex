@@ -205,7 +205,11 @@ fn partition(text: &str, below: impl Fn(&str) -> bool) -> usize {
     let (mut low, mut high) = (0, text.len());
     while low < high {
         let middle = low + (high - low) / 2;
-        let start = text[low..middle].rfind('\n').map_or(low, |i| low + i + 1);
+        // The middle may fall inside a character, so the search is over bytes.
+        let before = text.as_bytes()[low..middle]
+            .iter()
+            .rposition(|&b| b == b'\n');
+        let start = before.map_or(low, |i| low + i + 1);
         let end = text[start..]
             .find('\n')
             .map_or(text.len(), |i| start + i + 1);
@@ -367,6 +371,11 @@ mod tests {
         assert_eq!(partition(text, |first| first <= "z"), text.len());
         assert_eq!(partition(text, |_| false), 0);
         assert_eq!(partition("", |_| true), 0);
+        // The middle of the text may be inside a character.
+        for wide in ["a\t€\n", "a\té\nb\t€€\n", "é\t1\n€\t2\n"] {
+            assert_eq!(partition(wide, |_| true), wide.len());
+            assert_eq!(partition(wide, |_| false), 0);
+        }
         // The last line may lack its line feed.
         assert_eq!(partition("a\nb", |first| first <= "a"), 2);
         assert_eq!(partition("a\nb", |first| first <= "b"), 3);

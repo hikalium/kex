@@ -149,7 +149,7 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
         // As everywhere in the format: no sign and no leading zeros.
         let mut number = || {
             let field = fields.next()?;
-            field.parse().ok().filter(|n: &u64| n.to_string() == field)
+            kex_format::site::number(field)
         };
         let at = At {
             offset: number()?,
@@ -337,6 +337,8 @@ impl Index {
         let opened = self.prepare(commit, places);
         let query = query.trim();
         let needle = fold(query).unwrap_or_default();
+        // The heading shows the query as typed, also when only its case changed.
+        self.label = query.into();
         if needle != self.needle || self.stage.is_none() {
             // Another search: what is kept between searches stays.
             if self.objects.len() > KEPT {
@@ -344,7 +346,6 @@ impl Index {
             }
             self.files.clear();
             self.hits.clear();
-            self.label = query.into();
             self.needle = needle;
             self.stage = None;
             (self.scanned, self.more) = (0, false);

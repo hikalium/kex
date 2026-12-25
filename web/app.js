@@ -85,7 +85,7 @@ function chunk(n) {
 }
 function keep(n, bytes) {
   whole.set(n, bytes);
-  bytes.catch(() => whole.delete(n));
+  bytes.catch(() => whole.get(n) === bytes && whole.delete(n));
   if (whole.size > 8) whole.delete(whole.keys().next().value);
 }
 async function piece(n, skip, take, signal) {
@@ -464,7 +464,7 @@ async function draw() {
   // on a name and the first search do not wait for it.
   settle(61, '', signal).catch(() => {});
 }
-const numbers = hash => /:L(\d+)(?:-L(\d+))?$/.exec(hash).slice(1).filter(Boolean).map(Number);
+const numbers = hash => (/:L(\d+)(?:-L(\d+))?$/.exec(hash) ?? []).slice(1).filter(Boolean).map(Number);
 // The lines on the page, if they are complete and include the selection that `hash` names.
 function shown(hash) {
   const lines = $('#source .lines[data-complete]');
@@ -646,8 +646,12 @@ function search() {
     if (submit === query.value) results.querySelector('a')?.click();
   }, error => {
     results.ariaBusy = null;
-    results.lastElementChild.textContent = 'Could not load file paths. Type again to retry.';
-    results.lastElementChild.role = 'alert';
+    // The matches in file contents may have been added below the note.
+    const note = $('#paths-status');
+    if (note) {
+      note.textContent = 'Could not load file paths. Type again to retry.';
+      note.role = 'alert';
+    }
     console.error(error);
   }).finally(() => paths = null);
   results.innerHTML = run(1, query.value);
@@ -664,7 +668,7 @@ function search() {
   }, 150);
   textual(text);
   results.ariaBusy = pending ? 'true' : null;
-  if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
+  if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" id="paths-status" role="status">Searching file paths…</p>');
 }
 // The lines of the shown commit that contain the words in the search box,
 // below the other matches. A search that the person typed past is dropped;

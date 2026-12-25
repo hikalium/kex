@@ -235,8 +235,9 @@ impl Index {
                 };
                 // The last shard whose first name is not greater.
                 let after = table.partition_point(|row| row.0.as_str() <= name);
+                // A name before the first shard has no uses in the layer.
                 let Some(row) = after.checked_sub(1).map(|i| &table[i]) else {
-                    return Step::Invalid;
+                    continue;
                 };
                 wanted.push((n, row.1));
             }
@@ -289,6 +290,8 @@ impl Index {
                 .map(|(layer, n)| (layer, n / 1024))
                 .filter(|(layer, chunk)| !self.layers[*layer].chunks.contains_key(chunk))
                 .collect();
+            // The layers alternate in path order.
+            chunks.sort_unstable();
             chunks.dedup();
             if !chunks.is_empty() {
                 let mut objects = Vec::new();
@@ -643,6 +646,12 @@ mod tests {
         site.lookup(&mut index, places, "foo");
         let html = index.section(loc("b.h", 1));
         assert_eq!(refs(&html), ["a0.c:L1", "b.h:L1", "d.c:L2", "e.c:L1"]);
+
+        // A name that only the base has.
+        let mut index = Index::default();
+        site.lookup(&mut index, places, "bar");
+        let html = index.section(loc("a0.c", 1));
+        assert!(html.contains("<span class='count'>2</span>"), "{html}");
 
         // Differences that do not fit the layers are refused.
         let wrong = Delta {

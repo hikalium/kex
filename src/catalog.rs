@@ -358,7 +358,7 @@ impl Catalog {
     pub fn resolve(&self, path: &str, start: usize, end: usize) -> Option<Location> {
         let decoded = address::decode(path);
         let entry = self.file(decoded.as_str())?;
-        (start > 0 && end <= entry.lines).then_some(Location {
+        (start > 0 && start <= end && end <= entry.lines).then_some(Location {
             sha: self.sha,
             path: entry.path,
             start,
@@ -469,6 +469,7 @@ mod tests {
         assert_eq!(c.resolve(path, 2, 3).unwrap().path, path);
         assert!(c.resolve(path, 0, 1).is_none());
         assert!(c.resolve(path, 3, 4).is_none());
+        assert!(c.resolve(path, 3, 2).is_none());
         assert!(c.resolve("kernel/sched/missing.c", 1, 1).is_none());
         assert!(c.resolve("kernel/sched", 1, 1).is_none());
         assert!(c.offers("kernel/sched/core.c"));
