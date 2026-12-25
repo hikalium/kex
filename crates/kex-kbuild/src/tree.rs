@@ -132,7 +132,9 @@ impl Tree {
         let mut texts = HashMap::new();
         for path in &wanted {
             let mut header = String::new();
-            stdout.read_line(&mut header)?;
+            if stdout.read_line(&mut header)? == 0 {
+                return Err(io::Error::other("git cat-file ended early"));
+            }
             let mut fields = header.split_whitespace();
             let (Some(_), Some(kind), Some(size)) = (fields.next(), fields.next(), fields.next())
             else {
@@ -149,12 +151,16 @@ impl Tree {
         writer
             .join()
             .map_err(|_| io::Error::other("git writer"))??;
-        child.wait()?;
+        if !child.wait()?.success() {
+            return Err(io::Error::other("git cat-file failed"));
+        }
+        // The tree keeps what it has read, so a text is handed over once.
+        let texts = RefCell::new(texts);
         let git_dir = git_dir.to_path_buf();
         let rev = rev.to_string();
         Ok(Tree::new(paths, move |path| {
-            if let Some(text) = texts.get(path) {
-                return Some(text.clone());
+            if let Some(text) = texts.borrow_mut().remove(path) {
+                return Some(text);
             }
             let out = Command::new("git")
                 .arg("--no-replace-objects")
@@ -197,6 +203,9 @@ impl Tree {
     pub fn glob(&self, pattern: &str) -> Vec<String> {
         // Walk one path component at a time, so the cost follows the
         // number of matches and not the size of the tree.
+        if pattern.is_empty() {
+            return Vec::new();
+        }
         let mut found = vec![String::new()];
         for part in pattern.split('/') {
             let mut next = Vec::new();

@@ -486,3 +486,85 @@ fn runaway_includes_stop_and_are_reported() {
     assert_eq!(index.incomplete(), ["loop"]);
     assert_eq!(conds(&index, "fine/ok.c"), ["x86_64: 1"]);
 }
+
+/// Each construct here was read wrongly before a review pointed at it.
+#[test]
+fn make_is_followed_where_it_is_easy_to_go_wrong() {
+    let mut all = vec![
+        ("Kbuild", "obj-y += arch/$(SRCARCH)/ d/\n"),
+        (
+            "arch/x86/Makefile",
+            "BITS := 64\nNAMES := one\nexport BITS NAMES\n\
+             ifdef CONFIG_A\n\
+             all:\n\
+             \t$(Q)$(MAKE) $(build)=tools/a\n\
+             endif\n\
+             # $(Q)$(MAKE) $(build)=tools/never\n",
+        ),
+        ("arch/x86/Kbuild", ""),
+        (
+            "d/Makefile",
+            "BITS ?= 32\n\
+             NAMES += two\n\
+             obj-y += bits_$(BITS).o $(addsuffix .o,$(NAMES))\n\
+             pair = $(1)_$(2).o\n\
+             outer = $(call pair,x,$(1))\n\
+             obj-y += $(call outer,y)\n\
+             obj-y += $(patsubst %.gone,,a.gone) $(wordlist 2,3,w1.o w2.o w3.o w4.o)\n\
+             ifdef CONFIG_A\n\
+             kind := a\n\
+             else\n\
+             kind := b\n\
+             endif\n\
+             ifdef CONFIG_A\n\
+             else ifeq ($(kind),b)\n\
+             obj-y += not_a.o\n\
+             endif\n\
+             include $(if $(CONFIG_B),d/more.mk)\n\
+             obj-$(if $(patsubst %,,x),y,n) += empty.o\n",
+        ),
+        ("d/more.mk", "obj-y += more.o\n"),
+        ("tools/a/Makefile", "obj-y += tool.o\n"),
+        ("tools/never/Makefile", "obj-y += never.o\n"),
+        ("tools/a/tool.c", ""),
+        ("tools/never/never.c", ""),
+    ];
+    let files = [
+        "bits_64.c",
+        "bits_32.c",
+        "one.c",
+        "two.c",
+        "x_y.c",
+        "x_x.c",
+        "w1.c",
+        "w2.c",
+        "w3.c",
+        "w4.c",
+        "not_a.c",
+        "more.c",
+        "empty.c",
+    ];
+    let paths: Vec<String> = files.iter().map(|f| format!("d/{f}")).collect();
+    all.extend(paths.iter().map(|p| (p.as_str(), "")));
+    let tree = tree(&all);
+    let index = scan(&tree, &[Arch::X86_64]);
+    let of = |path: &str| conds(&index, path);
+    // `?=` and `+=` keep what the architecture Makefile exported.
+    assert_eq!(of("d/bits_64.c"), ["x86_64: 1"]);
+    assert!(of("d/bits_32.c").is_empty());
+    assert_eq!(of("d/one.c"), ["x86_64: 1"]);
+    assert_eq!(of("d/two.c"), ["x86_64: 1"]);
+    // `$(1)` in an argument is the argument of the caller.
+    assert_eq!(of("d/x_y.c"), ["x86_64: 1"]);
+    assert!(of("d/x_x.c").is_empty());
+    assert_eq!(of("d/w2.c"), ["x86_64: 1"]);
+    assert_eq!(of("d/w3.c"), ["x86_64: 1"]);
+    assert!(of("d/w1.c").is_empty() && of("d/w4.c").is_empty());
+    // The test of `else ifeq` is read where the first branch does not hold.
+    assert_eq!(of("d/not_a.c"), ["x86_64: !CONFIG_A"]);
+    assert_eq!(of("d/more.c"), ["x86_64: CONFIG_B"]);
+    // A word that a substitution empties is no word.
+    assert!(of("d/empty.c").is_empty());
+    assert_eq!(of("tools/a/tool.c"), ["x86_64: CONFIG_A"]);
+    assert!(of("tools/never/never.c").is_empty());
+}

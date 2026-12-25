@@ -83,7 +83,7 @@ pub struct Eval<'a> {
     /// Names given to `export`.
     pub exports: HashSet<String>,
     /// Directories built through `$(build)=dir` in rules.
-    builds: Vec<(String, At)>,
+    builds: Vec<(String, Cond, At)>,
     /// Pattern rules that compile an object from a differently named
     /// source, such as `%-64.o: %.S`.
     pub patterns: Vec<Pattern>,
@@ -162,11 +162,12 @@ impl<'a> Eval<'a> {
                 file: file.clone(),
                 line: start as u32 + 1,
             };
-            let mut rest = logical.as_str();
+            let mut rest = strip_comment(&logical);
             while let Some(found) = rest.find("$(build)=") {
                 rest = &rest[found + 9..];
                 let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-                self.builds.push((rest[..end].to_string(), at.clone()));
+                self.builds
+                    .push((rest[..end].to_string(), self.cur(), at.clone()));
             }
             if recipe {
                 continue;
@@ -218,8 +219,9 @@ impl<'a> Eval<'a> {
         let builds = std::mem::take(&mut self.builds);
         self.assume = Cond::True;
         let mut out = Vec::new();
-        for (text, at) in &builds {
-            out.extend(self.expand(text, at));
+        for (text, cond, at) in &builds {
+            self.assume = cond.clone();
+            out.extend(guard(self.expand(text, at), cond));
         }
         out
     }
@@ -243,14 +245,17 @@ impl<'a> Eval<'a> {
             }
             "else" => {
                 let (word, rest) = first_word(rest);
-                let next = if word.is_empty() {
-                    Cond::True
-                } else {
-                    self.condition(word, rest, at)
-                };
+                // The test of `else ifeq` is read where no earlier branch holds.
                 if let Some(branch) = self.stack.last_mut() {
                     branch.seen = branch.seen.clone().or(branch.cond.clone());
-                    branch.cond = branch.seen.clone().negated().and(next);
+                    branch.cond = branch.seen.clone().negated();
+                }
+                if !word.is_empty() {
+                    self.assume = self.cur();
+                    let next = self.condition(word, rest, at);
+                    if let Some(branch) = self.stack.last_mut() {
+                        branch.cond = branch.cond.clone().and(next);
+                    }
                 }
             }
             "endif" => {
@@ -260,7 +265,11 @@ impl<'a> Eval<'a> {
                 for word in self.expand(rest, at) {
                     let path = normalize(&word.text);
                     if !path.starts_with("scripts/") {
+                        // What the file sets holds where its name does.
+                        let (cond, seen) = (word.cond, Cond::False);
+                        self.stack.push(Branch { cond, seen });
                         self.run_file(&path);
+                        self.stack.pop();
                     }
                 }
             }
@@ -370,8 +379,19 @@ impl<'a> Eval<'a> {
     }
 
     fn assign(&mut self, name: &str, op: Op, rhs: &str, cond: Cond, at: &At) {
+        // An inherited variable is changed like one of this directory.
+        if !self.vars.contains_key(name)
+            && let Some(words) = self.globals.get(name)
+        {
+            let pieces = vec![Piece::Words(words.clone())];
+            let inherited = Var {
+                pieces,
+                lazy: false,
+            };
+            self.vars.insert(name.to_string(), inherited);
+        }
         let current = self.vars.get(name);
-        let existed = current.is_some() || self.globals.contains_key(name);
+        let existed = current.is_some();
         // `x := a $(x)` reads the old value, so expand before replacing it.
         let eager = match op {
             Op::Immediate => true,
@@ -592,6 +612,7 @@ impl<'a> Eval<'a> {
                     word.text = to.replacen('%', stem, 1);
                 }
             }
+            words.retain(|word| !word.text.is_empty());
             return words;
         }
         let mut out = Vec::new();
@@ -606,7 +627,7 @@ impl<'a> Eval<'a> {
 
     fn function(&mut self, name: &str, args: &str, at: &At) -> Vec<Word> {
         let limit = match name {
-            "if" | "subst" | "patsubst" | "foreach" => 3,
+            "if" | "subst" | "patsubst" | "foreach" | "wordlist" => 3,
             "filter" | "filter-out" | "addprefix" | "addsuffix" | "findstring" | "word" => 2,
             "or" | "and" | "call" => usize::MAX,
             _ => 1,
@@ -635,9 +656,21 @@ impl<'a> Eval<'a> {
                         word.text = to.replacen('%', stem, 1);
                     }
                 }
+                words.retain(|word| !word.text.is_empty());
                 words
             }
-            "strip" | "abspath" | "realpath" | "wordlist" => self.expand(arg(0), at),
+            "strip" | "abspath" | "realpath" => self.expand(arg(0), at),
+            "wordlist" => {
+                let first: usize = self.plain(arg(0), at).parse().unwrap_or(0);
+                let last: usize = self.plain(arg(1), at).parse().unwrap_or(0);
+                let words = self.expand(arg(2), at);
+                if words.iter().all(|w| w.cond == Cond::True) && first > 0 {
+                    let count = (last + 1).saturating_sub(first);
+                    words.into_iter().skip(first - 1).take(count).collect()
+                } else {
+                    self.unknown(name, at)
+                }
+            }
             "filter" | "filter-out" => {
                 let patterns = self.expand(arg(0), at);
                 let words = self.expand(arg(1), at);
@@ -745,9 +778,16 @@ impl<'a> Eval<'a> {
                 out
             }
             "if" => {
+                // Only a branch that can be taken is expanded, as in make:
+                // a function that calls itself ends this way.
                 let cond = nonempty(&self.expand(arg(0), at));
-                let mut out = guard(self.expand(arg(1), at), &cond);
-                out.extend(guard(self.expand(arg(2), at), &cond.negated()));
+                let mut out = Vec::new();
+                if cond != Cond::False {
+                    out = guard(self.expand(arg(1), at), &cond);
+                }
+                if cond != Cond::True {
+                    out.extend(guard(self.expand(arg(2), at), &cond.negated()));
+                }
                 out
             }
             "or" => {
@@ -776,9 +816,11 @@ impl<'a> Eval<'a> {
             }
             "foreach" => {
                 let var = self.plain(arg(0), at);
+                // The list may name the variable as it was before.
+                let items = self.expand(arg(1), at);
                 let saved = self.vars.remove(&var);
                 let mut out = Vec::new();
-                for item in self.expand(arg(1), at) {
+                for item in items {
                     let cond = item.cond.clone();
                     let value = Word {
                         cond: Cond::True,
@@ -810,10 +852,13 @@ impl<'a> Eval<'a> {
                         Vec::new()
                     };
                 }
+                // The arguments are those of the caller: `$(1)` in one of
+                // them is not the argument being bound.
+                let values: Vec<Vec<Word>> =
+                    (args.iter().skip(1).map(|text| self.expand(text, at))).collect();
                 let mut saved = Vec::new();
-                for (i, text) in args.iter().enumerate().skip(1) {
-                    let words = self.expand(text, at);
-                    let key = i.to_string();
+                for (i, words) in values.into_iter().enumerate() {
+                    let key = (i + 1).to_string();
                     saved.push((key.clone(), self.vars.remove(&key)));
                     self.vars.insert(
                         key,
@@ -1039,12 +1084,13 @@ fn equal(a: &[Word], b: &[Word]) -> Option<Cond> {
         return None;
     }
     let mut cond = Cond::False;
+    let others = alternatives(b);
     for (ta, ca) in alternatives(a) {
-        for (tb, cb) in alternatives(b) {
+        for (tb, cb) in &others {
             let both = ca.clone().and(cb.clone());
-            if ta == tb {
+            if ta == *tb {
                 cond = cond.or(both);
-            } else if let Some(c) = valued(&ta, &tb).or_else(|| valued(&tb, &ta)) {
+            } else if let Some(c) = valued(&ta, tb).or_else(|| valued(tb, &ta)) {
                 cond = cond.or(both.and(c));
             }
         }
@@ -1055,13 +1101,11 @@ fn equal(a: &[Word], b: &[Word]) -> Option<Cond> {
 /// `$(CONFIG_X)` compared with a literal other than `y` and `m`.
 fn valued(placeholder: &str, literal: &str) -> Option<Cond> {
     let sym = placeholder.strip_prefix(PH_OPEN)?.strip_suffix(PH_CLOSE)?;
+    let literal = literal.trim_matches('"');
     if sym.contains(PH_OPEN) || literal.contains(PH_OPEN) || matches!(literal, "" | "y" | "m") {
         return None;
     }
-    Some(Cond::Str(
-        sym.to_string(),
-        literal.trim_matches('"').to_string(),
-    ))
+    Some(Cond::Str(sym.to_string(), literal.to_string()))
 }
 
 /// Matches a make pattern with at most one `%` and returns the stem.

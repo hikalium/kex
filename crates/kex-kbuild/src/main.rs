@@ -39,6 +39,21 @@ fn run() -> Result<bool, String> {
     let command = argv.next().ok_or(USAGE)?;
     let mut values = Vec::new();
     while let Some(name) = argv.next() {
+        // A flag with a wrong letter would otherwise loosen a check unseen.
+        const FLAGS: [&str; 9] = [
+            "--tree",
+            "--git-dir",
+            "--rev",
+            "--arch",
+            "--config",
+            "--built",
+            "--known",
+            "--min-recall",
+            "--min-precision",
+        ];
+        if !FLAGS.contains(&name.as_str()) {
+            return Err(format!("unknown option {name}\n{USAGE}"));
+        }
         let value = argv.next().ok_or(format!("{name} needs a value"))?;
         values.push((name, value));
     }

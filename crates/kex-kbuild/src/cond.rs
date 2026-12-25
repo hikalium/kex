@@ -115,6 +115,16 @@ impl Cond {
     }
 }
 
+/// Which of the four kinds of value `value` is.
+fn class(value: &str) -> u8 {
+    match value {
+        "" => N,
+        "y" => Y,
+        "m" => M,
+        _ => V,
+    }
+}
+
 fn tri(sym: String, mask: u8) -> Cond {
     match mask & ALL {
         0 => Cond::False,
@@ -177,16 +187,21 @@ fn combine(a: Cond, b: Cond, conj: bool) -> Cond {
             return zero;
         }
     }
-    // `CONFIG_X="64"` already says the symbol has a value.
+    // `CONFIG_X="64"` already says the symbol has a value, and rules out
+    // that it is unset.
     if conj {
-        let strs: Vec<String> = out
+        let strs: Vec<(String, u8)> = out
             .iter()
             .filter_map(|c| match c {
-                Cond::Str(s, _) => Some(s.clone()),
+                Cond::Str(s, v) => Some((s.clone(), class(v))),
                 _ => None,
             })
             .collect();
-        out.retain(|c| !matches!(c, Cond::Tri(s, m) if m & V != 0 && strs.contains(s)));
+        let of = |s: &String| strs.iter().find(|(t, _)| t == s).map(|(_, class)| *class);
+        if (out.iter()).any(|c| matches!(c, Cond::Tri(s, m) if of(s).is_some_and(|c| m & c == 0))) {
+            return zero;
+        }
+        out.retain(|c| !matches!(c, Cond::Tri(s, _) if of(s).is_some()));
     }
     // Absorption: in `a && (a || b)` the nested term adds nothing, and in
     // `a && (!a || b)` its first member can never hold.
@@ -323,7 +338,10 @@ impl fmt::Display for Cond {
                 (M, false) => write!(f, "{s}=m"),
                 (Y, true) => write!(f, "{s}!=m"),
                 (M, true) => write!(f, "{s}!=y"),
-                _ => write!(f, "{s}"),
+                // Neither `y` nor `m` is ruled out: what is left to say is
+                // whether the symbol may have another value.
+                (_, true) => write!(f, "!{s}"),
+                (_, false) => write!(f, "{s}"),
             },
             Cond::Str(s, v) => write!(f, "{s}=\"{v}\""),
             Cond::Opaque(text) => write!(f, "?({text})"),
@@ -389,12 +407,7 @@ impl Config {
     }
 
     fn class(&self, sym: &str) -> u8 {
-        match self.get(sym) {
-            "" => N,
-            "y" => Y,
-            "m" => M,
-            _ => V,
-        }
+        class(self.get(sym))
     }
 }
 

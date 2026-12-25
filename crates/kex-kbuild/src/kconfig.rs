@@ -33,6 +33,15 @@ pub fn symbol_types(tree: &Tree) -> HashMap<String, Kind> {
                 (Some("config" | "menuconfig"), Some(name)) => {
                     current = Some(format!("CONFIG_{name}"));
                 }
+                // The type of an entry stands before these, so a `bool`
+                // after them belongs to a choice or is a word of a help text.
+                (
+                    Some(
+                        "choice" | "endchoice" | "menu" | "endmenu" | "comment" | "if" | "endif"
+                        | "source" | "mainmenu" | "help" | "---help---",
+                    ),
+                    _,
+                ) => current = None,
                 (Some(keyword), _) => {
                     let kind = match keyword {
                         "bool" | "def_bool" => Kind::Bool,
