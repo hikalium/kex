@@ -84,8 +84,10 @@ test('every Linux v6.12 path and blob in the published data agrees with Git and 
     assert.equal(createHash('sha1').update(`blob ${raw.length}\0`).update(raw).digest('hex'), id, path);
     upload(raw);
     assert.equal(run(5, first), 'ready', path);
+    let feeds = 0;
+    for (let i = -1; (i = raw.indexOf(10, i + 1)) !== -1;) feeds++;
     const lines = raw.includes(0) ? Math.ceil(raw.length / 16)
-      : Math.max(1, raw.reduce((n, byte) => n + (byte === 10), 0) + (raw.length && raw.at(-1) !== 10 ? 1 : 0));
+      : Math.max(1, feeds + (raw.length && raw.at(-1) !== 10 ? 1 : 0));
     assert.equal(run(4, `${link(path)}:L${lines}`), 'ready', path);
     assert.equal(run(4, `${link(path)}:L${lines + 1}`), '', path);
     if (mode === '120000') assert.match(run(0, first), /<span>Symlink · <\/span>/, path);

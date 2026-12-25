@@ -145,7 +145,10 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
       },
       // Bytes on the wire, headers included, for requests finished since `since`.
       async transfer(since = 0) {
-        while (pending.size) await new Promise(resolve => setTimeout(resolve, 5));
+        for (const end = Date.now() + timeout; pending.size;) {
+          if (Date.now() > end) throw new Error(`${pending.size} requests still open after ${timeout} ms`);
+          await new Promise(resolve => setTimeout(resolve, 5));
+        }
         const files = {};
         for (const [id, bytes] of loaded.slice(since)) files[names.get(id)] = (files[names.get(id)] || 0) + bytes;
         return {bytes:Object.values(files).reduce((a, b) => a + b, 0), files};

@@ -46,7 +46,7 @@ const server = createServer({key:readFileSync(join(dir, 'server.key')), cert:rea
     }
   });
 await new Promise(done => server.listen(0, '127.0.0.1', done));
-const url = `https://localhost:${server.address().port}/data`;
+const url = `https://127.0.0.1:${server.address().port}/data`;
 test.after(() => {
   server.close();
   server.closeAllConnections();
@@ -56,7 +56,7 @@ test.after(() => {
 // The server lives in this process, so the command must not block it.
 const run = promisify(execFile);
 const kex = (env, ...args) => run('target/release/kex', args,
-  {...options, encoding:'buffer', env:{PATH:process.env.PATH, NO_PROXY:'localhost', ...env}});
+  {...options, encoding:'buffer', env:{PATH:process.env.PATH, NO_PROXY:'127.0.0.1', ...env}});
 const trusted = {SSL_CERT_FILE:join(dir, 'ca.pem'), KEX_DATA:url};
 
 test('kex reads the same bytes over HTTPS as from the directory', async () => {

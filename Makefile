@@ -54,20 +54,23 @@ perf: pages
 	node tests/perf/run.mjs $(PERF_FLAGS)
 
 # Commits and trees only (about 1.8 GB); see docs/history-index.md.
-target/linux-history.git:
-	git init --bare -q $@
-	git --git-dir $@ fetch --filter=blob:none --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
+# The stamp is written after the fetch, so that an interrupted one runs again.
+target/linux-history.git/kex-v6.12:
+	test -d $(@D) || git init --bare -q $(@D)
+	git --git-dir $(@D) fetch --filter=blob:none --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
+	touch $@
 
-history: target/linux-history.git target/site/data/releases
+history: target/linux-history.git/kex-v6.12 target/site/data/releases
 	cargo run --release --locked -p kex-history-build -- --repo target/linux-history.git --rev v6.12 --data target/site/data
 
 # The complete history with file contents (about 5.3 GB); see docs/line-index.md.
-target/linux-full.git:
-	git init --bare -q $@
-	git --git-dir $@ fetch --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
-	git --git-dir $@ commit-graph write --reachable --changed-paths
+target/linux-full.git/kex-v6.12:
+	test -d $(@D) || git init --bare -q $(@D)
+	git --git-dir $(@D) fetch --no-tags https://github.com/torvalds/linux.git refs/tags/v6.12:refs/tags/v6.12
+	git --git-dir $(@D) commit-graph write --reachable --changed-paths
+	touch $@
 
-lines: target/linux-full.git target/site/data/releases
+lines: target/linux-full.git/kex-v6.12 target/site/data/releases
 	cargo run --release --locked -p kex-lines-build -- --repo target/linux-full.git --rev v6.12 --data target/site/data --journal target/lines-v6.12.journal
 
 # Compares kex-maintainers with scripts/get_maintainer.pl for every file of
