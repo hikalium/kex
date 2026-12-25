@@ -534,7 +534,8 @@ function extend(lines) {
   observe();
 }
 // The name under a point of the code, unless it is a link already. In a comment, a string
-// or a file that is not code, most words are prose: `prose` says that this one is there.
+// or a file that is not code, most words are prose: there, only a word written as a name
+// is one.
 function wordAt(x, y) {
   const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
   const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
@@ -558,33 +559,38 @@ function wordAt(x, y) {
     || text[start - 1] === '`' && text[end] === '`'
     || /\b(struct|union|enum|typedef)\s+$/.test(text.slice(0, start)));
   if (prose && !written) return null;
-  return {name, range, prose};
+  // A member of a structure has no definition in the index, but the lines that use it can
+  // be listed.
+  const member = !prose && /(->|\.)$/.test(text.slice(0, start));
+  return {name, range, member};
 }
-// Whether the index of the commit on screen defines a name that prose mentions: true or
-// false once it is known, and until then a promise of it.
-const defined = new Map();
-function known(name) {
-  const key = $('#source').dataset.hash.split('/')[2] + ' ' + name;
-  if (!defined.has(key)) {
-    const answer = settle(63, name).then(answer => answer === 'known');
-    defined.set(key, answer);
+// What the indexes of the commit on screen hold for a name: `defined` when one defines it,
+// `used` when it is a member that files mention, or false. Until that is known, a promise
+// of it.
+const held = new Map();
+function known({name, member}) {
+  const key = $('#source').dataset.hash.split('/')[2] + (member ? ' .' : ' ') + name;
+  if (!held.has(key)) {
+    const answer = settle(63, name).then(async answer => answer === 'known' ? 'defined'
+      : member && await settle(64, name) === 'known' && 'used');
+    held.set(key, answer);
     // A lookup that failed is made again the next time.
-    answer.then(yes => defined.set(key, yes), () => defined.delete(key));
+    answer.then(how => held.set(key, how), () => held.delete(key));
   }
-  return defined.get(key);
+  return held.get(key);
 }
-// Underline the name under the pointer, to show that a click looks it up. A word of prose
-// is underlined only once the index is known to define it.
+// Underline the name under the pointer, to show that a click looks it up. A name is
+// underlined only once an index is known to hold it: a local variable is not.
 let pointing, pointer;
 function point() {
   pointing = 0;
   const {target, x, y} = pointer;
   let word = target.isConnected && target.closest('#code code') && wordAt(x, y);
-  if (word?.prose) {
-    const yes = known(word.name);
+  if (word) {
+    const how = known(word);
     // Look again when the answer arrives, unless the pointer has moved on by then.
-    if (yes instanceof Promise) yes.then(() => pointer.x === x && pointer.y === y && point(), () => {});
-    if (yes !== true) word = null;
+    if (how instanceof Promise) how.then(() => pointer.x === x && pointer.y === y && point(), () => {});
+    if (how instanceof Promise || !how) word = null;
   }
   main.classList.toggle('pointing', !!word);
   if (word) CSS.highlights.set('name', new Highlight(word.range));
@@ -910,11 +916,10 @@ document.addEventListener('click', async e => {
   if (!target) {
     const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
     const word = plain && wordAt(e.clientX, e.clientY);
-    // A word of prose is a link only when the index defines it.
-    if (word && (!word.prose || await Promise.resolve(known(word.name)).catch(() => false))) {
-      define(word.name, e.clientX, e.clientY);
-      refer(word.name);
-    }
+    // A name is a link only when an index holds it.
+    const how = word && await Promise.resolve(known(word)).catch(() => false);
+    if (how === 'defined') define(word.name, e.clientX, e.clientY);
+    if (how) refer(word.name);
     return;
   }
   if (target.matches('a.num') && e.shiftKey) {

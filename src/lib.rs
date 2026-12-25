@@ -738,6 +738,28 @@ impl Explorer {
                 None => "unavailable".into(),
             },
             56 => self.uses.section(loc),
+            // 64 answers `known` when a file of the commit mentions the name
+            // in the input, without changing what 56 shows, and nothing when
+            // none does or the commit has no index of uses.
+            64 => match tree
+                .catalog
+                .as_ref()
+                .and_then(|i| Some((i, uses_places(i)?)))
+            {
+                Some((index, places)) => {
+                    let name = input.trim();
+                    match self.uses.counts(loc.sha, places, name) {
+                        uses::Counts::Need(objects) => {
+                            objects.iter().fold("want".into(), |want, (at, token)| {
+                                format!("{want}\n{}\tuses {token}", index.pieces(*at))
+                            })
+                        }
+                        uses::Counts::Found(counts) if counts.contains_key(name) => "known".into(),
+                        _ => String::new(),
+                    }
+                }
+                None => String::new(),
+            },
             // Who maintains the shown file. 57 asks for the MAINTAINERS
             // file of the commit: `want` and what to fetch, `ready`, or
             // `unavailable` when the commit has none. 58 renders the section.

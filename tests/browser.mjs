@@ -413,7 +413,6 @@ test('a name in the code or the search box leads to its definitions from the ind
   assert.equal(await p.locator('#candidates').count(), 0);
   // A name without a definition, a keyword and a click past the end of a line.
   await p.mouse.click(...await at(6780, 'tsk'));
-  await p.waitForSelector('#toast:text("No definition of tsk")');
   const end = await p.locator('.line:has(.num[href$=":L6780"]) code').boundingBox();
   await p.mouse.click(end.x + end.width + 200, end.y + 5);
   await p.mouse.click(...await at(6783, 'if'));
@@ -499,7 +498,7 @@ test('the start of a frequent kernel name lists that name among the first', asyn
   assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);
 });
 
-test('prose offers a word as a link only where it names a definition of the index', async t => {
+test('a word is offered as a link only where it names a definition of the index', async t => {
   const p = await launch(t, 1440);
   const sha = (await p.getAttribute('#source', 'data-hash')).split('/')[2];
   // Whether the word under the pointer is offered, once any lookup of it has answered.
@@ -516,10 +515,14 @@ test('prose offers a word as a link only where it names a definition of the inde
     await p.evaluate(hash => { location.hash = hash; }, `#/linux/${sha}/${path}:L${n}`);
     await p.waitForSelector(`[data-path="${path}"][data-range=L${n}] .selected code`);
   };
-  // A comment of a C file: its words are not names, but the code beside it is.
+  // A comment of a C file: its words are not names, but a function in the code beside it is.
   await open('kernel/sched/core.c', 6746);
   assert.equal(await offered(6746, 'sleep'), false);
-  assert.equal(await offered(6749, 'tsk'), true);
+  assert.equal(await offered(6749, 'blk_flush_plug'), true);
+  // A local variable has no definition in the index: it is no link either.
+  assert.equal(await offered(6749, 'tsk'), false);
+  // A member is not defined either, but the lines that use it can be listed.
+  assert.equal(await offered(6749, 'plug'), true);
   // A document: a word, a name written as a call, a struct, and a name the index lacks.
   await open('Documentation/scheduler/completion.rst', 27);
   assert.equal(await offered(27, 'flag'), false);
@@ -758,8 +761,8 @@ test('every commit of the release list opens from the version menu and by its pe
       return {x:box.x + box.width / 2, y:box.y + box.height / 2};
     }
   });
+  // Without a definition index no name is a link: the note above says what is missing.
   await p.mouse.click(word.x, word.y);
-  await p.waitForSelector('#toast:text("Definitions are not published for this commit")');
   await p.click('#limited button');
   await p.waitForSelector(`[data-hash="#/linux/${latest}/fs/open.c:L1438"] .selected`);
   assert.equal(await p.locator('#limited').count(), 0);
