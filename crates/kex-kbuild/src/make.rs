@@ -230,10 +230,7 @@ impl<'a> Eval<'a> {
 
     fn statement(&mut self, line: &str, at: &At) {
         self.assume = self.cur();
-        let (word, rest) = match line.find([' ', '\t', '(']) {
-            Some(i) => (&line[..i], line[i..].trim_start()),
-            None => (line, ""),
-        };
+        let (word, rest) = first_word(line);
         match word {
             "ifeq" | "ifneq" | "ifdef" | "ifndef" => {
                 let cond = self.condition(word, rest, at);
@@ -243,10 +240,7 @@ impl<'a> Eval<'a> {
                 });
             }
             "else" => {
-                let (word, rest) = match rest.find([' ', '\t', '(']) {
-                    Some(i) => (&rest[..i], rest[i..].trim_start()),
-                    None => (rest, ""),
-                };
+                let (word, rest) = first_word(rest);
                 let next = if word.is_empty() {
                     Cond::True
                 } else {
@@ -269,14 +263,23 @@ impl<'a> Eval<'a> {
                 }
             }
             "export" | "override" | "private" | "unexport" => {
-                if find_assignment(rest).is_some() {
-                    if word == "export"
-                        && let Some((lhs, _, _)) = find_assignment(rest)
-                    {
+                // Several may stand before one assignment.
+                let mut export = word == "export";
+                let mut rest = rest;
+                loop {
+                    let (next, after) = first_word(rest);
+                    if !matches!(next, "export" | "override" | "private" | "unexport") {
+                        break;
+                    }
+                    export |= next == "export";
+                    rest = after;
+                }
+                if let Some((lhs, _, _)) = find_assignment(rest) {
+                    if export {
                         self.exports.insert(lhs.trim().to_string());
                     }
                     self.statement(rest, at);
-                } else if word == "export" {
+                } else if export {
                     for name in self.expand(rest, at) {
                         self.exports.insert(name.text);
                     }
@@ -861,6 +864,14 @@ impl<'a> Eval<'a> {
             file: at.file.clone(),
             line: at.line,
         }]
+    }
+}
+
+/// The first word of a line, which may be a directive, and what follows it.
+fn first_word(line: &str) -> (&str, &str) {
+    match line.find([' ', '\t', '(']) {
+        Some(i) => (&line[..i], line[i..].trim_start()),
+        None => (line, ""),
     }
 }
 

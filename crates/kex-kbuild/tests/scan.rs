@@ -452,3 +452,20 @@ fn a_wildcard_beside_a_valued_symbol_binds_nothing() {
     assert!(index.rules("d/a_.c").is_empty());
     assert!(index.rules("d/\u{e9}1.c").is_empty());
 }
+
+/// Modifiers before an assignment are read in a loop, however many, and
+/// the name after the last one is what `export` exports.
+#[test]
+fn modifiers_before_an_assignment_may_repeat() {
+    let makefile = format!("{}obj-y += a.o\n", "export ".repeat(100_000));
+    let tree = tree(&[
+        ("arch/x86/Makefile", "export override BITS := 64\n"),
+        ("Kbuild", "obj-y += d/\n"),
+        ("d/Makefile", &format!("{makefile}obj-y += b_$(BITS).o\n")),
+        ("d/a.c", ""),
+        ("d/b_64.c", ""),
+    ]);
+    let index = scan(&tree, &[Arch::X86_64]);
+    assert_eq!(conds(&index, "d/a.c"), ["x86_64: 1"]);
+    assert_eq!(conds(&index, "d/b_64.c"), ["x86_64: 1"]);
+}
