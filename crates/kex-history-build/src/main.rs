@@ -10,7 +10,7 @@ use kex_data::{Directory, Sink, Site, Store, Writer};
 use kex_format::{parallel, site};
 use kex_history::build::{self, Built, Options};
 use kex_history::index::{Commit, Kind, Ref, Root, Shard, Target, Touch, full_id};
-use kex_history::message;
+use kex_history::message::{self, Message};
 use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::HashSet;
@@ -204,8 +204,9 @@ fn commit_object(raw: &[u8]) -> Option<(String, i64, String)> {
     ))
 }
 
-/// Reads the commit objects `ids` in order.
-fn read_commits(repo: &Path, ids: &[String]) -> io::Result<Vec<(String, i64, String)>> {
+/// Reads the commit objects `ids` in order: the author name, the author
+/// time and what the message says.
+fn read_commits(repo: &Path, ids: &[String]) -> io::Result<Vec<(String, i64, Message)>> {
     let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
     pipe(cmd, (ids.join("\n") + "\n").into_bytes(), |out| {
@@ -223,9 +224,9 @@ fn read_commits(repo: &Path, ids: &[String]) -> io::Result<Vec<(String, i64, Str
                 .ok_or_else(|| other(format!("{id}: not a commit: {}", header.trim_end())))?;
             raw.resize(size + 1, 0);
             out.read_exact(&mut raw)?;
-            let commit = commit_object(&raw[..size])
+            let (author, time, text) = commit_object(&raw[..size])
                 .ok_or_else(|| other(format!("{id}: cannot read the author line")))?;
-            commits.push(commit);
+            commits.push((author, time, message::parse(&text)));
         }
         Ok(commits)
     })
@@ -344,7 +345,7 @@ fn inherit_links(
             let Ok(at) = wanted.binary_search(&target) else {
                 continue;
             };
-            for r in message::parse(&objects[at].2).refs {
+            for r in &objects[at].2.refs {
                 let has = c
                     .refs
                     .iter()
@@ -352,7 +353,7 @@ fn inherit_links(
                 if r.kind == Kind::Link && !has {
                     c.refs.push(Ref {
                         kind: Kind::UpstreamLink,
-                        target: r.target,
+                        target: r.target.clone(),
                     });
                     added += 1;
                 }
@@ -609,8 +610,7 @@ fn run(a: &Args) -> io::Result<()> {
         skipped += unprintable;
     }
     let mut commits: Vec<Commit> = Vec::with_capacity(ids.len());
-    for ((id, (author, time, text)), paths) in ids.iter().zip(objects).zip(paths) {
-        let parsed = message::parse(&text);
+    for ((id, (author, time, parsed)), paths) in ids.iter().zip(objects).zip(paths) {
         commits.push(Commit {
             id: id.clone(),
             time,
