@@ -180,6 +180,7 @@ dialog input {width:100%; padding:8px; border:1px solid var(--line)}
 .thread .versions button {display:inline; padding:0 4px; border:0; background:none; color:var(--teal); font:inherit; cursor:pointer; text-decoration:underline}
 .thread a.meta {padding-left:calc(var(--depth,0) * 10px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .thread a.meta[aria-current=true] {color:var(--ink); font-weight:500}
+.popup .thread a.meta {display:block; margin:0; padding-block:5px; font:12px/1.45 system-ui}
 #limited {border-bottom:1px solid var(--line); padding:12px 18px}
 #limited button {display:block; margin-top:6px; padding:0; border:0; background:none; color:var(--teal); font:inherit; cursor:pointer; text-decoration:underline}
 .status,.popup p {margin:0; padding:6px 18px; font-size:13px; line-height:1.5; color:var(--sub)}

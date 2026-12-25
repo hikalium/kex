@@ -487,7 +487,12 @@ impl Explorer {
             if input.is_empty() {
                 return "ready".into();
             }
-            return match self.threads.step(root, &input) {
+            // What a person typed or pasted may be an archive link, or no
+            // Message-ID at all: then there is nothing to look up.
+            let Some(id) = kex_history::lore::from_input(&input) else {
+                return String::new();
+            };
+            return match self.threads.step(root, &id) {
                 threads::Step::Need(objects) => objects.iter().fold("want".into(), |want, o| {
                     format!("{want}\n{}\tmail {}", index.pieces(o.0), o.1)
                 }),

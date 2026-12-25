@@ -84,6 +84,9 @@ kex-files 1
 | シークレット | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare のアカウント ID |
 | 変数 | `KEX_PAGES_PROJECT` | 手動で作った Pages のプロジェクトの名前。空の間は送信しない |
 | 変数 | `KEX_DATA_URL` | 公開中のデータの URL（`https://<ホスト>/`）。空の間は定期実行が止まる |
+| 変数 | `KEX_PAGE_DATA_URL` | 画面が読むデータの URL（`https://<ホスト>/`）。空の間、画面は自分の隣の `data/` を読む |
+
+画面（GitHub Pages）は、公開ジョブが v6.12 から作った `data/` を読みます。取り込んだデータを画面に出すには、送信が済んだ後で `KEX_PAGE_DATA_URL` に同じ URL を設定し、公開ジョブ（Publish kex）を実行します。公開ジョブは `index.html` の `<html>` に `data-site` を書き込み、画面は `releases` と `pack/<n>` をその URL から取得します。変数を空に戻して公開ジョブを実行すると、元に戻ります。
 
 送信は [`deploy/wrangler/publish.sh`](../deploy/wrangler/publish.sh) が行います。
 

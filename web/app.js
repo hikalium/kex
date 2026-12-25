@@ -4,6 +4,9 @@ const narrow = matchMedia('(max-width: 940px)');
 const compact = matchMedia('(max-width: 1150px)');
 let wasm, timer, index, wrap = false;
 const decoder = new TextDecoder();
+// Where the published data is: beside the page, or the site that the page names, which
+// may be another origin (docs/ingest.md).
+const site = document.documentElement.dataset.site || 'data/';
 function run(action, text = '') {
   for (const c of text) wasm.push(c.codePointAt(0));
   const ptr = wasm.run(action);
@@ -72,7 +75,7 @@ const whole = new Map();
 let ranges = true;
 function chunk(n) {
   if (!whole.has(n)) {
-    const bytes = fetch(`data/pack/${n}`).then(response => {
+    const bytes = fetch(`${site}pack/${n}`).then(response => {
       if (!response.ok) throw new Error('Pack chunk unavailable');
       return response.arrayBuffer();
     });
@@ -87,7 +90,7 @@ function keep(n, bytes) {
 }
 async function piece(n, skip, take, signal) {
   if (ranges && !whole.has(n)) {
-    const response = await fetch(`data/pack/${n}`, {headers:{Range:`bytes=${skip}-${skip + take - 1}`}, signal});
+    const response = await fetch(`${site}pack/${n}`, {headers:{Range:`bytes=${skip}-${skip + take - 1}`}, signal});
     if (response.status === 206) {
       const bytes = await response.arrayBuffer();
       if (bytes.byteLength !== take) throw new Error('Unexpected byte range');
@@ -227,7 +230,7 @@ function together(parts, signal) {
   const start = parts[0].skip, size = parts.at(-1).skip + parts.at(-1).take - start;
   const bytes = new Uint8Array(size);
   let filled = 0;
-  let turn = fetch(`data/pack/${parts[0].n}`, {headers:{Range:`bytes=${start}-${start + size - 1}`}, signal}).then(async response => {
+  let turn = fetch(`${site}pack/${parts[0].n}`, {headers:{Range:`bytes=${start}-${start + size - 1}`}, signal}).then(async response => {
     if (response.status === 206) return response.body.getReader();
     // This server ignores Range: each object is then cut from the whole chunk.
     await response.body?.cancel();
@@ -655,7 +658,10 @@ function search() {
   const turn = ++lookups, text = query.value;
   named(text.trim(), turn);
   clearTimeout(pause);
-  pause = setTimeout(() => lookup(text, turn), 150);
+  pause = setTimeout(() => {
+    lookup(text, turn);
+    threaded(text, turn);
+  }, 150);
   textual(text);
   results.ariaBusy = pending ? 'true' : null;
   if (pending) results.insertAdjacentHTML('beforeend', '<p class="source-status" role="status">Searching file paths…</p>');
@@ -756,6 +762,20 @@ async function lookup(text, turn) {
     console.error(error);
   }
 }
+// A Message-ID or an archive link in the search box: the thread of the mail, when the
+// mail index has it, whether or not a commit links the mail.
+async function threaded(text, turn) {
+  if (!document.body.classList.contains('threads') || !text.trim()) return;
+  try {
+    // The answer is empty for text that is no Message-ID. Another lookup may have taken
+    // the place of this one in Wasm while its shards were fetched.
+    if (await settle(59, text) !== 'ready' || turn !== lookups || results.hidden || run(59, text) !== 'ready') return;
+    const thread = run(60);
+    if (thread.includes('<a ')) results.insertAdjacentHTML('afterbegin', `<h3>Thread of this mail</h3><div class="thread">${thread}</div>`);
+  } catch (error) {
+    console.error(error);
+  }
+}
 document.addEventListener('scroll', e => {
   if (e.target.id === 'code') e.target.classList.toggle('pan', e.target.scrollLeft > 0);
 }, {capture:true, passive:true});
@@ -797,7 +817,12 @@ main.onchange = e => {
 };
 document.addEventListener('click', async e => {
   if (e.target.dataset?.switch) return switchTo(e.target.dataset.switch);
-  if (e.target.dataset?.thread) return discussion(e.target);
+  if (e.target.dataset?.thread) {
+    if (!e.target.closest('#results')) return discussion(e.target);
+    // Another version of the series, from the thread in the search results.
+    query.value = e.target.dataset.thread;
+    return search();
+  }
   if (e.target.id === 'more-uses') {
     e.target.disabled = true;
     e.target.textContent = 'Reading files…';
@@ -869,7 +894,7 @@ document.addEventListener('click', async e => {
 try {
   const [{instance}, releases] = await Promise.all([
     WebAssembly.instantiateStreaming(fetch('kex.wasm')),
-    fetch('data/releases').then(response => {
+    fetch(site + 'releases').then(response => {
       if (!response.ok) throw new Error('Release list unavailable');
       return response.arrayBuffer();
     }),

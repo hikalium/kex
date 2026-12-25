@@ -442,6 +442,23 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
   assert.equal(await p.locator(`${thread}[data-id="${patch}"]`).count(), 0);
   assert.equal(await p.locator(thread).count(), 1);
 
+  // A Message-ID in the search box opens its thread, even when no commit links the mail.
+  await p.fill('#query', '<sample-v1@example.org>');
+  await p.waitForSelector('#results .thread a');
+  assert.deepEqual(await p.locator('#results .thread a').evaluateAll(all => all.map(a => a.textContent.split(' · ').pop().slice(0, 15))),
+    ['[RFC PATCH] sch', 'Re: [RFC PATCH]']);
+  // The other version of the series is looked up in the same box.
+  await p.click('#results .versions button');
+  await p.waitForSelector(`#results .thread a[href="https://lore.kernel.org/all/${second}/"]`);
+  assert.equal(await p.inputValue('#query'), second);
+  assert.equal(await p.locator('#results .thread').count(), 1);
+  // Text that is no Message-ID, or a mail that the index lacks, adds nothing.
+  await p.fill('#query', 'unknown-mail@example.org');
+  await p.waitForFunction(() => !document.querySelector('#results .thread'));
+  await p.waitForTimeout(400);
+  assert.equal(await p.locator('#results .thread').count(), 0);
+  await p.keyboard.press('Escape');
+
   // A release list that names no mail index offers no thread.
   const bare = await p.context().browser().newPage({viewport:{width:1440, height:860}});
   await bare.route('**/data/releases', async route => {
@@ -451,6 +468,39 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
   await bare.goto(origin + '/?tracking=discard');
   await bare.waitForSelector('#mails article .thread-open', {state:'attached'});
   assert.equal(await bare.locator('#mails .thread-open').first().isVisible(), false);
+});
+
+test('the page reads the data from the site that it names, on another origin', async t => {
+  const browser = await chromium.launch({executablePath});
+  const errors = [];
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const p = await browser.newPage({viewport:{width:1440, height:860}});
+  p.setDefaultTimeout(5000);
+  p.on('pageerror', error => errors.push(error.message));
+  // The same server under another host name is another origin. It answers like the data
+  // site: any origin may read it, and the range of an answer is visible to the page.
+  const site = origin.replace('127.0.0.1', 'localhost') + '/data/';
+  const asked = [];
+  await p.route(site + '**', async route => {
+    asked.push(route.request().url().slice(site.length).split('/')[0]);
+    const response = await route.fetch();
+    await route.fulfill({response, headers:{...response.headers(),
+      'access-control-allow-origin':'*', 'access-control-expose-headers':'Content-Length, Content-Range'}});
+  });
+  // Nothing is read from the data beside the page.
+  await p.route(origin + '/data/**', route => route.abort());
+  await p.route(origin + '/?tracking=discard', async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, body:(await response.text()).replace('<html ', `<html data-site="${site}" `)});
+  });
+  await p.goto(origin + '/?tracking=discard');
+  await p.waitForSelector('[data-range=L6775] .selected');
+  await p.click('[title="kernel/sched/fair.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
+  assert.deepEqual([...new Set(asked)].sort(), ['pack', 'releases']);
 });
 
 test('every commit of the release list opens from the version menu and by its permalink', async t => {

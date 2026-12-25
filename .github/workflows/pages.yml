@@ -31,6 +31,19 @@ jobs:
           echo "CHROMIUM=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Build and verify Linux sources and the static site
         run: make check
+      # The page reads the data that this job built beside it, unless this variable names
+      # the data site that the ingest workflow publishes (docs/ingest.md).
+      - name: Point the page at the published data
+        if: vars.KEX_PAGE_DATA_URL != ''
+        env:
+          SITE: ${{ vars.KEX_PAGE_DATA_URL }}
+        run: |
+          if ! printf '%s' "$SITE" | grep -Eqx 'https://[A-Za-z0-9.-]+/'; then
+            echo "KEX_PAGE_DATA_URL must be https://<host>/" >&2
+            exit 1
+          fi
+          sed -i "s#<html #<html data-site=\"$SITE\" #" target/pages/index.html
+          grep -q "data-site=\"$SITE\"" target/pages/index.html
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: target/pages
