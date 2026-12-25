@@ -117,6 +117,8 @@ footer>span {flex:none}
 footer>span:last-child {margin-left:auto}
 #position {font-family:var(--mono); flex:0 1 auto; display:block; padding-left:22px; border-left:1px solid #d9e1e7}
 dialog {padding:24px; max-width:min(510px,94vw); line-height:1.65}
+#guide {max-width:min(640px,94vw); max-height:94vh; overflow:auto}
+#guide p {margin:10px 0}
 dialog::backdrop {background:#17283b44}
 dialog h2 {font-size:18px; margin:0 0 10px}
 dialog button {float:right}

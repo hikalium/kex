@@ -4,11 +4,11 @@
 //! Every function here is pure. `kex-history-build` reads Git and writes the
 //! index, `kex-data` fetches it, and the browser parses the same text.
 //!
-//! The published form is two files per release:
-//!
-//! - `history.pack`: zlib-compressed shards, one after another.
-//! - `history.z`: the zlib-compressed [`index::Root`], which says where each
-//!   shard starts and which shard answers a path, a commit ID or a Message-ID.
+//! The published form is zlib-compressed shards, one after another, and the
+//! zlib-compressed [`index::Root`], which says where each shard starts and
+//! which shard answers a path, a commit ID or a Message-ID. They are stored
+//! in the pack of the published data, or beside it as `history.pack` and
+//! `history.z`.
 //!
 //! A reader fetches the root once, then one shard per question.
 

@@ -188,7 +188,7 @@ hash of its bytes are zero, about one name in 1,024, so the boundaries
 depend on the names alone.
 
 For Linux v6.12 the index holds 7,222,843 candidates in 55 MB of the pack:
-a table of 99 kB (221 kB unpacked) and about 7,000 buckets of 8 kB each on
+a table of 87 kB (190 kB unpacked) and about 7,000 buckets of 8 kB each on
 average.
 
 ### Laid over the index of another commit
@@ -238,6 +238,18 @@ Its posting lists are the one exception to "one zlib stream per object":
 they are stored in the pack as they are, one after another, and a reader
 fetches a list by the offset and length that the index gives. They are
 already coded compactly, and there are millions of them.
+
+## Indexes described elsewhere
+
+The same rows of `releases` name the indexes that other documents
+describe. Each is read in parts, like the ones above.
+
+| Tag | Index | Written by | Document |
+| --- | --- | --- | --- |
+| `uses`, `uses.paths`, `uses.d`, `uses.d.files`, `uses.d.paths` | Which files mention a name | `kex-build` | [uses.md](uses.md) |
+| `history` | The commits that changed a file, and the mails they link | `kex-history-build --data` | [history-index.md](history-index.md) |
+| `lines` | The commit that last changed each line | `kex-lines-build --data` | [line-index.md](line-index.md) |
+| `mail` | Threads of mails and the versions of a patch series | `kex-mail-build index` | [mail-index.md](mail-index.md) |
 
 ## Kbuild index
 

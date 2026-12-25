@@ -9,11 +9,11 @@
 //! same text. A mail is named by its Message-ID without angle brackets, the
 //! same string `kex-history` stores for a commit's `Link:`.
 //!
-//! The published form is two files at the root of the data directory:
-//!
-//! - `mail.pack`: zlib-compressed shards, one after another.
-//! - `mail.z`: the zlib-compressed [`index::Root`], which says where each
-//!   shard starts and which shard answers a question.
+//! The published form is zlib-compressed shards, one after another, and the
+//! zlib-compressed [`index::Root`], which says where each shard starts and
+//! which shard answers a question. They are stored in the pack of the
+//! published data, or at the root of the data directory as `mail.pack` and
+//! `mail.z`.
 //!
 //! A reader fetches the root once. To show the thread of a mail it then
 //! fetches one ID shard, which names the day the thread started, and that

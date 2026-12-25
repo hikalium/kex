@@ -61,7 +61,7 @@ blob を含まない Linux の履歴は 1.8 GB で、GitHub からの取得に�
 索引は、zlib で圧縮したシャードの並びと、zlib で圧縮したルートからなる。どちらも UTF-8 のテキストで、定義は `crates/kex-history/src/index.rs` にある。置き方は 2 通りある。
 
 - pack の中。[公開データの形式](format.md) のチャンク化した pack に、シャードを順に追記し、最後のシャードの直後にルートを追記する。`releases` のそのコミットの行に、タグ `history` でルートの位置を書く。最初のシャードの位置は、ルートの位置からシャードの圧縮後の長さの合計を引いた値である。ルートの内容は 2 つの置き方で同じである。`kex` コマンドはこちらを先に見る。
-- pack の外。データのルートの `<系列名>/history.z`（ルート）と `<系列名>/history.pack`（シャード）。ブラウザは、`releases` にタグのない版（サンプルの v6.6）でこちらを読む。
+- pack の外。データのルートの `<系列名>/history.z`（ルート）と `<系列名>/history.pack`（シャード）。ブラウザは、`releases` にタグのない版（サンプルの v6.6）でだけこちらを読む。
 
 `--data` は `releases` と、`kex-build` の記録 `build/blobs` の 1 行目（pack の終端）を書き換える。既存のチャンクは書き換えない。同じコミットに作り直すとタグが新しい索引を指し、古い索引のバイトは pack に残る。全履歴の v6.12 の索引は 1 MiB のチャンク 200 個になる。
 
@@ -103,7 +103,7 @@ A <mainline の ID> <コミット ID>   backported-as
 - 検索欄に Message-ID、lore の URL、12 桁以上のコミット ID を入れると、対応するコミット、そのメール、変更されたファイルを通常の検索結果の上に出す。
 - 索引のない版では lore の検索へのリンクだけを出す。取得に失敗したときは、その旨を表示し、コードの表示は続ける。
 
-`make build` は、索引がなければ `samples/history-*.txt` の数件から小さな索引を作る（`kex-history-build --commits`）。公開中のサイトとテストはこの索引を使う。全履歴の索引を画面で使うには、`kex-history-build --out target/site/v6.12` で同じ場所に生成する。`target/site/data` の pack にも同じサンプルの索引を入れるので、`kex log` などは `make build` の直後から使える。`make history` はそれを全履歴の索引に置き換える。
+`make build` は、索引がなければ `samples/history-*.txt` の数件から小さな索引を作る（`kex-history-build --commits`）。`target/site/data` の pack にも同じサンプルの索引を入れ、`releases` の v6.12 の行にタグ `history` を付ける。画面は v6.12 ではこの pack の中の索引を読み、タグのない v6.6 のサンプルでは `target/site/v6.6/` の 2 ファイルを読む。`kex log` などは `make build` の直後から使える。`make history` は pack の中の索引を全履歴の索引に置き換えるので、画面と `kex` コマンドの両方が全履歴を読むようになる。
 
 ## まだないもの
 
