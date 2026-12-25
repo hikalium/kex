@@ -466,7 +466,8 @@ impl Explorer {
             if action == 27 {
                 return catalog.pieces(root);
             }
-            let ok = self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
+            let ok = bytes.len() as u64 == root.size
+                && self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
             return if ok { "ready".into() } else { String::new() };
         }
         if action == 59 || action == 60 {
@@ -582,6 +583,11 @@ impl Explorer {
             let Some(search) = &mut self.lookup else {
                 return String::new();
             };
+            // The lookup belongs to the commit that was shown when it began.
+            if search.chain.first() != Some(&at) {
+                self.lookup = None;
+                return String::new();
+            }
             if action == 26 {
                 return mail::results(tree, &search.lookup);
             }

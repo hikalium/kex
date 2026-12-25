@@ -114,6 +114,8 @@ fn parse_paths(text: &str) -> Option<(u32, Vec<At>)> {
         if numbers.next().is_some() {
             return None;
         }
+        // As for every object of the pack: it has bytes, and an end.
+        kex_format::checked::location_end(at.offset, at.packed, at.size, 1)?;
         chunks.push(at);
     }
     (chunks.len() as u64 == u64::from(files).div_ceil(1024)).then_some((files, chunks))
@@ -359,12 +361,13 @@ impl Index {
         let kind = words.next().unwrap_or_default();
         let mut number = || words.next()?.parse::<u64>().ok();
         let (a, b) = (number(), number());
-        let Some(places) = self.places else {
+        let Some(places) = self.places.filter(|_| words.next().is_none()) else {
             return false;
         };
         let len = bytes.len() as u64;
         if let ("src", Some(i), None) = (kind, a, b) {
-            let source = self.sources.get_mut(&(i as usize));
+            // A number too large for this machine names nothing.
+            let source = usize::try_from(i).ok().and_then(|i| self.sources.get_mut(&i));
             let source = source.filter(|s| s.0 == len);
             return source.map(|s| s.1 = Some(bytes)).is_some();
         }
@@ -409,7 +412,9 @@ impl Index {
                 let Some((files, list)) = &layer.paths else {
                     return false;
                 };
-                let chunk = chunk as u32;
+                let Ok(chunk) = u32::try_from(chunk) else {
+                    return false;
+                };
                 let fits = list.get(chunk as usize).is_some_and(|at| at.size == len);
                 let paths = path_chunk(&text, chunk_len(*files, chunk)).filter(|_| fits);
                 let paths = paths.map(|p| p.into_iter().map(String::from).collect());

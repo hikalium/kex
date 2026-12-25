@@ -10,10 +10,9 @@ use crate::source::Location;
 use kex_maintainers::{Directories, FILE, Maintainers, Role};
 use std::fmt::Write;
 
-/// Commits whose file is kept.
-const KEPT: usize = 4;
-
-/// The `MAINTAINERS` files that were fetched, by commit, oldest first.
+/// The `MAINTAINERS` files that were fetched, by commit. All of them stay:
+/// a parsed file borrows its text for good, so one that was dropped would
+/// cost its text again on the next visit.
 #[derive(Default)]
 pub struct Index {
     held: Vec<(String, Maintainers<'static>)>,
@@ -35,10 +34,6 @@ impl Index {
         if self.has(commit) {
             return;
         }
-        if self.held.len() == KEPT {
-            self.held.remove(0);
-        }
-        // The parsed file borrows its text. A few files per session stay.
         let text: &'static str = text.leak();
         let parsed = Maintainers::parse(text, &Directories::named(directories));
         self.held.push((commit.into(), parsed));

@@ -227,14 +227,17 @@ fn partition(text: &str, below: impl Fn(&str) -> bool) -> usize {
 }
 
 impl Index {
-    fn text(&self, at: Object) -> Option<&str> {
-        let object = self.objects.iter().find(|o| o.0 == at.offset)?;
-        Some(object.2.as_str())
+    fn text(&self, role: Role, at: Object) -> Option<&str> {
+        // A damaged table may point a bucket at another kind of object.
+        let fits = |o: &&(u64, Role, String)| {
+            o.0 == at.offset && o.1 == role && o.2.len() as u64 == at.size
+        };
+        Some(self.objects.iter().find(fits)?.2.as_str())
     }
 
     // The rows of `name` in the index whose table is at `table`, or the object to fetch first.
     fn rows(&self, table: Object, name: &str) -> Result<Vec<Candidate>, (Role, Object)> {
-        let text = self.text(table).ok_or((Role::Table, table))?;
+        let text = self.text(Role::Table, table).ok_or((Role::Table, table))?;
         // `take` checked every object when it arrived, so a lookup reads
         // only the rows of the name: the table and a bucket are large.
         let after = partition(text, |first| first <= name);
@@ -252,7 +255,7 @@ impl Index {
             packed,
             size,
         };
-        let bucket = self.text(at).ok_or((Role::Bucket, at))?;
+        let bucket = self.text(Role::Bucket, at).ok_or((Role::Bucket, at))?;
         let from = partition(bucket, |row| row < name);
         let to = from + partition(&bucket[from..], |row| row <= name);
         let defs = defs::parse_bucket(&bucket[from..to]).unwrap_or_default();
@@ -274,7 +277,7 @@ impl Index {
         tables
             .map(|at| (Role::Table, at))
             .chain(places.gone.map(|at| (Role::Gone, at)))
-            .filter(|need| self.text(need.1).is_none())
+            .filter(|need| self.text(need.0, need.1).is_none())
             .collect()
     }
 
@@ -285,7 +288,7 @@ impl Index {
         let mut candidates = Vec::new();
         if defs::valid_name(name) {
             let gone = match places.gone {
-                Some(at) => self.text(at).or_else(|| {
+                Some(at) => self.text(Role::Gone, at).or_else(|| {
                     need.push((Role::Gone, at));
                     None
                 }),
@@ -297,9 +300,13 @@ impl Index {
                 None => Ok(Vec::new()),
             };
             if let (Some(gone), Ok(base), Ok(delta)) = (gone, base, delta) {
-                let gone: Vec<&str> = gone.lines().collect();
+                // The list is sorted, and long: only the rows asked for are read.
+                let listed = |path: &str| {
+                    let from = partition(gone, |row| row < path);
+                    gone[from..].lines().next() == Some(path)
+                };
                 candidates = base;
-                candidates.retain(|c| gone.binary_search(&c.path.as_str()).is_err());
+                candidates.retain(|c| !listed(&c.path));
                 candidates.extend(delta);
                 candidates
                     .sort_by(|a, b| (&a.path, a.line, a.kind).cmp(&(&b.path, b.line, b.kind)));

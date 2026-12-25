@@ -232,8 +232,10 @@ function together(parts, signal) {
   let filled = 0;
   let turn = fetch(`${site}pack/${parts[0].n}`, {headers:{Range:`bytes=${start}-${start + size - 1}`}, signal}).then(async response => {
     if (response.status === 206) return response.body.getReader();
-    // This server ignores Range: each object is then cut from the whole chunk.
     await response.body?.cancel();
+    // One answer stands for all the objects: none of them asks again for an error.
+    if (!response.ok) throw new Error(`Pack chunk ${parts[0].n}: ${response.status}`);
+    // This server ignores Range: each object is then cut from the whole chunk.
   });
   return parts.map(({row, skip, take}) => turn = turn.then(async reader => {
     if (!reader) {
@@ -341,7 +343,7 @@ function showWorkspace(html, lines) {
   const active = tree.querySelector('[aria-current=true]');
   const target = tree.querySelector('a[title="' + CSS.escape(path) + '"]');
   if (active && active !== target) active.ariaCurrent = 'false';
-  target.ariaCurrent = 'true';
+  if (target) target.ariaCurrent = 'true';
 }
 // Opens the commit chosen in the version menu: the same place when that
 // commit has it, or else the nearest place it does have.
@@ -402,7 +404,8 @@ async function draw() {
   references();
   if ($('#uses')) $('.context').scrollTop = walked;
   $('.context').insertAdjacentHTML('beforeend', run(58));
-  if (maintained) maintainers(signal);
+  // An answer that Wasm already held is drawn by now.
+  if (maintained) $('#maintainers [aria-busy]') && maintainers(signal);
   else $('#maintainers')?.removeAttribute('open');
   const {version, path, range, hash: canonical} = $('#source').dataset;
   const commit = canonical.split('/')[2];
@@ -430,7 +433,7 @@ async function draw() {
   const place = around => requestAnimationFrame(() => {
     if (signal.aborted || !code.isConnected) return;
     if (around) {
-      $('.tree [aria-current=true]').scrollIntoView({block:'nearest', inline:'nearest'});
+      $('.tree [aria-current=true]')?.scrollIntoView({block:'nearest', inline:'nearest'});
       $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
     }
     const selected = code.querySelector('.selected');
@@ -569,10 +572,11 @@ async function maintainers(signal) {
     const answer = await settle(57, '', signal);
     if (signal?.aborted || !$('#maintainers')) return;
     if (answer === 'ready') $('#maintainers').outerHTML = run(58);
-    else $('#maintainers .status').textContent = 'This commit has no MAINTAINERS file.';
+    else if ($('#maintainers .status')) $('#maintainers .status').textContent = 'This commit has no MAINTAINERS file.';
   } catch (error) {
     if (signal?.aborted || !$('#maintainers')) return;
     const status = $('#maintainers .status');
+    if (!status) return console.error(error);
     status.textContent = 'Could not read MAINTAINERS.';
     status.role = 'alert';
     console.error(error);
@@ -775,7 +779,12 @@ async function threaded(text, turn) {
     // the place of this one in Wasm while its shards were fetched.
     if (await settle(59, text) !== 'ready' || turn !== lookups || results.hidden || run(59, text) !== 'ready') return;
     const thread = run(60);
-    if (thread.includes('<a ')) results.insertAdjacentHTML('afterbegin', `<h3>Thread of this mail</h3><div class="thread">${thread}</div>`);
+    if (!thread.includes('<a ')) return;
+    results.insertAdjacentHTML('afterbegin', `<h3>Thread of this mail</h3><div class="thread">${thread}</div>`);
+    // The links moved down: the first one is the chosen one again.
+    results.querySelector('.chosen')?.classList.remove('chosen');
+    results.querySelector('a')?.classList.add('chosen');
+    results.scrollTop = index = 0;
   } catch (error) {
     console.error(error);
   }

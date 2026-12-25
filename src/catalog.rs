@@ -231,6 +231,8 @@ impl Catalog {
     }
 
     fn load_paths(&mut self, n: usize, bytes: Vec<u8>) -> Option<()> {
+        /// The most room made for the paths before they arrive.
+        const ROOM: usize = 64 << 20;
         let part = self.parts.get_mut(n)?;
         if part.1.is_none() {
             part.1 = Some(leak(bytes, part.0.size)?);
@@ -240,9 +242,11 @@ impl Catalog {
         let l = &mut self.loading;
         if l.all.capacity() == 0 {
             // A path repeats its directory, which the parts name once.
-            let size: u64 = self.parts.iter().map(|p| p.0.size).sum();
-            l.all.reserve(size as usize * 3);
-            l.lower.reserve(size as usize * 3);
+            // The sizes come from the release list, so the room is bounded.
+            let size = self.parts.iter().map(|p| p.0.size).fold(0, u64::saturating_add);
+            let room = usize::try_from(size.saturating_mul(3)).map_or(ROOM, |n| n.min(ROOM));
+            l.all.reserve(room);
+            l.lower.reserve(room);
         }
         while let Some(text) = self.parts.get(l.parts).and_then(|p| p.1) {
             let (all, starts) = (&mut l.all, &mut l.starts);
@@ -257,9 +261,11 @@ impl Catalog {
                 all.push('\n');
             });
             let Some(after) = after else {
-                // Nothing of a part that is not well formed is kept.
+                // Nothing of a part that is not well formed is kept, so
+                // that it can arrive again.
                 l.all.truncate(from);
                 l.starts.truncate(lines);
+                self.parts[l.parts].1 = None;
                 return None;
             };
             l.lower.push_str(&l.all[from..]);
