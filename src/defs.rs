@@ -5,6 +5,7 @@ use crate::render::escape;
 use crate::source::Location;
 use kex_format::site::Location as Object;
 use kex_format::{address, defs};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 /// One candidate, as the index records it.
@@ -92,6 +93,9 @@ pub enum Step {
     Ready,
 }
 
+/// Definitions with their names, in name order.
+type Named = Vec<(String, Candidate)>;
+
 /// The objects of the index read so far, by their offset in the pack.
 #[derive(Default)]
 pub struct Index {
@@ -100,6 +104,9 @@ pub struct Index {
 }
 
 const BUCKETS: usize = 32;
+/// The buckets, or shards of uses, that a search reads of one index to put
+/// the names in order. A start of a name that reaches further is too short.
+pub const WIDE: usize = 16;
 /// The names that a search lists beyond the one that was typed.
 const NAMES: usize = 8;
 
@@ -272,21 +279,25 @@ impl Index {
             .collect())
     }
 
-    // The definitions of the first names that start with `prefix` in the
-    // index whose table is at `table`, in name order, or the object to fetch
-    // first. Every definition of more names than a search lists is read.
+    // The definitions of the names that start with `prefix` in the index
+    // whose table is at `table`, in name order, or the objects to fetch
+    // first. With `all`, those of every such name, or `None` when they fill
+    // more than `WIDE` buckets; without, every definition of the first names,
+    // a few more than a search lists.
     fn starting(
         &self,
         table: Object,
         prefix: &str,
-    ) -> Result<Vec<(String, Candidate)>, (Role, Object)> {
-        let text = self.text(Role::Table, table).ok_or((Role::Table, table))?;
+        all: bool,
+    ) -> Result<Option<Named>, Vec<(Role, Object)>> {
+        let text = self
+            .text(Role::Table, table)
+            .ok_or(vec![(Role::Table, table)])?;
         // The bucket of the prefix itself, then each next one whose first
         // name starts with the prefix.
         let after = partition(text, |first| first <= prefix);
         let start = text[..after].trim_end_matches('\n').rfind('\n');
-        let mut found: Vec<(String, Candidate)> = Vec::new();
-        let mut names = 0;
+        let mut buckets = Vec::new();
         for (n, row) in text[start.map_or(0, |i| i + 1)..].lines().enumerate() {
             let mut fields = row.split(['\t', ' ']);
             if !fields
@@ -299,22 +310,41 @@ impl Index {
             let (Some(offset), Some(packed), Some(size)) = (number(), number(), number()) else {
                 break;
             };
-            let at = Object {
+            buckets.push(Object {
                 offset,
                 packed,
                 size,
-            };
-            let bucket = self.text(Role::Bucket, at).ok_or((Role::Bucket, at))?;
+            });
+        }
+        if all {
+            if buckets.len() > WIDE {
+                return Ok(None);
+            }
+            // All of them at once: the order needs every name.
+            let missing = buckets
+                .iter()
+                .filter(|at| self.text(Role::Bucket, **at).is_none());
+            let need: Vec<(Role, Object)> = missing.map(|at| (Role::Bucket, *at)).collect();
+            if !need.is_empty() {
+                return Err(need);
+            }
+        }
+        let mut found: Vec<(String, Candidate)> = Vec::new();
+        let mut names = 0;
+        for at in buckets {
+            let bucket = self
+                .text(Role::Bucket, at)
+                .ok_or(vec![(Role::Bucket, at)])?;
             let from = partition(bucket, |row| row < prefix);
             for line in bucket[from..].lines() {
                 // `take` checked the bucket, so one of its rows reads alone.
                 let Some(d) = defs::parse_bucket(line).and_then(|mut row| row.pop()) else {
-                    return Ok(found);
+                    return Ok(Some(found));
                 };
                 names += usize::from(found.last().is_none_or(|f| f.0 != d.name));
                 // The name itself and one more are read beyond those listed.
-                if !d.name.starts_with(prefix) || names > NAMES + 2 {
-                    return Ok(found);
+                if !d.name.starts_with(prefix) || (!all && names > NAMES + 2) {
+                    return Ok(Some(found));
                 }
                 found.push((
                     d.name.into(),
@@ -327,25 +357,17 @@ impl Index {
                 ));
             }
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
-    /// The first names of `commit` that start with `prefix`, other than
-    /// `prefix` itself, as rows for the search list: each with the
-    /// definition that a reader standing in the file `here` would be taken
-    /// to. Empty when there is none; the objects to fetch when some are
-    /// missing.
-    pub fn names(
+    // The definitions of the names that start with `prefix` in both layers,
+    // without the void ones, as `starting` reads them.
+    fn layers(
         &self,
-        commit: &str,
         places: Places,
         prefix: &str,
-        here: &str,
-    ) -> Result<String, Vec<(Role, Object)>> {
-        // One letter starts thousands of names.
-        if prefix.len() < 2 || !defs::valid_name(prefix) {
-            return Ok(String::new());
-        }
+        all: bool,
+    ) -> Result<Option<Named>, Vec<(Role, Object)>> {
         let mut need = Vec::new();
         let gone = match places.gone {
             Some(at) => self.text(Role::Gone, at).or_else(|| {
@@ -354,21 +376,61 @@ impl Index {
             }),
             None => Some(""),
         };
-        let base = self.starting(places.base, prefix).map_err(|n| need.push(n));
-        let delta = match places.delta {
-            Some(table) => self.starting(table, prefix).map_err(|n| need.push(n)),
-            None => Ok(Vec::new()),
+        let mut read = |table| {
+            self.starting(table, prefix, all)
+                .map_err(|n| need.extend(n))
         };
-        let (Some(gone), Ok(mut all), Ok(delta)) = (gone, base, delta) else {
+        let base = read(places.base);
+        let delta = match places.delta {
+            Some(table) => read(table),
+            None => Ok(Some(Vec::new())),
+        };
+        let (Some(gone), Ok(base), Ok(delta)) = (gone, base, delta) else {
             return Err(need);
         };
+        let (Some(mut rows), Some(delta)) = (base, delta) else {
+            return Ok(None);
+        };
         let gone: Vec<&str> = gone.lines().collect();
-        all.retain(|c| gone.binary_search(&c.1.path.as_str()).is_err());
-        all.extend(delta);
+        rows.retain(|c| gone.binary_search(&c.1.path.as_str()).is_err());
+        rows.extend(delta);
+        Ok(Some(rows))
+    }
+
+    /// Up to eight names of `commit` that start with `prefix`, other than
+    /// `prefix` itself, as rows for the search list: each with the
+    /// definition that a reader standing in the file `here` would be taken
+    /// to. With `uses`, the number of files that mention each name, the
+    /// names that the most files mention come first, so that `vm_area`
+    /// leads to `vm_area_struct`; without it, or when more names start so
+    /// than are read at once, the first names in name order. Empty when
+    /// there is none; the objects to fetch when some are missing.
+    pub fn names(
+        &self,
+        commit: &str,
+        places: Places,
+        prefix: &str,
+        here: &str,
+        uses: Option<&BTreeMap<String, u32>>,
+    ) -> Result<String, Vec<(Role, Object)>> {
+        // One letter starts thousands of names.
+        if prefix.len() < 2 || !defs::valid_name(prefix) {
+            return Ok(String::new());
+        }
+        let every = match uses {
+            Some(_) => self.layers(places, prefix, true)?,
+            None => None,
+        };
+        let uses = uses.filter(|_| every.is_some());
+        let mut all = match every {
+            Some(rows) => rows,
+            None => self.layers(places, prefix, false)?.unwrap_or_default(),
+        };
         all.retain(|c| c.0 != prefix);
-        // Each index was read to the same number of names, so the first
-        // names of the two together are complete.
-        all.sort_by(|a, b| a.0.cmp(&b.0));
+        // In name order each index was read to the same number of names, so
+        // the first names of the two together are complete.
+        let files = |name: &str| uses.and_then(|u| u.get(name)).copied().unwrap_or(0);
+        all.sort_by(|a, b| files(&b.0).cmp(&files(&a.0)).then_with(|| a.0.cmp(&b.0)));
         let mut html = String::new();
         for rows in all.chunk_by(|a, b| a.0 == b.0).take(NAMES) {
             let name = &rows[0].0;
@@ -627,6 +689,105 @@ mod tests {
         assert!(index.found.as_ref().unwrap().rows.is_empty());
     }
 
+    // The names of a search list, in its order.
+    fn listed(html: &str) -> Vec<&str> {
+        let rows = html.split("<span>").skip(1);
+        rows.map(|row| row.split('<').next().unwrap()).collect()
+    }
+
+    #[test]
+    fn lists_the_most_used_names_first_however_many_start_with_what_was_typed() {
+        // As `vm_area` in Linux: eleven functions sort before the struct
+        // that nearly every use of the prefix means.
+        let functions = [
+            "add_early",
+            "alloc",
+            "alloc_pages",
+            "cachep",
+            "dup",
+            "free",
+            "free_rcu_cb",
+            "init_from",
+            "map_pages",
+            "register_early",
+        ];
+        let mut names: Vec<String> = functions.iter().map(|f| format!("vm_area_{f}")).collect();
+        names.extend(["vm_area_struct".into(), "vm_area_unmap_pages".into()]);
+        // Two buckets, cut in the middle of the names.
+        let rows = |names: &[String]| -> String {
+            let row = |n: &String| format!("{n}\tfunction\tmm.c\t1\t\n");
+            names.iter().map(row).collect()
+        };
+        let (first, second) = (rows(&names[..5]), rows(&names[5..]));
+        let (one, two) = (object(10, &first), object(20, &second));
+        let table = defs::format_table_row("", one) + &defs::format_table_row("vm_area_f", two);
+        let places = Places {
+            base: object(40, &table),
+            delta: None,
+            gone: None,
+        };
+        let mut index = Index::default();
+        assert!(index.take(Role::Table, places.base, table.into_bytes()));
+        let uses = BTreeMap::from([
+            ("vm_area_struct".to_string(), 841),
+            ("vm_area_free".to_string(), 9),
+            ("vm_area_alloc".to_string(), 8),
+        ]);
+        // Every bucket that the prefix reaches is asked for at once.
+        assert_eq!(
+            index
+                .names("c", places, "vm_area", "", Some(&uses))
+                .unwrap_err(),
+            [(Role::Bucket, one), (Role::Bucket, two)]
+        );
+        assert!(index.take(Role::Bucket, one, first.into()));
+        assert!(index.take(Role::Bucket, two, second.into()));
+        let html = index
+            .names("c", places, "vm_area", "", Some(&uses))
+            .unwrap();
+        let ranked = listed(&html);
+        assert_eq!(ranked.len(), NAMES);
+        assert_eq!(
+            ranked[..4],
+            [
+                "vm_area_struct",
+                "vm_area_free",
+                "vm_area_alloc",
+                "vm_area_add_early"
+            ]
+        );
+        // Without the uses the first names in name order, which end before it.
+        let html = index.names("c", places, "vm_area", "", None).unwrap();
+        assert_eq!(listed(&html)[..2], ["vm_area_add_early", "vm_area_alloc"]);
+        assert!(!html.contains("vm_area_struct"));
+    }
+
+    #[test]
+    fn lists_in_name_order_when_too_many_buckets_start_with_what_was_typed() {
+        // One name per bucket, one bucket more than a search reads.
+        let names: Vec<String> = (0..=WIDE).map(|n| format!("wide_{n:02}")).collect();
+        let mut index = Index::default();
+        let mut table = String::new();
+        for (n, name) in names.iter().enumerate() {
+            let bucket = format!("{name}\tmacro\ta.h\t1\t\n");
+            let at = object(n as u64, &bucket);
+            table += &defs::format_table_row(if n == 0 { "" } else { name }, at);
+            assert!(index.take(Role::Bucket, at, bucket.into()));
+        }
+        let places = Places {
+            base: object(100, &table),
+            delta: None,
+            gone: None,
+        };
+        assert!(index.take(Role::Table, places.base, table.into_bytes()));
+        let uses = BTreeMap::from([(names[WIDE].clone(), 7)]);
+        let html = index.names("c", places, "wide_", "", Some(&uses)).unwrap();
+        assert_eq!(listed(&html), names[..NAMES]);
+        // One letter more leaves few enough, and the most used comes first.
+        let html = index.names("c", places, "wide_1", "", Some(&uses)).unwrap();
+        assert_eq!(listed(&html)[0], names[WIDE]);
+    }
+
     #[test]
     fn lists_the_names_that_start_with_what_was_typed_across_buckets_and_layers() {
         let first = "bar\tmacro\ta.h\t3\t\nfoo\tfunction\ta.c\t7\t\nfoo_a\tfunction\tb.c\t9\t\n";
@@ -643,41 +804,49 @@ mod tests {
         };
         let mut index = Index::default();
         // The tables and the void paths first, then every bucket the prefix reaches.
-        assert_eq!(index.names("c", places, "fo", "b.c").unwrap_err().len(), 3);
+        assert_eq!(
+            index
+                .names("c", places, "fo", "b.c", None)
+                .unwrap_err()
+                .len(),
+            3
+        );
         assert!(index.take(Role::Table, places.base, table.into_bytes()));
         assert!(index.take(Role::Table, places.delta.unwrap(), delta_table.into_bytes()));
         assert!(index.take(Role::Gone, places.gone.unwrap(), gone.into()));
-        let need = index.names("c", places, "fo", "b.c").unwrap_err();
+        let need = index.names("c", places, "fo", "b.c", None).unwrap_err();
         assert_eq!(need, [(Role::Bucket, one), (Role::Bucket, three)]);
         assert!(index.take(Role::Bucket, one, first.into()));
         assert!(index.take(Role::Bucket, three, delta.into()));
         assert_eq!(
-            index.names("c", places, "fo", "b.c").unwrap_err(),
+            index.names("c", places, "fo", "b.c", None).unwrap_err(),
             [(Role::Bucket, two)]
         );
         assert!(index.take(Role::Bucket, two, second.into()));
-        let html = index.names("c", places, "foo", "b.c").unwrap();
+        let html = index.names("c", places, "foo", "b.c", None).unwrap();
         // The name itself is not repeated, the void path is left out, and
         // the names of both layers come in name order.
-        let names: Vec<&str> = html
-            .split("<span>")
-            .skip(1)
-            .map(|row| row.split('<').next().unwrap())
-            .collect();
-        assert_eq!(names, ["foo_a", "foo_b", "foo_c"]);
+        assert_eq!(listed(&html), ["foo_a", "foo_b", "foo_c"]);
         assert!(
             html.starts_with("<div><h3>Names that start with foo</h3><a href='#/linux/c/b.c:L9'>")
         );
         assert!(html.contains("foo_b<small>b.c:2 · struct</small>"));
         assert!(
             index
-                .names("c", places, "fo", "b.c")
+                .names("c", places, "fo", "b.c", None)
                 .unwrap()
                 .contains(">fop<")
         );
+        // With the files that mention each name, the most mentioned come
+        // first, and the names of a tie in name order.
+        let uses = BTreeMap::from([("foo_c".to_string(), 5), ("fop".to_string(), 9)]);
+        let html = index.names("c", places, "foo", "b.c", Some(&uses)).unwrap();
+        assert_eq!(listed(&html), ["foo_c", "foo_a", "foo_b"]);
+        let html = index.names("c", places, "fo", "b.c", Some(&uses)).unwrap();
+        assert_eq!(listed(&html), ["fop", "foo_c", "foo", "foo_a", "foo_b"]);
         // Nothing for one letter, for text that is no name, and for no match.
         for prefix in ["f", "not a name", "fox"] {
-            assert_eq!(index.names("c", places, prefix, "b.c").unwrap(), "");
+            assert_eq!(index.names("c", places, prefix, "b.c", None).unwrap(), "");
         }
     }
 

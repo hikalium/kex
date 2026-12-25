@@ -700,24 +700,47 @@ impl Explorer {
             // there are none, or `unavailable` without an index.
             // 61 asks for what every lookup reads, ahead of the first one, and
             // answers `ready` once it is there.
-            // 62 lists the first other names that start with the input, each
-            // with the definition a reader here would be taken to.
+            // 62 lists other names that start with the input, the most used
+            // first, each with the definition a reader here would be taken to.
             50 | 61 | 62 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
                 Some((index, places)) => {
-                    let mut names = String::new();
                     let step = match action {
                         50 => self.defs.step(loc.sha, places, input.trim(), loc.path),
                         61 => match self.defs.prepare(places) {
                             need if need.is_empty() => defs::Step::Ready,
                             need => defs::Step::Need(need),
                         },
-                        _ => match self.defs.names(loc.sha, places, input.trim(), loc.path) {
-                            Ok(html) => {
-                                names = html;
-                                defs::Step::Ready
+                        _ => {
+                            // The files that mention each name put the
+                            // names in order, where the commit has an index
+                            // of uses and the input is long enough.
+                            let prefix = input.trim();
+                            let counts = uses_places(index)
+                                .map(|places| self.uses.counts(loc.sha, places, prefix));
+                            let mut rows = Vec::new();
+                            let counts = match counts {
+                                Some(uses::Counts::Found(counts)) => Some(counts),
+                                Some(uses::Counts::Need(objects)) => {
+                                    for (at, token) in objects {
+                                        rows.push(format!("{}\tuses {token}", index.pieces(at)));
+                                    }
+                                    // What the definitions need is asked for with it.
+                                    Some(Default::default())
+                                }
+                                Some(uses::Counts::Wide) | None => None,
+                            };
+                            let found =
+                                self.defs
+                                    .names(loc.sha, places, prefix, loc.path, counts.as_ref());
+                            match found {
+                                Ok(html) if rows.is_empty() => return html,
+                                Ok(_) => {}
+                                Err(need) => rows.extend(need.iter().map(|o| {
+                                    format!("{}\t{}", index.pieces(o.1), defs::token(o.0, o.1))
+                                })),
                             }
-                            Err(need) => defs::Step::Need(need),
-                        },
+                            return format!("want\n{}", rows.join("\n"));
+                        }
                     };
                     match step {
                         defs::Step::Need(objects) => {
@@ -726,7 +749,6 @@ impl Explorer {
                             })
                         }
                         defs::Step::Ready if action == 61 => "ready".into(),
-                        defs::Step::Ready if action == 62 => names,
                         defs::Step::Ready => self.defs.found.as_ref().unwrap().choices(),
                     }
                 }
