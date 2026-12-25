@@ -17,7 +17,11 @@
 set -euo pipefail
 
 # wrangler runs in the directory of this script.
-data=$(cd "$1" && pwd)
+if [ "${1:?the data directory or --check}" = --check ]; then
+  data=--check
+else
+  data=$(cd -- "$1" && pwd)
+fi
 data_url=${DATA_URL:-}
 : "${CLOUDFLARE_API_TOKEN:?the repository secret CLOUDFLARE_API_TOKEN is not set}"
 : "${CLOUDFLARE_ACCOUNT_ID:?the repository secret CLOUDFLARE_ACCOUNT_ID is not set}"
