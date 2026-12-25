@@ -135,3 +135,16 @@ fn tells_no_match_from_no_index_and_bad_arguments() {
     std::fs::remove_file(dir.join(format!("pack/{}", offset / 64))).unwrap();
     assert_eq!(kex(&dir, &["search", "v1", "schedule"]).0, 3);
 }
+
+#[test]
+fn searches_a_text_that_starts_with_a_dash_after_two_dashes() {
+    let dir = site("dash", true);
+    // No line holds these, so each search runs and finds nothing.
+    for text in ["->next", "-n", "--help", "-h"] {
+        let (code, _, err) = kex(&dir, &["search", "v1", "--", text]);
+        assert_eq!(code, 1, "{text}: {err}");
+        assert!(err.contains(&format!("{text:?} in v1")), "{err}");
+    }
+    assert_eq!(kex(&dir, &["search", "v1", "->next"]).0, 2);
+    assert_eq!(kex(&dir, &["--", "search", "v1", "schedule"]).0, 0);
+}

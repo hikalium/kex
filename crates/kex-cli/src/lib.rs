@@ -71,7 +71,8 @@ that kex-build wrote, or the https:// or http:// URL where one is served.
 HTTPS servers are checked against Mozilla's root certificates, or against
 the PEM file $SSL_CERT_FILE names. A proxy is taken from $ALL_PROXY,
 $HTTPS_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
---json prints one JSON object per line.
+--json prints one JSON object per line. After --, an argument that starts
+with - is not an option: kex search v6.12 -- '->next'
 
 Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.
 ";
@@ -209,6 +210,7 @@ fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--" => o.words.extend(args.by_ref().cloned()),
             "--json" => o.json = true,
             "-r" | "--recursive" => o.recursive = true,
             "--files" => o.files = true,
@@ -452,7 +454,8 @@ fn open(data: &str) -> Result<Box<dyn Store>, Error> {
 }
 
 fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    let mut flags = args.iter().take_while(|a| *a != "--");
+    if flags.any(|a| a == "-h" || a == "--help") {
         return Ok(out.write_all(USAGE.as_bytes())?);
     }
     let o = options(args, env)?;
