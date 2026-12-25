@@ -100,6 +100,13 @@ jobs:
           mkdir -p "$DATA"
           # A new mail index is the size of the whole index, so mail is
           # fetched once a week. Every run names the index on the new master.
+          # The lists that hold 90% of the mails that the commits since
+          # v5.4 name; see docs/mail-index.md.
+          MAIL_LISTS=
+          for list in lkml netdev alsa-devel linux-wireless linux-arm-kernel linux-scsi bpf \
+              linuxppc-dev linux-rdma linux-arm-msm linux-block linux-usb linux-renesas-soc linux-mm; do
+            MAIL_LISTS="$MAIL_LISTS --mail-list $list"
+          done
           MAIL_FETCH=
           if [ "${{ inputs.fetch_mail }}" = true ] || [ "$(date -u +%u)" = 7 ]; then
             MAIL_FETCH="--mail-work $RUNNER_TEMP/mail"
@@ -120,6 +127,7 @@ jobs:
             --kex-build-arg --text \
             --mail-build target/release/kex-mail-build \
             --mail-since 2019-11-24 \
+            $MAIL_LISTS \
             $MAIL_FETCH \
             --upload-list "$RUNNER_TEMP/upload" \
             --delete-list "$RUNNER_TEMP/delete" \
