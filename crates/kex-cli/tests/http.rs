@@ -134,8 +134,11 @@ fn reports_unreachable_origins_as_data_errors() {
 }
 
 #[test]
-fn refuses_https_as_a_usage_error() {
-    let (code, out, err) = kex("https://example.org/data", &["revs"]);
-    assert_eq!((code, out.as_str()), (2, ""));
-    assert!(err.contains("https:// is not supported"), "{err}");
+fn reports_failed_tls_handshakes_as_data_errors() {
+    // The test origin speaks plain HTTP, so the handshake cannot succeed.
+    let origin = origin(Mode::Honest);
+    let url = origin.url.replace("http://", "https://");
+    let (code, out, err) = kex(&url, &["revs"]);
+    assert_eq!((code, out.as_str()), (3, ""));
+    assert!(err.contains(&format!("{url}/releases")), "{err}");
 }

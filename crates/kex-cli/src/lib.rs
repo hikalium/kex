@@ -67,9 +67,10 @@ more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
 or a kex permalink (anything containing #/linux/<commit>/<path>:L<first>).
 
 --data defaults to $KEX_DATA, then target/site/data. It names a directory
-that kex-build wrote, or the http:// URL where one is served. The data is
-public, so kex reads it over plain HTTP and does not support https://.
-A proxy is taken from $ALL_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
+that kex-build wrote, or the https:// or http:// URL where one is served.
+HTTPS servers are checked against Mozilla's root certificates, or against
+the PEM file $SSL_CERT_FILE names. A proxy is taken from $ALL_PROXY,
+$HTTPS_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
 --json prints one JSON object per line.
 
 Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error.
@@ -434,12 +435,15 @@ fn verify(out: &mut dyn Write, o: &Options, site: &Site, rev: Option<&str>) -> O
 }
 
 /// The store that `--data` names: a URL or a directory.
-fn open(data: &str) -> Box<dyn Store> {
-    if data.starts_with("http://") {
-        Box::new(http::Http::new(data))
-    } else {
-        Box::new(Directory(data.into()))
-    }
+fn open(data: &str) -> Result<Box<dyn Store>, Error> {
+    Ok(
+        if data.starts_with("http://") || data.starts_with("https://") {
+            let cert_file = std::env::var("SSL_CERT_FILE").ok();
+            Box::new(http::Http::new(data, cert_file.as_deref())?)
+        } else {
+            Box::new(Directory(data.into()))
+        },
+    )
 }
 
 fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome {
@@ -476,10 +480,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
             words.join(" ")
         ));
     }
-    if o.data.starts_with("https://") {
-        return usage("--data takes a directory or an http:// URL; https:// is not supported");
-    }
-    let store = open(&o.data);
+    let store = open(&o.data)?;
     let site = &Site::open(store.as_ref())?;
     match words[..] {
         ["revs"] => revs(out, &o, site),

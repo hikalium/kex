@@ -1,7 +1,8 @@
-//! Reading published data over HTTP.
+//! Reading published data over HTTP or HTTPS.
 //!
-//! Everything published is public, so the client carries no TLS and only
-//! `http://` is supported. A request
+//! TLS is rustls with the ring provider. Servers are checked against
+//! Mozilla's root certificates, or against the PEM file that
+//! `$SSL_CERT_FILE` names when it is set. A request
 //! that fails in transit, or that the origin answers with 429 or a 5xx
 //! status, is sent again up to [`ATTEMPTS`] times in total. Every other
 //! unexpected answer is a data error at once. Connections are kept open and
@@ -9,7 +10,9 @@
 
 use kex_data::{Error, Result, Store};
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Duration;
+use ureq::tls::{Certificate, PemItem, RootCerts, TlsConfig, TlsProvider, parse_pem};
 
 /// Largest response the client reads, in bytes: a chunk file is far smaller.
 const MAX_BODY: u64 = 256 * 1024 * 1024;
@@ -54,18 +57,51 @@ pub struct Http {
     whole: RefCell<Option<(String, Vec<u8>)>>,
 }
 
+/// The certificates in the PEM file at `path`, as the only trusted roots.
+fn roots(path: &str) -> Result<RootCerts> {
+    let wrong = |what: String| Error::Data(format!("SSL_CERT_FILE {path}: {what}"));
+    let pem = std::fs::read(path).map_err(|e| wrong(e.to_string()))?;
+    let mut certs: Vec<Certificate<'static>> = Vec::new();
+    for item in parse_pem(&pem) {
+        if let PemItem::Certificate(cert) = item.map_err(|e| wrong(e.to_string()))? {
+            certs.push(cert);
+        }
+    }
+    if certs.is_empty() {
+        return Err(wrong("no certificates".into()));
+    }
+    Ok(RootCerts::Specific(Arc::new(certs)))
+}
+
 impl Http {
-    pub fn new(base: &str) -> Self {
+    /// A store for the data root at `base`, an `http://` or `https://` URL.
+    /// `cert_file` is `$SSL_CERT_FILE`.
+    pub fn new(base: &str, cert_file: Option<&str>) -> Result<Self> {
+        // rustls deprecates the ring provider because it has no post-quantum
+        // key exchange. That protects secrecy against later decryption, and
+        // everything read here is public. The alternative, aws-lc-rs, needs
+        // cmake and far more C to build.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let tls = TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(Arc::new(provider))
+            .root_certs(match cert_file {
+                Some(path) if !path.is_empty() => roots(path)?,
+                _ => RootCerts::WebPki,
+            })
+            .build();
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(60)))
             .http_status_as_error(false)
             .user_agent(concat!("kex/", env!("CARGO_PKG_VERSION")))
+            .tls_config(tls)
             .build();
-        Self {
+        Ok(Self {
             base: format!("{}/", base.trim_end_matches('/')),
             agent: config.into(),
             whole: RefCell::new(None),
-        }
+        })
     }
 
     /// The answer to a GET with an optional `Range` header, after retries.

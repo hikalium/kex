@@ -121,7 +121,6 @@ fn separates_no_match_usage_and_data_errors() {
         &["cat", "v1:Makefile", "-C", "x"],
         &["ls", "v1:src:L1"],
         &["cat", "--wat", "v1:Makefile"],
-        &["--data", "https://example.org/data", "revs"],
     ] {
         assert_eq!(kex(&dir, args).0, 2, "{args:?}");
     }

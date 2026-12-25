@@ -17,4 +17,8 @@ kex-lines = { path = "../kex-lines" }
 kex-mail = { path = "../kex-mail" }
 kex-maintainers = { path = "../kex-maintainers" }
 kex-scan = { path = "../kex-scan" }
-ureq = { version = "3.6", default-features = false }
+# TLS for https:// data roots: rustls with the ring provider, and Mozilla's
+# root certificates from webpki-roots. ureq's own "rustls" feature would
+# bring aws-lc-rs and a cmake build instead.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
