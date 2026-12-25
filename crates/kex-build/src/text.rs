@@ -27,23 +27,26 @@ fn content(key: &BlobKey) -> String {
 /// once per pass of the indexer, and the files of a pass are read on every
 /// processor.
 fn scan(git_dir: &str, files: &[(&BlobKey, &Entry)]) -> Result<Built, Failure> {
-    let ids: Vec<&BlobKey> = files.iter().map(|f| f.0).collect();
+    // A file that is not searched is not read: it takes its place empty.
+    let ids: Vec<&BlobKey> = (files.iter())
+        .filter(|f| searched(f.1.kind))
+        .map(|f| f.0)
+        .collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut indexer = Indexer::new(Options::default());
     loop {
         let (pass, found) = indexer.pass();
-        let mut kinds = files.iter().map(|f| f.1.kind);
         ordered(
             threads,
             |emit| {
+                let mut kinds = files.iter().map(|f| f.1.kind);
                 read_blobs(git_dir, &ids, |_, raw| {
-                    let kind = kinds.next().expect("one blob per file");
-                    emit(if searched(kind) {
-                        raw.to_vec()
-                    } else {
-                        Vec::new()
-                    })
-                })
+                    while kinds.next().is_some_and(|kind| !searched(kind)) {
+                        emit(Vec::new())?;
+                    }
+                    emit(raw)
+                })?;
+                kinds.try_for_each(|_| emit(Vec::new()))
             },
             |raw| pass.grams(&raw),
             |grams| {

@@ -18,7 +18,7 @@ fn scan_files(git_dir: &str, files: &[Indexed]) -> Result<kex_uses::Index, Failu
     let mut paths = files.iter().map(|(path, _)| *path);
     ordered(
         threads,
-        |emit| read_blobs(git_dir, &ids, |_, raw| emit(raw.to_vec())),
+        |emit| read_blobs(git_dir, &ids, |_, raw| emit(raw)),
         // The names borrow from the file, so they leave the thread as one
         // text with a name per line.
         |raw| {

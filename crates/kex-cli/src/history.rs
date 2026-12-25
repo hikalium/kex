@@ -189,7 +189,7 @@ pub fn log(out: &mut dyn Write, o: &Options, site: &Site, store: &dyn Store, arg
             writeln!(out, "\t{}\t{}", r.kind.name(), target(r).0)?;
         }
     }
-    let older = log.total - log.commits.len();
+    let older = log.total.saturating_sub(log.commits.len());
     if o.json {
         writeln!(
             out,

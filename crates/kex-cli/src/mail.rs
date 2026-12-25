@@ -32,7 +32,9 @@ pub fn thread(
     let mail = Mail::of(site, store).map_err(Failure::Query)?;
     let thread = mail.thread(&id)?;
     let versions = mail.versions(&id)?;
-    let first = &thread[0].id;
+    let Some(first) = thread.first().map(|m| &m.id) else {
+        return Err(kex_data::Error::NotFound(format!("mail {id}")).into());
+    };
     for m in &thread {
         if o.json {
             let parent = m.parent.as_deref().map_or("null".into(), endpoint);

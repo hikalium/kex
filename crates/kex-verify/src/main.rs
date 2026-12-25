@@ -209,7 +209,10 @@ fn axioms_ok(text: &str, asked: usize) -> Result<(), String> {
             answers += 1;
         } else if let Some((_, list)) = line.split_once("depends on axioms: [") {
             answers += 1;
-            let list = list.trim_end().trim_end_matches(']');
+            // A list cut short would hide the axioms after the cut.
+            let Some(list) = list.trim_end().strip_suffix(']') else {
+                return Err(format!("the list of axioms does not end in: {line}"));
+            };
             for axiom in list.split(',').map(str::trim).filter(|a| !a.is_empty()) {
                 if !ALLOWED_AXIOMS.contains(&axiom) {
                     return Err(format!("forbidden axiom {axiom} in: {line}"));

@@ -211,24 +211,30 @@ fn output(command: &mut Command, what: &str) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| format!("{what}: output is not UTF-8"))
 }
 
-/// The commit a ref points at in a remote repository. An annotated tag is
-/// followed to its commit.
-fn resolve(url: &str, refname: &str) -> Result<String, String> {
-    let peeled = format!("{refname}^{{}}");
-    let text = output(
-        Command::new("git").args(["ls-remote", "--", url, refname, &peeled]),
-        &format!("git ls-remote {url} {refname}"),
-    )?;
+/// The commits that refs point at in a remote repository, in the order of
+/// `refs` and from one request. An annotated tag is followed to its commit.
+fn resolve(url: &str, refs: &[&str]) -> Result<Vec<String>, String> {
+    let peeled = |refname: &str| format!("{refname}^{{}}");
+    let mut command = Command::new("git");
+    command.args(["ls-remote", "--", url]);
+    for refname in refs {
+        command.arg(refname).arg(peeled(refname));
+    }
+    let text = output(&mut command, &format!("git ls-remote {url}"))?;
     let find = |name: &str| {
         text.lines()
             .filter_map(|line| line.split_once('\t'))
             .find(|(_, found)| *found == name)
             .map(|(id, _)| id.to_string())
     };
-    find(&peeled)
-        .or_else(|| find(refname))
-        .filter(|id| is_commit(id))
-        .ok_or_else(|| format!("{url} has no {refname}"))
+    (refs.iter())
+        .map(|refname| {
+            find(&peeled(refname))
+                .or_else(|| find(refname))
+                .filter(|id| is_commit(id))
+                .ok_or_else(|| format!("{url} has no {refname}"))
+        })
+        .collect()
 }
 
 /// The tag of the history index in a row of the release list, as
@@ -320,14 +326,28 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         .filter(|t| t.remote == Remote::Stable)
         .filter_map(|t| t.base.clone())
         .collect();
-    let mut planned = Vec::new();
-    for target in targets {
-        let url = match target.remote {
-            Remote::Mainline => options.mainline.as_deref().unwrap_or(MAINLINE),
-            Remote::Stable => options.stable.as_deref().unwrap_or(STABLE),
+    let url_of = |remote: Remote| match remote {
+        Remote::Mainline => options.mainline.as_deref().unwrap_or(MAINLINE),
+        Remote::Stable => options.stable.as_deref().unwrap_or(STABLE),
+    };
+    // Each repository is asked once for all its refs.
+    let mut commits: Vec<Option<String>> = vec![None; targets.len()];
+    for remote in [Remote::Mainline, Remote::Stable] {
+        let of: Vec<usize> = (0..targets.len())
+            .filter(|&at| targets[at].remote == remote)
+            .collect();
+        if of.is_empty() {
+            continue;
         }
-        .to_string();
-        let commit = resolve(&url, &target.refname)?;
+        let refs: Vec<&str> = of.iter().map(|&at| targets[at].refname.as_str()).collect();
+        for (at, commit) in of.iter().zip(resolve(url_of(remote), &refs)?) {
+            commits[*at] = Some(commit);
+        }
+    }
+    let mut planned = Vec::new();
+    for (target, commit) in targets.into_iter().zip(commits) {
+        let url = url_of(target.remote).to_string();
+        let commit = commit.expect("every target has one of the two remotes");
         // The release list holds a commit once, whichever series brought
         // it in, and keeps the older commits of a series. So any row counts.
         let row = done.iter().find(|(id, _)| *id == commit);

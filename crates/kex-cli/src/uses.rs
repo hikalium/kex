@@ -38,10 +38,18 @@ pub(crate) fn uses(
     let mut left = o.limit.unwrap_or(usize::MAX);
     // Files are read a batch at a time, so that a store on a network gets
     // their requests together and `-n` still stops early.
-    for batch in found.chunks(64) {
-        if left == 0 {
-            break;
-        }
+    let mut rest = found.as_slice();
+    while left != 0 && !rest.is_empty() {
+        // As many files as the lines still to print need, as far as the
+        // index can tell: it counts the lines of each file.
+        let mut expected = 0usize;
+        let wanted = |u: &&kex_data::uses::FileUse| {
+            let more = expected < left;
+            expected = expected.saturating_add(if o.files { 1 } else { u.lines.max(1) as usize });
+            more
+        };
+        let batch = &rest[..rest.iter().take(64).take_while(wanted).count()];
+        rest = &rest[batch.len()..];
         let paths = batch
             .iter()
             .map(|u| index.path(u.file))

@@ -203,11 +203,12 @@ fn parse_record(text: &str) -> Option<Vec<(&str, &str)>> {
         .then_some(rows)
 }
 
-/// Reads the blobs `ids` from Git in order and hands each to `each`.
+/// Reads the blobs `ids` from Git in order and hands each to `each`, which
+/// owns the bytes from then on.
 fn read_blobs<'a>(
     git_dir: &str,
     ids: &[&'a BlobKey],
-    mut each: impl FnMut(&'a BlobKey, &[u8]) -> Result<(), Failure>,
+    mut each: impl FnMut(&'a BlobKey, Vec<u8>) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     if ids.is_empty() {
         return Ok(());
@@ -222,21 +223,32 @@ fn read_blobs<'a>(
     let writer = std::thread::spawn(move || stdin.write_all(request.as_bytes()));
     let mut input = BufReader::new(batch.stdout.take().expect("piped"));
     let mut header = String::new();
-    let mut raw = Vec::new();
-    for key in ids {
-        header.clear();
-        input.read_line(&mut header)?;
-        let size: usize = header
-            .trim_end()
-            .strip_prefix(&format!("{} blob ", key.0))
-            .and_then(|size| size.parse().ok())
-            .ok_or_else(|| format!("unexpected answer from git cat-file: {}", header.trim_end()))?;
-        raw.resize(size + 1, 0);
-        input.read_exact(&mut raw)?;
-        if raw.pop() != Some(b'\n') {
-            return Err(format!("blob {} is not followed by a newline", key.0).into());
+    let mut read = || -> Result<(), Failure> {
+        for key in ids {
+            header.clear();
+            input.read_line(&mut header)?;
+            let size: usize = header
+                .trim_end()
+                .strip_prefix(&format!("{} blob ", key.0))
+                .and_then(|size| size.parse().ok())
+                .ok_or_else(|| {
+                    format!("unexpected answer from git cat-file: {}", header.trim_end())
+                })?;
+            let mut raw = vec![0; size + 1];
+            input.read_exact(&mut raw)?;
+            if raw.pop() != Some(b'\n') {
+                return Err(format!("blob {} is not followed by a newline", key.0).into());
+            }
+            each(key, raw)?;
         }
-        each(key, &raw)?;
+        Ok(())
+    };
+    if let Err(e) = read() {
+        // Neither Git nor the thread that writes to it is left behind.
+        let _ = batch.kill();
+        let _ = batch.wait();
+        let _ = writer.join();
+        return Err(e);
     }
     writer.join().expect("writer thread")?;
     if !batch.wait()?.success() {
@@ -368,7 +380,7 @@ fn build(
             // the next ones, and appended in the order of the tree.
             let stored = ordered::ordered(
                 threads,
-                |emit| read_blobs(git_dir, &wanted, |key, raw| emit((key, raw.to_vec()))),
+                |emit| read_blobs(git_dir, &wanted, |key, raw| emit((key, raw))),
                 |(key, raw)| (key, kex_data::pack(&raw), raw.len(), classify(&raw, key.1)),
                 |(key, packed, size, (kind, lines))| {
                     let at = writer.append_packed(&packed?, size as u64)?;

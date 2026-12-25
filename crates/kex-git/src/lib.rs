@@ -75,13 +75,16 @@ pub fn pipe<T>(
     if result.is_err() {
         let _ = child.kill();
     }
+    // A command that still prints must not wait for a reader that is gone.
+    drop(out);
     let status = child.wait()?;
     let wrote = writer.join().map_err(|_| other("writer panicked"))?;
     let value = result?;
-    wrote?;
+    // A command that failed also closed its input: its failure says more.
     if !status.success() {
         return Err(other(format!("{cmd:?} failed")));
     }
+    wrote?;
     Ok(value)
 }
 

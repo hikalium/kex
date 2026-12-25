@@ -159,7 +159,7 @@ pub fn scan<'a>(git_dir: &str, plan: &Plan<'a>, threads: usize) -> Scanned<Defin
         threads,
         |emit| {
             read_blobs(git_dir, &wanted, |_, raw| {
-                emit((slots.next().expect("unbounded"), raw.to_vec()))
+                emit((slots.next().expect("unbounded"), raw))
             })
         },
         |(slot, raw): (usize, Vec<u8>)| kex_scan::scan(languages[slot], &raw),

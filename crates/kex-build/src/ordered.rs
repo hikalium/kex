@@ -24,11 +24,15 @@ pub fn ordered<T: Send, R: Send>(
     // waiting once they are gone.
     let queue = Arc::new(Mutex::new(queue));
     let (done, results) = mpsc::sync_channel::<(usize, R)>(4 * threads);
+    // One slot per item between `produce` and `consume`: results that wait
+    // for a slow one before them are held, and must not pile up.
+    let (taken, slots) = mpsc::sync_channel::<()>(64 * threads);
     std::thread::scope(|scope| {
         let producer = scope.spawn(move || {
             let mut emitted = 0;
             // A failure crosses the thread as text.
             produce(&mut |item| {
+                taken.send(()).map_err(|_| "the work stopped early")?;
                 items
                     .send((emitted, item))
                     .map_err(|_| "the work stopped early")?;
@@ -57,13 +61,14 @@ pub fn ordered<T: Send, R: Send>(
             early.insert(n, result);
             while let Some(result) = early.remove(&next) {
                 next += 1;
+                let _ = slots.try_recv();
                 consumed = consume(result);
                 if consumed.is_err() {
                     break 'results;
                 }
             }
         }
-        drop(results);
+        drop((results, slots));
         let produced = producer.join().expect("the producer does not panic");
         consumed.and(produced.map_err(Failure::from))
     })
