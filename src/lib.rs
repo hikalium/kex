@@ -610,6 +610,9 @@ impl Explorer {
             8 => doc
                 .map(|doc| render::rest(tree, loc, doc))
                 .unwrap_or_default(),
+            16 => doc
+                .map(|doc| render::more(tree, loc, doc, &input))
+                .unwrap_or_default(),
             9 => render::shell(tree, loc, &self.view(at, loc.path)),
             10 => render::panels(tree, loc, doc, &self.view(at, loc.path)),
             6 => match tree

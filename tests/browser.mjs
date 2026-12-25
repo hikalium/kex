@@ -110,8 +110,28 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.keyboard.press("Escape");
   await jump(10598);
   assert.match(await p.textContent('.selected code'),/CONFIG_SCHED_CLASS_EXT/);
-  await p.click('.page');
-  await p.waitForSelector('[data-range=L8550]');
+  // The lines before those on the page are added when their link comes near the view,
+  // and the view stays on the lines it showed.
+  await p.waitForSelector('.lines[data-complete]');
+  assert.equal(await p.getAttribute('.page', 'data-more'), 'u8550');
+  assert.equal(await p.locator('.num[href$=":L8550"]').count(), 0);
+  const top = () => p.locator('.num[href$=":L8551"]').evaluate(el => el.getBoundingClientRect().top);
+  await p.locator('#code').evaluate(el => { el.scrollTop = 600; });
+  const before = await top();
+  await p.waitForSelector('.page[data-more=u6502]');
+  assert.equal(await p.locator('.line').count(), 4096);
+  assert.equal(await top(), before);
+  assert.match(await p.textContent('.selected code'),/CONFIG_SCHED_CLASS_EXT/);
+  await search('kernel/sched/fair.c');
+  await p.waitForSelector('.lines[data-complete]');
+  await p.locator('#code').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await p.waitForSelector('.page[data-more=d12463]');
+  assert.equal(await p.locator('.line').count(), 4096);
+  assert.equal(await p.getAttribute('#source', 'data-range'), 'L8879');
+  // The end of the file has no link.
+  await p.locator('#code').evaluate(el => { el.scrollTop = el.scrollHeight; });
+  await p.waitForSelector('.num[href$=":L13683"]', {state:'attached'});
+  assert.deepEqual(await p.locator('.page').evaluateAll(links => links.map(a => a.dataset.more)), ['u8366']);
   await p.click('[data-dir="Documentation/"]>summary');
   await p.click('[title="Documentation/Changes"]');
   await p.waitForSelector('[data-path="Documentation/Changes"] .selected');

@@ -230,40 +230,64 @@ fn page_link(loc: Location, n: usize) -> String {
     }
     .url()
 }
-fn previous(loc: Location, s: &Span, html: &mut String) {
-    if s.first > 1 {
-        let n = s.first - 1;
+// The links that end the lines on the page. The page loads the lines beyond one when it
+// comes near the view (`more`), and the link itself opens the page around those lines.
+fn previous(loc: Location, first: usize, html: &mut String) {
+    if first > 1 {
+        let n = first - 1;
         let url = page_link(loc, n);
         write!(
             html,
-            "<a class='page' href='{url}'>↑ Previous lines · 1–{n}</a>"
+            "<a class='page' data-more='u{n}' href='{url}'>↑ Previous lines · 1–{n}</a>"
         )
         .unwrap();
     }
 }
-fn next(loc: Location, doc: &Document, s: &Span, html: &mut String) {
-    if s.last < doc.len() {
-        let (n, len) = (s.last + 1, doc.len());
+fn next(loc: Location, doc: &Document, last: usize, html: &mut String) {
+    if last < doc.len() {
+        let (n, len) = (last + 1, doc.len());
         let url = page_link(loc, n);
         write!(
             html,
-            "<a class='page' href='{url}'>↓ Next lines · {n}–{len}</a>"
+            "<a class='page' data-more='d{n}' href='{url}'>↓ Next lines · {n}–{len}</a>"
         )
         .unwrap();
     }
+}
+/// The lines that replace a link of `previous` or `next`, which `edge` names: up to PAGE
+/// lines that end (`u`) or start (`d`) at its line, and a link to those beyond them.
+pub fn more(t: &Tree, loc: Location, doc: &Document, edge: &str) -> String {
+    let mut html = String::new();
+    let Some((up, n)) = edge
+        .split_at_checked(1)
+        .and_then(|(way, n)| Some((way == "u", n.parse::<usize>().ok()?)))
+        .filter(|(_, n)| (1..=doc.len()).contains(n))
+    else {
+        return html;
+    };
+    if up {
+        let first = n.saturating_sub(PAGE - 1).max(1);
+        previous(loc, first, &mut html);
+        rows(t, loc, doc, (first, n), true, &mut html);
+    } else {
+        let last = (n + PAGE - 1).min(doc.len());
+        rows(t, loc, doc, (n, last), true, &mut html);
+        next(loc, doc, last, &mut html);
+    }
+    html
 }
 /// The lines of the page that `code` left out: those before its span, a NUL, those after.
 pub fn rest(t: &Tree, loc: Location, doc: &Document) -> String {
     let s = span(loc, doc);
     let mut html = String::new();
     if s.from > s.first {
-        previous(loc, &s, &mut html);
+        previous(loc, s.first, &mut html);
         rows(t, loc, doc, (s.first, s.from - 1), true, &mut html);
     }
     html.push('\0');
     if s.to < s.last {
         rows(t, loc, doc, (s.to + 1, s.last), true, &mut html);
-        next(loc, doc, &s, &mut html);
+        next(loc, doc, s.last, &mut html);
     }
     html
 }
@@ -275,11 +299,11 @@ pub fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
     if let Some(doc) = doc {
         let s = span(loc, doc);
         if s.from == s.first {
-            previous(loc, &s, &mut html);
+            previous(loc, s.first, &mut html);
         }
         rows(t, loc, doc, (s.from, s.to), false, &mut html);
         if s.to == s.last {
-            next(loc, doc, &s, &mut html);
+            next(loc, doc, s.last, &mut html);
         }
     } else {
         for part in t.file(loc.path) {

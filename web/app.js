@@ -498,8 +498,30 @@ function complete(lines, signal) {
         code.scrollTop += mark.offsetTop - top;
       }
       lines.dataset.complete = '';
+      extend(lines);
     });
   }));
+}
+// A long file ends in a link to the lines before or after those on the page. When one comes
+// near the view, its lines take its place, so that reading on needs no click.
+function extend(lines) {
+  const code = lines.parentNode;
+  const watch = new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries) {
+      if (!isIntersecting || !target.isConnected) continue;
+      watch.unobserve(target);
+      const html = run(16, target.dataset.more);
+      if (!html) continue;
+      // Lines added above the view move it down by their height: put it back.
+      const height = code.scrollHeight, up = target === lines.firstElementChild;
+      target.insertAdjacentHTML('afterend', html);
+      target.remove();
+      if (up) code.scrollTop += code.scrollHeight - height;
+      observe();
+    }
+  }, {root:code, rootMargin:'1200px 0px'});
+  const observe = () => lines.querySelectorAll(':scope > .page').forEach(link => watch.observe(link));
+  observe();
 }
 // The name under a point of the code, unless it is a link already.
 function wordAt(x, y) {
