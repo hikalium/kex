@@ -10,6 +10,7 @@
 use kex_data::mail::{Mail, TAG};
 use kex_data::{Directory, Sink, Site, Store, Writer};
 use kex_format::site::{self, Releases};
+use kex_git::{git, other, pipe};
 use kex_mail::build::{self, Counts, Shard};
 use kex_mail::header;
 use kex_mail::index::{
@@ -19,7 +20,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -71,10 +72,6 @@ const MAX_SKEW: i64 = 30 * DAY;
 /// Largest mail read into memory. Longer ones are skipped.
 const MAX_MAIL: usize = 64 << 20;
 
-fn other(message: impl Into<String>) -> io::Error {
-    io::Error::other(message.into())
-}
-
 /// The values of `names` in the command line, in that order.
 fn options(words: &[String], names: &[&str]) -> Result<Vec<Option<String>>, String> {
     let mut found = vec![None; names.len()];
@@ -121,45 +118,6 @@ fn day_start(text: &str) -> Option<i64> {
     let time = (era * 146_097 + doe - 719_468) * DAY;
     // A day such as 02-31 does not read back.
     (kex_history::iso_date(time) == text).then_some(time)
-}
-
-fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-replace-objects").arg("--git-dir").arg(repo);
-    cmd
-}
-
-/// Runs a Git command and returns what it printed.
-fn output(mut cmd: Command) -> io::Result<String> {
-    let out = cmd.stderr(Stdio::inherit()).output()?;
-    if !out.status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    String::from_utf8(out.stdout).map_err(|_| other(format!("{cmd:?}: output is not UTF-8")))
-}
-
-/// Feeds `input` to a Git command while `read` consumes what it prints.
-fn pipe<T>(
-    mut cmd: Command,
-    input: Vec<u8>,
-    read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
-) -> io::Result<T> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let writer = thread::spawn(move || stdin.write_all(&input));
-    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
-    let result = read(&mut out);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let wrote = writer.join().map_err(|_| other("writer panicked"))?;
-    let value = result?;
-    wrote?;
-    if !status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    Ok(value)
 }
 
 /// The header fields and deletions taken from one epoch so far.
@@ -291,7 +249,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
 
     let mut cmd = git(repo);
     cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-    let head = output(cmd)
+    let head = kex_git::text(cmd)
         .map_err(|_| other(format!("{}: HEAD is not a commit", repo.display())))?
         .trim()
         .to_string();
@@ -314,7 +272,7 @@ fn extract_epoch(repo: &Path, list: &str, epoch: u32, dir: &Path) -> io::Result<
         }
         cmd.arg(format!("{}..{head}", state.head));
     }
-    let commits: Vec<(String, i64)> = output(cmd)?
+    let commits: Vec<(String, i64)> = kex_git::text(cmd)?
         .lines()
         .map(|line| {
             let mut words = line.split(' ');

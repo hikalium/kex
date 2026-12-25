@@ -8,5 +8,6 @@ description = "Builds the kex history index from a Git repository"
 [dependencies]
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
+kex-git = { path = "../kex-git" }
 kex-history = { path = "../kex-history" }
 miniz_oxide = "0.9"

@@ -269,7 +269,7 @@ fn rejects_bad_arguments_and_unknown_commits() {
     ] {
         let (ok, text) = build(&repo, &out, args);
         assert!(
-            !ok && text.contains("nope is not a commit"),
+            !ok && text.contains("nope does not name a commit"),
             "{args:?}: {text}"
         );
     }

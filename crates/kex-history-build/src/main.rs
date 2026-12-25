@@ -8,6 +8,7 @@
 use kex_data::history::{History, TAG};
 use kex_data::{Directory, Sink, Site, Store, Writer};
 use kex_format::{parallel, site};
+use kex_git::{commit_id, compress, git, other, pipe, text, zlib};
 use kex_history::build::{self, Built, Options};
 use kex_history::index::{Commit, Kind, Ref, Root, Shard, Target, Touch, full_id};
 use kex_history::message::{self, Message};
@@ -15,9 +16,9 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::Instant;
 
@@ -57,7 +58,6 @@ struct Args {
 }
 
 fn args() -> Result<Args, String> {
-    let mut found: [Option<String>; 8] = Default::default();
     let names = [
         "--repo",
         "--rev",
@@ -68,19 +68,7 @@ fn args() -> Result<Args, String> {
         "--commits",
         "--data",
     ];
-    let mut words = std::env::args().skip(1);
-    while let Some(word) = words.next() {
-        let at = names
-            .iter()
-            .position(|n| *n == word)
-            .ok_or_else(|| format!("unknown argument {word}"))?;
-        found[at] = Some(
-            words
-                .next()
-                .ok_or_else(|| format!("{word} needs a value"))?,
-        );
-    }
-    let [repo, rev, out, base, upstream, per_path, commits, data] = found;
+    let [repo, rev, out, base, upstream, per_path, commits, data] = kex_git::values(names)?;
     if out.is_some() && data.is_some() {
         return Err("--out and --data cannot be combined".into());
     }
@@ -113,64 +101,6 @@ fn args() -> Result<Args, String> {
     })
 }
 
-fn other(message: impl Into<String>) -> io::Error {
-    io::Error::other(message.into())
-}
-
-fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-replace-objects").arg("--git-dir").arg(repo);
-    cmd
-}
-
-/// Runs a Git command and returns what it printed.
-fn output(mut cmd: Command) -> io::Result<String> {
-    let out = cmd.stderr(Stdio::inherit()).output()?;
-    if !out.status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    String::from_utf8(out.stdout).map_err(|_| other(format!("{cmd:?}: output is not UTF-8")))
-}
-
-/// Feeds `input` to a Git command while `read` consumes what it prints.
-fn pipe<T>(
-    mut cmd: Command,
-    input: Vec<u8>,
-    read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
-) -> io::Result<T> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let writer = thread::spawn(move || stdin.write_all(&input));
-    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
-    let result = read(&mut out);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let wrote = writer.join().map_err(|_| other("writer panicked"))?;
-    let value = result?;
-    wrote?;
-    if !status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    Ok(value)
-}
-
-fn commit_id(repo: &Path, rev: &str) -> io::Result<String> {
-    let mut cmd = git(repo);
-    cmd.args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("{rev}^{{commit}}"));
-    let id = output(cmd)
-        .map_err(|_| other(format!("{rev} is not a commit in the repository")))?
-        .trim()
-        .to_string();
-    if full_id(&id) {
-        Ok(id)
-    } else {
-        Err(other(format!("{rev}: unexpected commit ID {id}")))
-    }
-}
-
 /// Non-merge commits reachable from `rev` but not from `not`, newest first.
 fn rev_list(repo: &Path, rev: &str, not: Option<&str>) -> io::Result<Vec<String>> {
     let mut cmd = git(repo);
@@ -178,7 +108,7 @@ fn rev_list(repo: &Path, rev: &str, not: Option<&str>) -> io::Result<Vec<String>
     if let Some(not) = not {
         cmd.arg(format!("^{not}"));
     }
-    Ok(output(cmd)?.lines().map(String::from).collect())
+    Ok(text(cmd)?.lines().map(String::from).collect())
 }
 
 /// Text as Git stores it: UTF-8 when it is valid, Latin-1 otherwise.
@@ -363,43 +293,6 @@ fn inherit_links(
     Ok(added)
 }
 
-/// Compresses every text on all CPUs and checks that each one reads back.
-fn compress(texts: &[&str]) -> io::Result<Vec<Vec<u8>>> {
-    let workers = thread::available_parallelism().map_or(1, |n| n.get());
-    let chunk = texts.len().div_ceil(workers).max(1);
-    let packed: Vec<io::Result<Vec<Vec<u8>>>> = thread::scope(|scope| {
-        let handles: Vec<_> = texts
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|text| {
-                            if text.is_empty() {
-                                return Ok(Vec::new());
-                            }
-                            let packed = compress_to_vec_zlib(text.as_bytes(), 9);
-                            let back = decompress_to_vec_zlib_with_limit(&packed, text.len());
-                            if back.ok().as_deref() != Some(text.as_bytes()) {
-                                return Err(other("a shard does not decompress to its text"));
-                            }
-                            Ok(packed)
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(other("worker panicked"))))
-            .collect()
-    });
-    let mut all = Vec::with_capacity(texts.len());
-    for part in packed {
-        all.extend(part?);
-    }
-    Ok(all)
-}
-
 /// kex-build's record of the data directory; its first line is the end of
 /// the pack.
 const STATE: &str = "build/blobs";
@@ -481,7 +374,13 @@ fn publish(
         return publish_in_data(out, commit, base, per_path, built);
     }
     let texts = built.texts();
-    let packed = compress(&texts)?;
+    let packed = compress(&texts, |text| {
+        if text.is_empty() {
+            Ok(Vec::new())
+        } else {
+            zlib(text)
+        }
+    })?;
     let lens: Vec<usize> = packed.iter().map(Vec::len).collect();
     let root = built
         .root(commit, base.as_deref(), per_path, &lens)
@@ -569,7 +468,7 @@ fn run(a: &Args) -> io::Result<()> {
     let start = Instant::now();
     let mut shallow = git(&a.repo);
     shallow.args(["rev-parse", "--is-shallow-repository"]);
-    if output(shallow)?.trim() != "false" {
+    if text(shallow)?.trim() != "false" {
         // A shallow boundary looks like a commit that adds every file.
         return Err(other(format!(
             "{} is a shallow repository; the index needs complete history",

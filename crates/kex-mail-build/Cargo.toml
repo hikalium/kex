@@ -8,6 +8,7 @@ description = "Builds the kex mail index from public-inbox archives"
 [dependencies]
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
+kex-git = { path = "../kex-git" }
 kex-history = { path = "../kex-history" }
 kex-mail = { path = "../kex-mail" }
 miniz_oxide = "0.9"

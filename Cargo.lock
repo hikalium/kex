@@ -136,6 +136,14 @@ name = "kex-format"
 version = "0.1.0"
 
 [[package]]
+name = "kex-git"
+version = "0.1.0"
+dependencies = [
+ "kex-history",
+ "miniz_oxide",
+]
+
+[[package]]
 name = "kex-history"
 version = "0.1.0"
 
@@ -145,6 +153,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-git",
  "kex-history",
  "miniz_oxide",
 ]
@@ -174,6 +183,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-git",
  "kex-history",
  "kex-lines",
  "miniz_oxide",
@@ -192,6 +202,7 @@ version = "0.1.0"
 dependencies = [
  "kex-data",
  "kex-format",
+ "kex-git",
  "kex-history",
  "kex-mail",
  "miniz_oxide",

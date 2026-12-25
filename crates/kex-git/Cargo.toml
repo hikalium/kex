@@ -1,0 +1,10 @@
+[package]
+name = "kex-git"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "What the kex index builders share: running Git, reading their arguments and compressing shards"
+
+[dependencies]
+kex-history = { path = "../kex-history" }
+miniz_oxide = "0.9"

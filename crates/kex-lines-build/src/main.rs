@@ -8,6 +8,7 @@
 use kex_data::lines::{Lines, TAG};
 use kex_data::{Directory, Sink, Site, Store, Writer};
 use kex_format::site;
+use kex_git::{commit_id, compress, other, output, pipe, text, zlib};
 use kex_history::index::full_id;
 use kex_lines::blame;
 use kex_lines::index::{self, Blamed, Built, By, Root, Shard};
@@ -15,7 +16,7 @@ use miniz_oxide::deflate::compress_to_vec_zlib;
 use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -78,20 +79,7 @@ fn args() -> Result<Args, String> {
         "--data",
         "--previous",
     ];
-    let mut found: [Option<String>; 9] = Default::default();
-    let mut words = std::env::args().skip(1);
-    while let Some(word) = words.next() {
-        let at = names
-            .iter()
-            .position(|n| *n == word)
-            .ok_or_else(|| format!("unknown argument {word}"))?;
-        found[at] = Some(
-            words
-                .next()
-                .ok_or_else(|| format!("{word} needs a value"))?,
-        );
-    }
-    let [repo, rev, out, base, jobs, journal, from, data, previous] = found;
+    let [repo, rev, out, base, jobs, journal, from, data, previous] = kex_git::values(names)?;
     if previous.is_some() && (base.is_some() || from.is_some() || data.is_none()) {
         return Err("--previous needs --data and cannot be combined with --base or --from".into());
     }
@@ -127,73 +115,17 @@ fn args() -> Result<Args, String> {
     })
 }
 
-fn other(message: impl Into<String>) -> io::Error {
-    io::Error::other(message.into())
-}
-
 fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("--no-replace-objects").arg("--git-dir").arg(repo);
+    let mut cmd = kex_git::git(repo);
     // A path is a name, never a pattern.
     cmd.env("GIT_LITERAL_PATHSPECS", "1");
     cmd
-}
-
-/// Runs a Git command and returns what it printed.
-fn output(mut cmd: Command) -> io::Result<Vec<u8>> {
-    let out = cmd.stderr(Stdio::inherit()).output()?;
-    if !out.status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    Ok(out.stdout)
-}
-
-fn text(cmd: Command) -> io::Result<String> {
-    String::from_utf8(output(cmd)?).map_err(|_| other("Git printed text that is not UTF-8"))
-}
-
-fn commit_id(repo: &Path, rev: &str) -> io::Result<String> {
-    let mut cmd = git(repo);
-    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
-        .arg(format!("{rev}^{{commit}}"));
-    let id = text(cmd)
-        .map_err(|_| other(format!("{rev} does not name a commit")))?
-        .trim()
-        .to_string();
-    if !full_id(&id) {
-        return Err(other(format!("{rev} resolves to {id:?}")));
-    }
-    Ok(id)
 }
 
 /// A path the index can hold: one line of UTF-8.
 fn printable(path: &[u8]) -> Option<String> {
     let path = std::str::from_utf8(path).ok()?;
     (!path.is_empty() && !path.contains(['\n', '\r'])).then(|| path.to_string())
-}
-
-/// Feeds `input` to a Git command while `read` consumes what it prints.
-fn pipe<T>(
-    mut cmd: Command,
-    input: Vec<u8>,
-    read: impl FnOnce(&mut dyn BufRead) -> io::Result<T>,
-) -> io::Result<T> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let writer = thread::spawn(move || stdin.write_all(&input));
-    let mut out = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped"));
-    let result = read(&mut out);
-    if result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let wrote = writer.join().map_err(|_| other("writer panicked"))?;
-    let value = result?;
-    wrote?;
-    if !status.success() {
-        return Err(other(format!("{cmd:?} failed")));
-    }
-    Ok(value)
 }
 
 /// The regular files of `commit` as (path, blob ID), and how many were
@@ -561,40 +493,6 @@ fn blame_all(
     })
 }
 
-/// Compresses every text on all CPUs and checks that each one reads back.
-fn compress(texts: &[&str]) -> io::Result<Vec<Vec<u8>>> {
-    let workers = thread::available_parallelism().map_or(1, |n| n.get());
-    let chunk = texts.len().div_ceil(workers).max(1);
-    let packed: Vec<io::Result<Vec<Vec<u8>>>> = thread::scope(|scope| {
-        let handles: Vec<_> = texts
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|text| {
-                            let packed = compress_to_vec_zlib(text.as_bytes(), 9);
-                            let back = decompress_to_vec_zlib_with_limit(&packed, text.len());
-                            if back.ok().as_deref() != Some(text.as_bytes()) {
-                                return Err(other("a shard does not decompress to its text"));
-                            }
-                            Ok(packed)
-                        })
-                        .collect()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(other("worker panicked"))))
-            .collect()
-    });
-    let mut all = Vec::with_capacity(texts.len());
-    for part in packed {
-        all.extend(part?);
-    }
-    Ok(all)
-}
-
 /// kex-build's record of the data directory; its first line is the end of
 /// the pack.
 const STATE: &str = "build/blobs";
@@ -676,7 +574,7 @@ fn publish(
         return publish_in_data(out, commit, base, built);
     }
     let texts: Vec<&str> = built.shards.iter().map(|(_, text)| text.as_str()).collect();
-    let packed = compress(&texts)?;
+    let packed = compress(&texts, zlib)?;
     let lens: Vec<usize> = packed.iter().map(Vec::len).collect();
     let root = built
         .root(commit, base, &lens)
