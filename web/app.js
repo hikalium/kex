@@ -137,28 +137,36 @@ async function historyBytes(commit, slice, index = 'history') {
   if (shards.size > 24) shards.delete(shards.keys().next().value);
   return bytes;
 }
-// Resolves to whether the commit has a history index. A release without one
-// answers 404; any other failure rejects and is tried again next time.
+// Resolves to whether the commit has a history index, or the index of the
+// lines for `index` 'lines'. A release without one answers 404; any other
+// failure rejects and is tried again next time.
 const roots = new Map();
-function historyRoot(commit, index = 'history', install = 20) {
+// The Wasm actions of each index: which pieces of the data pack hold its
+// root, install a root from there, name the commit whose index continues
+// it, and install a root that is published under the series name.
+const rootActions = {history:[27, 28, 29, 20], lines:[44, 45, 46, 40]};
+function historyRoot(commit, index = 'history') {
   const key = commit + ':' + index;
   if (!roots.has(key)) {
     roots.set(key, (async () => {
-      // The release list names the history index of a published commit.
-      const pieces = index === 'history' ? run(27, commit) : '';
+      const [where, install, continues, beside] = rootActions[index];
+      // The release list names the index of a published commit.
+      const pieces = run(where, commit);
       if (pieces) {
         upload(await object(pieces));
-        if (run(28, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
-        // The index of a stable series continues in the index of the
-        // release it was branched from.
-        const base = run(29, commit);
-        if (base) await historyRoot(base).catch(console.error);
-        return true;
+        if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+      } else {
+        // A commit that was never shown has no series to look under.
+        if (!series.has(commit)) return false;
+        const response = await fetch(`${series.get(commit)}/${index}.z`);
+        if (response.status === 404) return false;
+        upload(await inflate(response));
+        if (run(beside, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
       }
-      const response = await fetch(`${series.get(commit)}/${index}.z`);
-      if (response.status === 404) return false;
-      upload(await inflate(response));
-      if (run(install, commit) !== 'ready') throw new Error(`Invalid ${index} index`);
+      // The index of a stable series continues in the index of the
+      // release it was branched from.
+      const base = run(continues, commit);
+      if (base) await historyRoot(base, index).catch(console.error);
       return true;
     })().catch(error => { roots.delete(key); throw error; }));
   }
@@ -169,11 +177,12 @@ function historyRoot(commit, index = 'history', install = 20) {
 // from the commits the Mailing list panel has fetched for the same file.
 async function showChanges(hash, version, signal) {
   try {
-    if (!await historyRoot(version, 'lines', 40) || signal.aborted) return;
-    const slice = run(41, hash);
-    if (slice) {
+    if (!await historyRoot(version, 'lines') || signal.aborted) return;
+    // One shard of each index that holds lines of the file.
+    for (let need; (need = run(41, hash));) {
       $('#changes').outerHTML = run(43, hash);
-      const bytes = await historyBytes(version, slice, 'lines');
+      const space = need.indexOf(' ');
+      const bytes = await historyBytes(need.slice(0, space), need.slice(space + 1), 'lines');
       if (signal.aborted) return;
       upload(bytes);
       if (run(42, hash) !== 'ready') throw new Error('Invalid line data');
@@ -182,6 +191,7 @@ async function showChanges(hash, version, signal) {
   } catch (error) {
     if (signal.aborted || !$('#changes')) return;
     $('#changes').outerHTML = "<details open id='changes'><summary>Last changed by</summary><p class='status' role='alert'>Could not load the commits for these lines.</p></details>";
+    console.error(error);
   }
 }
 // Fills the Mailing list panel of the selection `hash` once its commits arrive.
@@ -523,7 +533,9 @@ function extend(lines) {
   const observe = () => lines.querySelectorAll(':scope > .page').forEach(link => watch.observe(link));
   observe();
 }
-// The name under a point of the code, unless it is a link already.
+// The name under a point of the code, unless it is a link already. In a comment, a string
+// or a file that is not code, most words are prose: there, only a word written as a name
+// is one.
 function wordAt(x, y) {
   const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
   const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
@@ -539,19 +551,54 @@ function wordAt(x, y) {
   // The nearest caret position can be beside the pointer, such as past the end of a line.
   const box = range.getBoundingClientRect();
   if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
-  return {name:text.slice(start, end), range};
+  const name = text.slice(start, end);
+  const prose = $('#source').dataset.words !== 'names' || !!inside.closest('.comment,.string');
+  // Prose refers to the code only where a word is written as a name of it: `task_struct`,
+  // `schedule()`, `struct page`, or a word between backquotes.
+  const written = /[a-z]/i.test(name) && (name.includes('_') || text[end] === '('
+    || text[start - 1] === '`' && text[end] === '`'
+    || /\b(struct|union|enum|typedef)\s+$/.test(text.slice(0, start)));
+  if (prose && !written) return null;
+  // A member of a structure has no definition in the index, but the lines that use it can
+  // be listed.
+  const member = !prose && /(->|\.)$/.test(text.slice(0, start));
+  return {name, range, member};
 }
-// Underline the name under the pointer, to show that a click looks it up.
-let pointing;
+// What the indexes of the commit on screen hold for a name: `defined` when one defines it,
+// `used` when it is a member that files mention, or false. Until that is known, a promise
+// of it.
+const held = new Map();
+function known({name, member}) {
+  const key = $('#source').dataset.hash.split('/')[2] + (member ? ' .' : ' ') + name;
+  if (!held.has(key)) {
+    const answer = settle(63, name).then(async answer => answer === 'known' ? 'defined'
+      : member && await settle(64, name) === 'known' && 'used');
+    held.set(key, answer);
+    // A lookup that failed is made again the next time.
+    answer.then(how => held.set(key, how), () => held.delete(key));
+  }
+  return held.get(key);
+}
+// Underline the name under the pointer, to show that a click looks it up. A name is
+// underlined only once an index is known to hold it: a local variable is not.
+let pointing, pointer;
+function point() {
+  pointing = 0;
+  const {target, x, y} = pointer;
+  let word = target.isConnected && target.closest('#code code') && wordAt(x, y);
+  if (word) {
+    const how = known(word);
+    // Look again when the answer arrives, unless the pointer has moved on by then.
+    if (how instanceof Promise) how.then(() => pointer.x === x && pointer.y === y && point(), () => {});
+    if (how instanceof Promise || !how) word = null;
+  }
+  main.classList.toggle('pointing', !!word);
+  if (word) CSS.highlights.set('name', new Highlight(word.range));
+  else CSS.highlights.delete('name');
+}
 main.addEventListener('mousemove', e => {
-  if (!window.Highlight || pointing) return;
-  pointing = requestAnimationFrame(() => {
-    pointing = 0;
-    const word = e.target.isConnected && e.target.closest('#code code') && wordAt(e.clientX, e.clientY);
-    main.classList.toggle('pointing', !!word);
-    if (word) CSS.highlights.set('name', new Highlight(word.range));
-    else CSS.highlights.delete('name');
-  });
+  pointer = {target:e.target, x:e.clientX, y:e.clientY};
+  if (window.Highlight && !pointing) pointing = requestAnimationFrame(point);
 });
 // The definition candidates of `name` for the commit on screen, as the list Wasm draws:
 // empty when there are none, `unavailable` when the commit has no definition index.
@@ -743,25 +790,35 @@ async function lines(text) {
     console.error(error);
   }
 }
-// A name in the search box: list its definition candidates above the other matches.
-async function named(name, turn) {
+// A name in the search box: list its definition candidates above the other matches, and below
+// them the names that start with it. The names read more of the indexes, so they are asked for
+// once the definitions and the file paths are here, and only if the same text is still typed:
+// their bytes do not hold back the lists that come first.
+function named(name, turn) {
   if (!/^[A-Za-z_$][\w$]*$/.test(name)) return;
-  let html;
-  try {
-    // The definitions of the name itself, then the names that start with it.
-    html = (await Promise.all([definitions(name), settle(62, name)])).filter(list => list[0] === '<').join('');
-  } catch (error) {
-    return console.error(error);
-  }
-  if (turn !== lookups || results.hidden || !html) return;
-  const block = document.createElement('template');
-  block.innerHTML = html;
-  const links = new Set([...block.content.querySelectorAll('a')].map(a => a.hash));
-  for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
-  results.querySelector('.chosen')?.classList.remove('chosen');
-  results.prepend(...[...block.content.children].flatMap(list => [...list.childNodes]));
-  results.querySelector('a').classList.add('chosen');
-  results.scrollTop = index = 0;
+  let last;
+  const first = definitions(name);
+  const longer = Promise.allSettled([first, paths]).then(() => turn === lookups ? settle(62, name) : '');
+  [first, longer].forEach(async (list, below) => {
+    let html;
+    try {
+      html = await list;
+    } catch (error) {
+      return console.error(error);
+    }
+    if (turn !== lookups || results.hidden || html[0] !== '<') return;
+    const block = document.createElement('template');
+    block.innerHTML = html;
+    const rows = [...block.content.firstElementChild.childNodes];
+    const links = new Set(rows.map(a => a.hash));
+    for (const a of results.querySelectorAll('a')) if (links.has(a.hash)) a.remove();
+    if (below && last?.isConnected) return last.after(...rows);
+    if (!below) last = rows.at(-1);
+    results.querySelector('.chosen')?.classList.remove('chosen');
+    results.prepend(...rows);
+    results.querySelector('a').classList.add('chosen');
+    results.scrollTop = index = 0;
+  });
 }
 // A commit ID, Message-ID or lore URL in the search box: show the commits
 // and the files they changed above the ordinary matches.
@@ -869,10 +926,10 @@ document.addEventListener('click', async e => {
   if (!target) {
     const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
     const word = plain && wordAt(e.clientX, e.clientY);
-    if (word) {
-      define(word.name, e.clientX, e.clientY);
-      refer(word.name);
-    }
+    // A name is a link only when an index holds it.
+    const how = word && await Promise.resolve(known(word)).catch(() => false);
+    if (how === 'defined') define(word.name, e.clientX, e.clientY);
+    if (how) refer(word.name);
     return;
   }
   if (target.matches('a.num') && e.shiftKey) {

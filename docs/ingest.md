@@ -123,6 +123,21 @@ wrangler は `deploy/wrangler/package-lock.json` で版を固定し、`npm ci --
 deploy/check-hosts.sh https://kex.hikalium.dev/ https://kex-data.hikalium.dev/ https://hikalium.github.io/kex/
 ```
 
-このスクリプトは、データのホストが別オリジンからの取得と `Range` に応じること、チャンクを圧縮せずに送ること、画面がそのデータを読む設定で公開されていること、`kex.wasm` の種類、以前の URL からの転送を確かめます。
+このスクリプトは、データのホストが別オリジンからの取得に応じること、チャンクを圧縮せずに送ること、画面がそのデータを読む設定で公開されていること、`kex.wasm` の種類、以前の URL からの転送を確かめます。 Cloudflare Pages は `Range` を無視してチャンク全体を返します。画面はその場合チャンクから切り出すので、スクリプトはこれを `note` として表示し、失敗にはしません。
 
 GitHub Pages は、カスタムドメインを設定すると以前の `https://<所有者>.github.io/<リポジトリ>/` を新しいホストへ転送します。`#` 以降はブラウザーが引き継ぐので、以前の URL のリンクはそのまま使えます。ブックマークはブラウザーがオリジンごとに保存するので、新しいホストには引き継がれません。
+
+## 画面を Cloudflare Pages から配信する
+
+公開ジョブ（Publish kex）は、変数に応じて画面を Cloudflare Pages にも送ります。データと同じシークレットを使います。
+
+| 変数 | 内容 |
+| --- | --- |
+| `KEX_UI_PAGES_PROJECT` | 画面を送る Pages のプロジェクトの名前。空の間は送らない |
+| `KEX_PAGE_URL` | 画面の URL（`https://<ホスト>/`）。設定すると、GitHub Pages には画面の代わりにこの URL へ移動するページを公開する |
+
+送信は [`deploy/wrangler/publish-page.sh`](../deploy/wrangler/publish-page.sh) が行います。プロジェクトがなければ作り、`target/pages` 全体をデプロイし、`pages.dev` のホストが新しい `app.js` を返すまで待ちます。Pages は `404.html` のないサイトを単一ページのアプリケーションとみなし、存在しないパスに `index.html` を 200 で返します。画面は索引のないリリースを 404 で見分けるので、このスクリプトは `404.html` を足します。
+
+`KEX_PAGE_URL` を設定した後の GitHub Pages には、[`deploy/moved.sh`](../deploy/moved.sh) が作る `index.html` と `404.html` だけが載ります。どちらもスクリプトで新しい URL へ移動し、`#` 以降を引き継ぎます。GitHub Pages からカスタムドメインを外すと `https://<所有者>.github.io/<リポジトリ>/` はこのページを返すので、以前のリンクは引き続き使えます。
+
+Cloudflare の Web Analytics は、Pages のプロジェクトの Metrics で有効にします。Cloudflare が次のデプロイから HTML に計測用のスクリプトを足します。

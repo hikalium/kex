@@ -21,6 +21,7 @@ origin=$(printf '%s' "$page" | sed -E 's#^(https?://[^/]+)/.*#\1#')
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0
+# A line starts with ok, note or FAIL; only FAIL makes the script fail.
 ok() { echo "ok    $1"; }
 bad() { echo "FAIL  $1"; failed=1; }
 
@@ -51,12 +52,17 @@ if [ "$(header releases access-control-allow-origin)" = '*' ]; then
 else
   bad "the data host sends no Access-Control-Allow-Origin: * (deploy/data/_headers)"
 fi
+# Cloudflare Pages ignores Range and sends the whole chunk, which the page
+# cuts itself (web/app.js). That is slower on the first view, not an error.
 get chunk "${data}pack/0" --range 0-99 || true
-if [ "$(status chunk)" = 206 ] && [ "$(wc -c < "$tmp/chunk")" -eq 100 ] &&
+bytes=$(wc -c < "$tmp/chunk" 2>/dev/null || echo 0)
+if [ "$(status chunk)" = 206 ] && [ "$bytes" -eq 100 ] &&
   header chunk content-range | grep -q '^bytes 0-99/'; then
   ok "${data}pack/0 honors byte ranges"
+elif [ "$(status chunk)" = 200 ] && [ "$bytes" -gt 100 ]; then
+  echo "note  ${data}pack/0 ignores Range and sends the whole chunk of $bytes bytes"
 else
-  bad "${data}pack/0 answered $(status chunk) with $(wc -c < "$tmp/chunk" 2>/dev/null || echo 0) bytes for a range of 100"
+  bad "${data}pack/0 answered $(status chunk) with $bytes bytes for a range of 100"
 fi
 if header chunk access-control-expose-headers | grep -q 'content-range'; then
   ok "the page may read Content-Range"
@@ -108,6 +114,14 @@ if [ -n "$former" ]; then
   get former "$former" || true
   case "$(status former):$(header former location)" in
     30[1278]:"$page"*) ok "$former redirects to $page" ;;
+    200:*)
+      # deploy/moved.sh: a page whose script goes to the new address.
+      if grep -qF "location.replace(\"$page\" + location.hash)" "$tmp/former"; then
+        ok "$former sends its visitors to $page"
+      else
+        bad "$former is served and does not send its visitors to $page"
+      fi
+      ;;
     *) bad "$former answered $(status former) and does not redirect to $page" ;;
   esac
 fi

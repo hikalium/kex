@@ -100,6 +100,22 @@ impl Explorer {
         }
         chain
     }
+    /// Tree `at` and the trees whose line indexes continue its index, as
+    /// far as their roots are installed, newest first.
+    fn line_chain(&self, at: usize) -> Vec<usize> {
+        let mut chain = vec![at];
+        let base = |at: usize| {
+            let base = self.at(self.line_indexes[at].base()?)?;
+            self.line_indexes[base].installed().then_some(base)
+        };
+        while let Some(base) = base(chain[chain.len() - 1])
+            && chain.len() < CHAIN
+            && !chain.contains(&base)
+        {
+            chain.push(base);
+        }
+        chain
+    }
     /// What the history indexes hold for `path` in tree `at`.
     fn view(&self, at: usize, path: &str) -> mail::View<'_> {
         let views = self
@@ -117,7 +133,8 @@ impl Explorer {
         let answer = loop {
             let at = search.chain[search.stage];
             if let mail::Step::Fetch(span) = self.histories[at].step(&mut search.lookup) {
-                break self.place(at, mail::step_text(mail::Step::Fetch(span)));
+                let first = self.histories[at].first();
+                break self.place(at, first, mail::step_text(mail::Step::Fetch(span)));
             }
             // This index is done: go on in the one that continues it.
             let next = search.chain.get(search.stage + 1);
@@ -136,14 +153,14 @@ impl Explorer {
         self.lookup = Some(search);
         answer
     }
-    /// A byte range of the history index of tree `at`, as the browser is
-    /// to fetch it: unchanged for an index with a pack of its own, and
-    /// `pack <pieces>` for an index in the pack of the published data.
-    fn place(&self, at: usize, slice: String) -> String {
+    /// A byte range of a history or line index of tree `at`, as the
+    /// browser is to fetch it: unchanged for an index with a pack of its
+    /// own, and `pack <pieces>` for an index in the pack of the published
+    /// data, whose first shard is at `first`.
+    fn place(&self, at: usize, first: Option<u64>, slice: String) -> String {
         let range = slice
             .split_once('-')
             .and_then(|(start, end)| Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?)));
-        let first = self.histories[at].first();
         match (first, &self.trees[at].catalog, range) {
             (Some(first), Some(catalog), Some((start, end))) if end >= start => {
                 let at = kex_format::site::Location {
@@ -523,7 +540,7 @@ impl Explorer {
                 (!need.is_empty()).then_some((i, need))
             });
             return match (action, missing) {
-                (21, Some((i, need))) => self.place(i, need),
+                (21, Some((i, need))) => self.place(i, self.histories[i].first(), need),
                 (22, Some((i, _)))
                     if self.histories[i].feed(loc.path, std::mem::take(&mut self.buffer)) =>
                 {
@@ -540,20 +557,67 @@ impl Explorer {
             let ok = at.is_some_and(|at| self.line_indexes[at].install(self.trees[at].sha, bytes));
             return if ok { "ready".into() } else { String::new() };
         }
+        if action == 44 || action == 45 {
+            // The line index in the pack of the published data, for the
+            // version in the input: 44 says which pieces hold its root, or
+            // nothing when the release list names no index; 45 installs
+            // the root in the buffer.
+            let bytes = std::mem::take(&mut self.buffer);
+            let Some(at) = self.named(&input) else {
+                return String::new();
+            };
+            let catalog = self.trees[at].catalog.as_ref();
+            let Some((catalog, root)) = catalog.and_then(|c| Some((c, c.object("lines")?))) else {
+                return String::new();
+            };
+            if action == 44 {
+                return catalog.pieces(root);
+            }
+            let ok = bytes.len() as u64 == root.size
+                && self.line_indexes[at].install_at(self.trees[at].sha, bytes, root.offset);
+            return if ok { "ready".into() } else { String::new() };
+        }
+        if action == 46 {
+            // The commit whose line index continues the index of the
+            // version in the input, for the browser to install as well.
+            let base = self.named(&input).and_then(|at| {
+                let base = self.at(self.line_indexes[at].base()?)?;
+                (base != at).then_some(self.trees[base].sha)
+            });
+            return base.unwrap_or_default().into();
+        }
         if (41..=43).contains(&action) {
             // The panel for the commits that last changed the selection in
-            // the input: 41 says which bytes of the line pack it still
-            // needs, 42 takes them, 43 renders the panel.
+            // the input: 41 names the commit whose line index still needs
+            // bytes and, after a space, which bytes; 42 takes them; 43
+            // renders the panel.
             let Some(loc) = self.resolve(&input) else {
                 return String::new();
             };
             let at = self.at(loc.sha).unwrap();
-            return match action {
-                41 => self.line_indexes[at].need(loc.path),
-                42 if self.line_indexes[at].feed(loc.path, std::mem::take(&mut self.buffer)) => {
+            // The index of the commit comes first, then the indexes that
+            // continue it, one shard each.
+            let trees = self.line_chain(at);
+            fn chain<'a>(all: &'a [lines::Lines], trees: &[usize]) -> Vec<&'a lines::Lines> {
+                trees.iter().map(|&i| &all[i]).collect()
+            }
+            let missing = lines::need(&chain(&self.line_indexes, &trees), loc)
+                .map(|(i, range)| (trees[i], range));
+            return match (action, missing) {
+                (41, Some((i, range))) => {
+                    let first = self.line_indexes[i].first();
+                    format!("{} {}", self.trees[i].sha, self.place(i, first, range))
+                }
+                (42, Some((i, _)))
+                    if self.line_indexes[i].feed(loc.path, std::mem::take(&mut self.buffer)) =>
+                {
                     "ready".into()
                 }
-                43 => lines::section(loc, &self.line_indexes[at], &self.view(at, loc.path)),
+                (43, _) => lines::section(
+                    loc,
+                    &chain(&self.line_indexes, &trees),
+                    &self.view(at, loc.path),
+                ),
                 _ => String::new(),
             };
         }
@@ -674,6 +738,28 @@ impl Explorer {
                 None => "unavailable".into(),
             },
             56 => self.uses.section(loc),
+            // 64 answers `known` when a file of the commit mentions the name
+            // in the input, without changing what 56 shows, and nothing when
+            // none does or the commit has no index of uses.
+            64 => match tree
+                .catalog
+                .as_ref()
+                .and_then(|i| Some((i, uses_places(i)?)))
+            {
+                Some((index, places)) => {
+                    let name = input.trim();
+                    match self.uses.counts(loc.sha, places, name) {
+                        uses::Counts::Need(objects) => {
+                            objects.iter().fold("want".into(), |want, (at, token)| {
+                                format!("{want}\n{}\tuses {token}", index.pieces(*at))
+                            })
+                        }
+                        uses::Counts::Found(counts) if counts.contains_key(name) => "known".into(),
+                        _ => String::new(),
+                    }
+                }
+                None => String::new(),
+            },
             // Who maintains the shown file. 57 asks for the MAINTAINERS
             // file of the commit: `want` and what to fetch, `ready`, or
             // `unavailable` when the commit has none. 58 renders the section.
@@ -702,10 +788,16 @@ impl Explorer {
             // answers `ready` once it is there.
             // 62 lists other names that start with the input, the most used
             // first, each with the definition a reader here would be taken to.
-            50 | 61 | 62 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
+            // 63 answers `known` when the index defines the name, without
+            // changing what 51 shows, and nothing when it does not.
+            50 | 61 | 62 | 63 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
                 Some((index, places)) => {
                     let step = match action {
                         50 => self.defs.step(loc.sha, places, input.trim(), loc.path),
+                        63 => match self.defs.known(places, input.trim()) {
+                            Ok(known) => return String::from(if known { "known" } else { "" }),
+                            Err(need) => defs::Step::Need(need),
+                        },
                         61 => match self.defs.prepare(places) {
                             need if need.is_empty() => defs::Step::Ready,
                             need => defs::Step::Need(need),
@@ -753,6 +845,7 @@ impl Explorer {
                     }
                 }
                 // A published commit without the index, or the samples.
+                None if action == 63 => String::new(),
                 None if tree.catalog.is_some() => "unavailable".into(),
                 None => "sample".into(),
             },
@@ -1019,6 +1112,149 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_stable_commit_are_read_from_the_pack_and_continue_in_its_base() {
+        use kex_lines::index::{Blamed, By, build};
+        let (release, stable) = ("a".repeat(40), "b".repeat(40));
+        let id = |n: usize| format!("{n:040x}");
+        let by = |n: usize| By::Commit(id(n));
+        let root = "README\t0 5 16 8 text\nb.c\t5 5 4 2 text\n";
+        let dirs = &format!("\t100 10 {}\n", root.len());
+        // An index as it lies in the pack: the shard texts, then the root.
+        let index_of = |commit: &str, base: Option<&str>, files: Vec<Blamed>| {
+            let built = build(files, 1 << 20).unwrap();
+            let texts: Vec<&str> = built.shards.iter().map(|s| s.1.as_str()).collect();
+            let lens: Vec<usize> = texts.iter().map(|t| t.len()).collect();
+            let root = built.root(commit, base, &lens).unwrap().write().unwrap();
+            (root, texts.concat())
+        };
+        let file = |path: &str, runs: Vec<(usize, By<String>)>| Blamed {
+            path: path.into(),
+            runs,
+        };
+        // The release has two files. The stable commit changed README: it
+        // added two lines on top and one before the last line, and dropped
+        // the old line 2.
+        let old = vec![
+            file("README", vec![(3, by(1)), (3, by(2))]),
+            file("b.c", vec![(2, by(1))]),
+        ];
+        let new = vec![file(
+            "README",
+            vec![
+                (2, by(9)),
+                (1, By::Older(Some(1))),
+                (3, By::Older(Some(3))),
+                (1, by(9)),
+                (1, By::Older(Some(6))),
+            ],
+        )];
+        let (old_root, old_pack) = index_of(&release, None, old);
+        let (new_root, new_pack) = index_of(&stable, Some(&release), new);
+        let mut pack = vec![0; 1000];
+        let mut put = |shards: &str, root: &str| {
+            pack.extend(shards.bytes());
+            pack.extend(root.bytes());
+            format!("{} {} {}", pack.len() - root.len(), root.len(), root.len())
+        };
+        let (old_at, new_at) = (put(&old_pack, &old_root), put(&new_pack, &new_root));
+        let fetch = |pieces: &str| -> Vec<u8> {
+            let numbers: Vec<usize> = pieces.split(':').map(|n| n.parse().unwrap()).collect();
+            assert_eq!(numbers[0], 0, "{pieces}");
+            pack[numbers[1]..numbers[1] + numbers[2]].to_vec()
+        };
+        let mut app = Explorer::new();
+        app.buffer = format!(
+            "kex 2 1048576\nlinux-9.9.y\t{stable}\t130 10 {0}\tlines:{new_at}\nv9.9\t{release}\t130 10 {0}\tlines:{old_at}\n",
+            dirs.len()
+        )
+        .into();
+        assert_eq!(app.run(11), "ok");
+        let run = |app: &mut Explorer, action: u32, text: &str, bytes: Vec<u8>| {
+            app.input = text.into();
+            app.buffer = bytes;
+            app.run(action)
+        };
+        let open = |app: &mut Explorer, hash: &str| {
+            let sha = &hash[8..48];
+            let objects = [
+                (format!("{sha} dirs"), dirs.as_str()),
+                (format!("{sha} list "), root),
+            ];
+            let objects: Vec<_> = objects.iter().map(|o| (o.0.as_str(), o.1)).collect();
+            let answer = settle(app, 4, hash, &objects);
+            assert!(answer.starts_with("source 0:"), "{answer}");
+        };
+        // Reads the shards the panel of `hash` asks for, and says which
+        // commits they were asked of.
+        let fill = |app: &mut Explorer, hash: &str| {
+            let mut asked = Vec::new();
+            loop {
+                let need = run(app, 41, hash, Vec::new());
+                let Some((commit, pieces)) = need.split_once(" pack ") else {
+                    assert_eq!(need, "");
+                    break asked;
+                };
+                assert!(run(app, 43, hash, Vec::new()).contains("Loading commits"));
+                assert_eq!(run(app, 42, hash, fetch(pieces)), "ready");
+                asked.push(commit.to_string());
+            }
+        };
+        let hash = format!("#/linux/{stable}/README:L1-L8");
+        open(&mut app, &hash);
+        // Without a root there is no panel and nothing to fetch.
+        assert_eq!(run(&mut app, 41, &hash, Vec::new()), "");
+        assert!(run(&mut app, 43, &hash, Vec::new()).contains("hidden"));
+        // The root of the stable commit alone: the lines its base already
+        // had are named without a commit.
+        let pieces = run(&mut app, 44, &stable, Vec::new());
+        assert_eq!(run(&mut app, 45, &stable, fetch(&pieces)), "ready");
+        assert_eq!(run(&mut app, 46, &stable, Vec::new()), release);
+        assert_eq!(fill(&mut app, &hash), std::slice::from_ref(&stable));
+        let panel = run(&mut app, 43, &hash, Vec::new());
+        assert!(panel.contains("<span class='count'>1</span>"));
+        assert!(panel.contains("Older than this index"));
+        // A file the stable index leaves out has no panel without the base.
+        let unchanged = format!("#/linux/{stable}/b.c:L1-L2");
+        assert_eq!(run(&mut app, 41, &unchanged, Vec::new()), "");
+        assert!(run(&mut app, 43, &unchanged, Vec::new()).contains("hidden"));
+        // With the root of the base, its shard is read as well, and every
+        // line has its commit.
+        let pieces = run(&mut app, 44, &release, Vec::new());
+        assert_eq!(run(&mut app, 45, &release, fetch(&pieces)), "ready");
+        assert_eq!(run(&mut app, 46, &release, Vec::new()), "");
+        assert_eq!(fill(&mut app, &hash), std::slice::from_ref(&release));
+        let panel = run(&mut app, 43, &hash, Vec::new());
+        assert!(panel.contains("<span class='count'>3</span>"), "{panel}");
+        assert!(!panel.contains("Older than this index"));
+        let lines_of = |panel: &str, n: usize| {
+            let article = panel
+                .split("<article>")
+                .find(|a| a.contains(&id(n)))
+                .unwrap();
+            let lines = article.split("<span class='meta'>Lines ").nth(1).unwrap();
+            let lines = lines.split("</span>").next().unwrap();
+            let labels = lines.split("</a>").filter_map(|a| a.rsplit_once('>'));
+            labels.map(|l| l.1).collect::<Vec<_>>().join(",")
+        };
+        assert_eq!(lines_of(&panel, 9), "1–2,7");
+        assert_eq!(lines_of(&panel, 1), "3–4");
+        assert_eq!(lines_of(&panel, 2), "5–6,8");
+        // The unchanged file is the base's file.
+        assert_eq!(fill(&mut app, &unchanged), Vec::<String>::new());
+        let panel = run(&mut app, 43, &unchanged, Vec::new());
+        assert_eq!(lines_of(&panel, 1), "1–2");
+        // The release itself reads its own index alone.
+        let hash = format!("#/linux/{release}/README:L4-L5");
+        open(&mut app, &hash);
+        assert_eq!(fill(&mut app, &hash), Vec::<String>::new());
+        let panel = run(&mut app, 43, &hash, Vec::new());
+        assert!(panel.contains("<span class='count'>1</span>"));
+        assert_eq!(lines_of(&panel, 2), "4–5");
+        // A root of the wrong length is refused.
+        assert_eq!(run(&mut app, 45, &release, b"kex-lines 1\n".to_vec()), "");
+    }
+
+    #[test]
     fn the_history_of_a_stable_commit_continues_in_the_release_it_was_branched_from() {
         use mail::tests::{commit, id, index_of};
         let (release, stable) = ("a".repeat(40), "b".repeat(40));
@@ -1170,10 +1406,12 @@ mod tests {
         );
         assert!(render::search(&tree, "ARCH/makeFILE", None).contains("arch/Makefile:L4"));
         assert_eq!(tree.refs["schedule"].len(), 1);
-        assert!(
-            render::workspace(&tree, tree.open("arch/Makefile"), None)
-                .contains("<code>schedule();</code>")
-        );
+        let html = render::workspace(&tree, tree.open("arch/Makefile"), None);
+        assert!(html.contains("<code>schedule();</code>"));
+        // Only a file of code is marked as one whose every word may be a name.
+        assert!(html.contains("data-words='prose'"));
+        let tree = Tree::parse("sample", "id", "@@ a.c 1 f:1\nvoid f() {}\n");
+        assert!(render::workspace(&tree, tree.open("a.c"), None).contains("data-words='names'"));
     }
     #[test]
     fn source_and_search_are_text_not_markup() {

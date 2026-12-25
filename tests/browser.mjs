@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import test, {before, after} from 'node:test';
+import {deflateSync, inflateSync} from 'node:zlib';
 import {chromium} from 'playwright-core';
 import {server} from '../serve.mjs';
 
@@ -275,6 +276,8 @@ test('tree keeps shared folders across versions and reveals a collapsed selectio
 
 test('the selected lines name the commits that last changed them', async t => {
   const p = await launch(t, 1280);
+  const beside = [];
+  p.on('request', request => /\/v6\.12\/lines\.(z|pack)/.test(request.url()) && beside.push(request.url()));
   // schedule() opens at its first line, which one commit changed last.
   const first = '#changes article:first-of-type';
   await p.waitForSelector(`${first} a[href^="https://lore.kernel.org/all/"]`);
@@ -296,23 +299,92 @@ test('the selected lines name the commits that last changed them', async t => {
   await p.waitForSelector('#source[data-version="v6.6"]');
   await p.waitForSelector('#mails article');
   assert.equal(await p.isHidden('#changes'), true);
+  // The release list names the line index of v6.12 in the pack of the data,
+  // so the copy beside the page is not asked for.
+  assert.deepEqual(beside, []);
 });
+
+test('a stable commit reads its line index from the pack and the older lines from its base', async t => {
+  const browser = await chromium.launch({executablePath});
+  const errors = [];
+  t.after(async () => {
+    await browser.close();
+    assert.deepEqual(errors, []);
+  });
+  const p = await browser.newPage({viewport:{width:1280, height:860}});
+  p.setDefaultTimeout(5000);
+  p.on('pageerror', error => errors.push(error.message));
+  // A commit of a stable series that shares the files of v6.12. Its line
+  // index holds one file: the commit changed the first ten lines of
+  // kernel/sched/core.c, and the other lines are those of v6.12. The index
+  // lies in a chunk of its own after the pack: the shard, then the root.
+  const rev = 'adc218676eef25575469234709c2d87185ca223a';
+  const [stable, change] = ['3', '4'].map(digit => digit.repeat(40));
+  const text = `C ${change}\nF 10598 0*10,-11*10588 kernel/sched/core.c\n`;
+  const shard = deflateSync(text);
+  const root = deflateSync(`kex-lines 1\ncommit ${stable}\nbase ${rev}\nfiles 1\nlines 10598\nS ${shard.length} ${text.length} kernel/sched/core.c\n`);
+  const chunk = Buffer.concat([shard, root]);
+  const number = 5000;
+  const asked = [];
+  await p.route('**/data/releases', async route => {
+    const list = await (await route.fetch()).text();
+    const [head, row] = list.split('\n');
+    const size = Number(head.split(' ')[2]);
+    const fields = row.split('\t').filter(field => !/^(history|lines):/.test(field));
+    fields.splice(0, 2, 'linux-6.12.y', stable);
+    fields.push(`lines:${number * size + shard.length} ${root.length} ${inflateSync(root).length}`);
+    await route.fulfill({body:[head, row, fields.join('\t'), ''].join('\n')});
+  });
+  await p.route(`**/data/pack/${number}`, async route => {
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(route.request().headers().range).map(Number);
+    asked.push(`${start}-${end}`);
+    await route.fulfill({status:206, body:chunk.subarray(start, end + 1),
+      headers:{'Content-Range':`bytes ${start}-${end}/${chunk.length}`}});
+  });
+  await p.goto(origin + `/?tracking=discard#/linux/${stable}/kernel/sched/core.c:L6775`);
+  await p.waitForSelector(`[data-hash="#/linux/${stable}/kernel/sched/core.c:L6775"] .selected`);
+  // Line 6775 is older than the stable index: the index of v6.12 names its commit.
+  await p.waitForSelector('#changes article a[title="View commit de1474b46d889ee0367f6e71d9adfeb0711e4a8d"]');
+  assert.equal(await p.textContent('#changes .count'), '1');
+  assert.equal(await p.textContent('#changes article .meta a[href^="#/linux/"]'), '6775');
+  assert.equal(await p.locator('#changes .status').count(), 0);
+  // The root and the shard were each read once, by their byte ranges.
+  assert.deepEqual(asked, [`${shard.length}-${chunk.length - 1}`, `0-${shard.length - 1}`]);
+  // Lines on both sides of the change: the stable commit and the commits of v6.12.
+  await p.goto(origin + `/?tracking=discard#/linux/${stable}/kernel/sched/core.c:L9-L12`);
+  await p.waitForSelector(`#changes article a[title="View commit ${change}"]`);
+  assert.equal(await p.textContent(`#changes article:has(a[title="View commit ${change}"]) .meta a`), '9–10');
+  const labels = await p.$$eval('#changes article .meta a', all => all.map(a => a.textContent));
+  const covered = labels.flatMap(label => {
+    const [first, last = first] = label.split('–').map(Number);
+    return Array.from({length:last - first + 1}, (_, i) => first + i);
+  });
+  assert.deepEqual(covered.sort((a, b) => a - b), [9, 10, 11, 12]);
+  assert.equal(await p.locator('#changes .status').count(), 0);
+  // A file the stable index leaves out is the file of v6.12, which the sample index of v6.12 does not hold either.
+  await p.click('[title="kernel/sched/fair.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
+  await p.waitForSelector('#mails');
+  assert.equal(await p.isHidden('#changes'), true);
+});
+
+// The middle of the first occurrence of `word` as a whole name on line `n`.
+const middle = (p, n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
+  const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  for (let node; (node = texts.nextNode());) {
+    const found = new RegExp(`\\b${word}\\b`).exec(node.data);
+    if (!found) continue;
+    const range = document.createRange();
+    range.setStart(node, found.index);
+    range.setEnd(node, found.index + word.length);
+    const box = range.getBoundingClientRect();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  }
+}, word);
 
 test('a name in the code or the search box leads to its definitions from the index', async t => {
   const p = await launch(t, 1440);
-  // The middle of the first occurrence of `word` as a whole name on line `n`.
-  const at = (n, word) => p.locator(`.line:has(.num[href$=":L${n}"]) code`).evaluate((code, word) => {
-    const texts = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
-    for (let node; (node = texts.nextNode());) {
-      const found = new RegExp(`\\b${word}\\b`).exec(node.data);
-      if (!found) continue;
-      const range = document.createRange();
-      range.setStart(node, found.index);
-      range.setEnd(node, found.index + word.length);
-      const box = range.getBoundingClientRect();
-      return [box.x + box.width / 2, box.y + box.height / 2];
-    }
-  }, word);
+  const at = (n, word) => middle(p, n, word);
   // Two candidates under opposite conditions: the reader chooses.
   const [x, y] = await at(6780, 'lockdep_assert');
   await p.mouse.move(x, y);
@@ -341,7 +413,6 @@ test('a name in the code or the search box leads to its definitions from the ind
   assert.equal(await p.locator('#candidates').count(), 0);
   // A name without a definition, a keyword and a click past the end of a line.
   await p.mouse.click(...await at(6780, 'tsk'));
-  await p.waitForSelector('#toast:text("No definition of tsk")');
   const end = await p.locator('.line:has(.num[href$=":L6780"]) code').boundingBox();
   await p.mouse.click(end.x + end.width + 200, end.y + 5);
   await p.mouse.click(...await at(6783, 'if'));
@@ -425,6 +496,48 @@ test('the start of a frequent kernel name lists that name among the first', asyn
   await p.press('#query', 'Enter');
   await p.waitForSelector('[data-path="include/linux/mm_types.h"] .selected');
   assert.match(await p.textContent('.selected code'), /struct vm_area_struct \{/);
+});
+
+test('a word is offered as a link only where it names a definition of the index', async t => {
+  const p = await launch(t, 1440);
+  const sha = (await p.getAttribute('#source', 'data-hash')).split('/')[2];
+  // Whether the word under the pointer is offered, once any lookup of it has answered.
+  const offered = async (n, word) => {
+    const lookup = p.waitForResponse(() => true, {timeout:300}).catch(() => {});
+    const [x, y] = await middle(p, n, word);
+    await p.mouse.move(x + 1, y);
+    await p.mouse.move(x, y);
+    await lookup;
+    await p.waitForFunction(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+    return p.evaluate(() => document.querySelector('main').classList.contains('pointing'));
+  };
+  const open = async (path, n) => {
+    await p.evaluate(hash => { location.hash = hash; }, `#/linux/${sha}/${path}:L${n}`);
+    await p.waitForSelector(`[data-path="${path}"][data-range=L${n}] .selected code`);
+  };
+  // A comment of a C file: its words are not names, but a function in the code beside it is.
+  await open('kernel/sched/core.c', 6746);
+  assert.equal(await offered(6746, 'sleep'), false);
+  assert.equal(await offered(6749, 'blk_flush_plug'), true);
+  // A local variable has no definition in the index: it is no link either.
+  assert.equal(await offered(6749, 'tsk'), false);
+  // A member is not defined either, but the lines that use it can be listed.
+  assert.equal(await offered(6749, 'plug'), true);
+  // A document: a word, a name written as a call, a struct, and a name the index lacks.
+  await open('Documentation/scheduler/completion.rst', 27);
+  assert.equal(await offered(27, 'flag'), false);
+  assert.equal(await offered(27, 'completion'), true);
+  assert.equal(await offered(39, 'variants'), false);
+  assert.equal(await offered(11, 'pthread_barrier'), false);
+  await p.mouse.click(...await middle(p, 11, 'pthread_barrier'));
+  await p.mouse.click(...await middle(p, 39, 'variants'));
+  assert.equal(await offered(39, 'wait_for_completion'), true);
+  assert.equal(await p.textContent('#toast'), '');
+  assert.equal(await p.locator('#uses').count(), 0);
+  await p.mouse.click(...await middle(p, 39, 'wait_for_completion'));
+  await p.waitForSelector('#uses[data-name=wait_for_completion]');
+  await p.waitForSelector('[data-path="kernel/sched/completion.c"] .selected');
+  assert.match(await p.textContent('.selected code'), /wait_for_completion\(struct completion/);
 });
 
 test('a click on a name counts its references, and the list leads to each line', async t => {
@@ -648,8 +761,8 @@ test('every commit of the release list opens from the version menu and by its pe
       return {x:box.x + box.width / 2, y:box.y + box.height / 2};
     }
   });
+  // Without a definition index no name is a link: the note above says what is missing.
   await p.mouse.click(word.x, word.y);
-  await p.waitForSelector('#toast:text("Definitions are not published for this commit")');
   await p.click('#limited button');
   await p.waitForSelector(`[data-hash="#/linux/${latest}/fs/open.c:L1438"] .selected`);
   assert.equal(await p.locator('#limited').count(), 0);

@@ -26,6 +26,6 @@ for (const version of ['v6.12', 'v6.6']) {
   await copyFile(`${from}/${version}/history.z`, `${to}/${version}/history.z`);
   await split(`${from}/${version}/history.pack`, `${to}/${version}/history`);
 }
-// The line index, which only v6.12 has.
+// The line index, which only v6.12 has. The page reads the copy in the pack; this one is for a release list without it.
 await copyFile(`${from}/v6.12/lines.z`, `${to}/v6.12/lines.z`);
 await split(`${from}/v6.12/lines.pack`, `${to}/v6.12/lines`);

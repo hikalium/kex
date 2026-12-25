@@ -76,17 +76,19 @@ test('Pages works under /kex/ on a server that ignores Range and preserves deep 
   await page.goto(base);
   await page.waitForSelector('[data-range=L6775] .selected');
   // The directory table, the listings of three directories and one file, each in at most two chunks,
-  // and the chunk with the history index when its request has already left.
+  // and the chunks with the history index and the line index when their requests have already left.
   const chunks = requests.filter(([path]) => path.startsWith('data/pack/'));
-  assert.ok(chunks.length <= 6, `${chunks.length} chunks for the first view`);
+  assert.ok(chunks.length <= 7, `${chunks.length} chunks for the first view`);
   assert.equal(new Set(chunks.map(([path]) => path)).size, chunks.length, 'a chunk was fetched twice');
   await page.waitForSelector('#mails article a[href^="https://lore.kernel.org/all/"]');
-  // The history index of a published commit comes from the pack, in at most two more chunks.
-  assert.ok(!requests.some(([path]) => path.startsWith('v6.12/history')));
-  assert.ok(requests.filter(([path]) => path.startsWith('data/pack/')).length <= chunks.length + 2);
   await page.waitForSelector('#changes article a[href^="https://lore.kernel.org/all/"]');
-  assert.ok(requests.some(([path]) => path === 'v6.12/lines.z'));
-  assert.ok(requests.filter(([path]) => path.startsWith('v6.12/lines/')).length <= 2);
+  // The history index and the line index of a published commit come from the pack, each in
+  // at most two more chunks, and their copies beside the page are not asked for.
+  assert.ok(!requests.some(([path]) => path.startsWith('v6.12/history')));
+  assert.ok(!requests.some(([path]) => path.startsWith('v6.12/lines')));
+  const all = requests.filter(([path]) => path.startsWith('data/pack/'));
+  assert.ok(all.length <= 9, `${all.length} chunks with the history and the lines`);
+  assert.equal(new Set(all.map(([path]) => path)).size, all.length, 'a chunk was fetched twice');
   const url = `${base}#/linux/${rev}/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h:L222948`;
   await page.goto(url);
   await page.waitForSelector('[data-range=L222948] .selected');

@@ -4,7 +4,7 @@ kex is a browser and command line tool for reading Linux kernel sources.
 It finds definitions and references, and links each line to the commit
 that last changed it and to the mailing list thread behind that commit.
 
-Try it at <https://hikalium.github.io/kex/>.
+Try it at <https://kex.hikalium.dev/>.
 
 ![kex showing schedule() in kernel/sched/core.c of Linux v6.12](docs/screenshot.png)
 
@@ -128,7 +128,8 @@ and do not compress `data/pack/*`.
     samples/        kernel excerpts and commits used by the tests
     verification/   Lean proofs for crates/kex-core
 
-Start with `docs/design.md` and `docs/format.md`.
+Start with `docs/design.md` and `docs/format.md`. `docs/ui.md` holds the rules for
+what the page shows.
 
 ## License
 
