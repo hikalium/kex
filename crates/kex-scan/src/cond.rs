@@ -42,6 +42,8 @@ pub struct Conds {
     pub table: Vec<String>,
     ids: HashMap<String, u32>,
     current: u32,
+    /// Whether the open branches can only be compiled as assembly.
+    assembly: bool,
     pub unbalanced: Vec<Unbalanced>,
     /// Name of a leading `#ifndef` that may still turn out to be the guard.
     guard_candidate: Option<String>,
@@ -179,15 +181,7 @@ impl Conds {
     /// True when the open branches can only be compiled as assembly, so the
     /// text is not C.
     pub fn assembly(&self) -> bool {
-        const NAMES: [&str; 2] = ["defined(__ASSEMBLY__)", "defined(__ASSEMBLER__)"];
-        self.frames.iter().any(|frame| match &frame.current {
-            Some(current) => NAMES.contains(&current.as_str()),
-            None => frame.prior.iter().any(|prior| {
-                prior
-                    .strip_prefix('!')
-                    .is_some_and(|rest| NAMES.contains(&rest))
-            }),
-        })
+        self.assembly
     }
 
     /// True when the innermost open branch is `#if 0`.
@@ -197,7 +191,17 @@ impl Conds {
             .is_some_and(|frame| frame.current.as_deref() == Some("0"))
     }
 
+    /// Recomputes what depends on the open branches, after they changed.
     fn refresh(&mut self) {
+        const NAMES: [&str; 2] = ["defined(__ASSEMBLY__)", "defined(__ASSEMBLER__)"];
+        self.assembly = self.frames.iter().any(|frame| match &frame.current {
+            Some(current) => NAMES.contains(&current.as_str()),
+            None => frame.prior.iter().any(|prior| {
+                prior
+                    .strip_prefix('!')
+                    .is_some_and(|rest| NAMES.contains(&rest))
+            }),
+        });
         let mut parts = Vec::new();
         for frame in &self.frames {
             if frame.guard {
