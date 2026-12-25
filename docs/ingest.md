@@ -82,7 +82,7 @@ kex-files 1
 | --- | --- | --- |
 | シークレット | `CLOUDFLARE_API_TOKEN` | 権限が Account の Cloudflare Pages の Edit だけの API トークン。対象のアカウントは 1 つに限る |
 | シークレット | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare のアカウント ID |
-| 変数 | `KEX_PAGES_PROJECT` | 手動で作った Pages のプロジェクトの名前。空の間は送信しない |
+| 変数 | `KEX_PAGES_PROJECT` | Pages のプロジェクトの名前。空なら `kex-data` |
 | 変数 | `KEX_DATA_URL` | 公開中のデータの URL（`https://<ホスト>/`）。空の間は定期実行が止まる |
 | 変数 | `KEX_PAGE_DATA_URL` | 画面が読むデータの URL（`https://<ホスト>/`）。空の間、画面は自分の隣の `data/` を読む |
 
@@ -90,14 +90,14 @@ kex-files 1
 
 送信は [`deploy/wrangler/publish.sh`](../deploy/wrangler/publish.sh) が行います。
 
-1. Cloudflare の API でプロジェクトを読みます。プロジェクトは作りません。なければ失敗するので、先にダッシュボードで作ります（Direct Upload、production ブランチは `main`）。
+1. Cloudflare の API でプロジェクトを読み、なければ `wrangler pages project create` で作ります（production ブランチは `main`）。
 2. `kex-ingest verify --all` で、`ingest/files` の全ファイルが手元にあることを照合します。Pages のデプロイはサイト全体を置き換えるため、手元にないファイルは配信先から消えます。このため、送信する実行は最初に配信先の全ファイルを取得します。
 3. `wrangler pages deploy` でディレクトリ全体をデプロイします。wrangler は内容が同じファイルを送り直しません。サイトは一度に切り替わるので、読む側は古いサイトか新しいサイトのどちらかを見ます。消すファイルは `update` が手元から消しているので、新しいサイトには含まれません。
 4. 配信先の `ingest/files` が手元と一致するまで待ち、実際の URL を Summary に表示します。プロジェクト名が `pages.dev` で使われていると、ホスト名に文字が足されます。
 
 トークンの権限は、[Cloudflare の手順](https://developers.cloudflare.com/pages/how-to/use-direct-upload-with-continuous-integration/)が wrangler での送信に指定する Account、Cloudflare Pages、Edit の 1 つだけです。ファイルの送信にこれより弱い権限はありません。
 
-最初の送信は、Pages のプロジェクトを作り、`KEX_PAGES_PROJECT` と 2 つのシークレットを登録し、`KEX_DATA_URL` を空にしたまま、手動で `publish` を選んで実行します。終わったら Summary に出た URL を `KEX_DATA_URL` に設定します。以後は定期実行がその URL から前回の状態を復元して更新します。
+最初の送信は、2 つのシークレットを登録し、`KEX_DATA_URL` を空にしたまま、手動で `publish` を選んで実行します。終わったら Summary に出た URL を `KEX_DATA_URL` に設定します。以後は定期実行がその URL から前回の状態を復元して更新します。
 
 `KEX_DATA_URL` が空で、プロジェクトに既にデプロイがある場合、送信は失敗します。空の状態から作ったデータで公開中のサイトを置き換えないためです。置き換える場合は `replace_site` も選びます。Pages は以前のデプロイを保持するので、ダッシュボードから前のデプロイに戻せます。
 
