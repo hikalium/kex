@@ -79,7 +79,8 @@ pub enum Child {
     File(File),
 }
 
-fn number(s: &str) -> Option<u64> {
+/// A decimal number without a sign or leading zeros.
+pub(crate) fn number(s: &str) -> Option<u64> {
     s.parse().ok().filter(|n: &u64| n.to_string() == s)
 }
 

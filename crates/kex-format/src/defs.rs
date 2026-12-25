@@ -11,7 +11,7 @@
 //! whose name is not greater.
 
 use crate::index::valid_path;
-use crate::site::Location;
+use crate::site::{Location, number};
 
 /// Tag of the definition table in a row of the release list.
 pub const TAG: &str = "defs";
@@ -91,10 +91,6 @@ pub(crate) fn fnv1a(text: &str) -> u32 {
         hash = (hash ^ u32::from(b)).wrapping_mul(0x0100_0193);
     }
     hash
-}
-
-pub(crate) fn number(s: &str) -> Option<u64> {
-    s.parse().ok().filter(|n: &u64| n.to_string() == s)
 }
 
 /// Reads a definition table. `None` unless every row is well formed, the
