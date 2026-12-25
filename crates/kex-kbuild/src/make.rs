@@ -20,9 +20,10 @@ pub const UNKNOWN: char = '\u{3}';
 
 const MAX_DEPTH: usize = 40;
 const MAX_ALTERNATIVES: usize = 64;
-/// How many references one directory's Makefiles may expand. Real Kbuild
-/// files need a few thousand; a Makefile that walks the whole tree, or one
-/// this evaluator misreads into a loop, stops here instead of running on.
+/// How many lines one directory's Makefiles may have and references they
+/// may expand, together. Real Kbuild files need a few thousand; a Makefile
+/// that walks the whole tree, or one this evaluator misreads into a loop,
+/// stops here instead of running on.
 const MAX_STEPS: usize = 2_000_000;
 
 /// One word of a variable and the condition under which it is present.
@@ -138,7 +139,8 @@ impl<'a> Eval<'a> {
         let mut i = 0;
         // A line that starts with a tab is a recipe only after a rule.
         let mut in_rule = false;
-        while i < lines.len() {
+        while i < lines.len() && self.steps <= MAX_STEPS {
+            self.steps += 1;
             let start = i;
             let recipe = in_rule && lines[i].starts_with('\t');
             let mut logical = String::new();
