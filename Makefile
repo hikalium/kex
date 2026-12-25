@@ -32,7 +32,7 @@ target/site/v6.12/lines.z: | samples/lines-v6.12.txt
 build: target/site/data/releases target/site/v6.12/history.z target/site/v6.6/history.z target/site/v6.12/lines.z
 	cargo build --lib --profile wasm --target wasm32-unknown-unknown
 	mkdir -p target/site
-	cp target/wasm32-unknown-unknown/wasm/kex.wasm web/index.html web/style.css web/scene.svg web/app.js target/site/
+	cp target/wasm32-unknown-unknown/wasm/kex.wasm web/index.html web/style.css web/app.js target/site/
 
 serve: build
 	node serve.mjs

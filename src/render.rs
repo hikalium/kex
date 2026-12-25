@@ -525,7 +525,7 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
         format!(
             "<nav aria-label='Files'>
     <div class='bar'><span class='repo'>{}Linux</span><label class='version'><select id='version' aria-label='Linux version'></select>{}</label><button id='collapse' title='Collapse all folders'>{}</button></div>
-    <div class='tree'>{}</div><div class='scene' aria-hidden='true'></div></nav>\n",
+    <div class='tree'>{}</div></nav>\n",
             icon("branch"),
             icon("down"),
             icon("collapseIcon"),

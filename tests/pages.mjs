@@ -10,7 +10,7 @@ const rev = 'adc218676eef25575469234709c2d87185ca223a';
 
 test('Pages publishes only static assets, the release list and the pack chunks', async () => {
   assert.deepEqual((await readdir(root)).sort(),
-    ['app.js','data','index.html','kex.wasm','scene.svg','style.css','v6.12','v6.6']);
+    ['app.js','data','index.html','kex.wasm','style.css','v6.12','v6.6']);
   assert.deepEqual((await readdir(`${root}/data`)).sort(), ['pack','releases']);
   const list = await readFile(`${root}/data/releases`,'utf8');
   assert.equal(list, await readFile('target/site/data/releases','utf8'));

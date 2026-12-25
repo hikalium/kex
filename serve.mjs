@@ -3,7 +3,7 @@ import {open, readFile} from 'node:fs/promises';
 import {pipeline} from 'node:stream/promises';
 
 const files = new Map([['/', 'text/html'], ['/style.css', 'text/css'],
-  ['/scene.svg', 'image/svg+xml'], ['/app.js', 'text/javascript'], ['/kex.wasm', 'application/wasm'],
+  ['/app.js', 'text/javascript'], ['/kex.wasm', 'application/wasm'],
   ['/data/releases', 'text/plain'], ['/v6.12/history.z', 'application/octet-stream'],
   ['/v6.6/history.z', 'application/octet-stream'], ['/v6.12/lines.z', 'application/octet-stream']]);
 const packs = /^\/(v6\.12\/(history|lines)\.pack|v6\.6\/history\.pack|data\/pack\/(0|[1-9]\d*))$/;

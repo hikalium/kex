@@ -6,7 +6,7 @@ const chunkSize = 256 * 1024;
 
 await rm(to, {recursive:true, force:true});
 await mkdir(`${to}/data`, {recursive:true});
-for (const asset of ['app.js', 'style.css', 'scene.svg', 'kex.wasm', 'data/releases']) {
+for (const asset of ['app.js', 'style.css', 'kex.wasm', 'data/releases']) {
   await copyFile(`${from}/${asset}`, `${to}/${asset}`);
 }
 // The pack is already cut into chunk files. The builder's records under build/ are not published.

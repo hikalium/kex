@@ -58,7 +58,6 @@ summary::-webkit-details-marker {display:none}
 .tree a[aria-current=true] {background:#d8f3ed; color:#006f64; font-weight:bold}
 .ext {width:16px; text-align:center; color:#336cc7; font:bold 15px var(--mono); flex:none}
 .ext.H {color:#8a56af}
-.scene {flex:none; height:min(20vh,190px); background:url(scene.svg) bottom center/100% auto no-repeat}
 #source .bar {padding:0 18px 0 14px}
 .crumbs {font:14px var(--mono); gap:6px; margin-right:auto}
 .crumbs span:last-child {font-weight:600}
