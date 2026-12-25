@@ -1,6 +1,7 @@
 //! The text formats of the mail index: the records taken from an archive,
 //! the shards and the root. `docs/mail-index.md` describes them.
 
+use kex_history::index::{self as history, full_id};
 use kex_history::lore;
 
 /// The format number in the first line of the root.
@@ -250,8 +251,7 @@ pub fn find_days(text: &str, hash: u64, digits: u32) -> Option<Vec<i64>> {
     let mut days = Vec::new();
     for line in text.lines() {
         let (key, day) = line.split_once(' ')?;
-        let lower_hex = key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if key.len() != want.len() || !lower_hex {
+        if key.len() != want.len() || !history::hex(key) {
             return None;
         }
         let day = number(day)?;
@@ -311,13 +311,9 @@ fn list_name(name: &str) -> bool {
         && !name.starts_with(['.', '-'])
 }
 
-fn commit_id(id: &str) -> bool {
-    id.len() == 40 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 impl Source {
     pub fn valid(&self) -> bool {
-        list_name(&self.list) && commit_id(&self.head)
+        list_name(&self.list) && full_id(&self.head)
     }
 }
 
