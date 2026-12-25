@@ -238,16 +238,8 @@ const HISTORY: &str = "history";
 /// The commits in the data directory's `releases` file, and whether each
 /// has a history index. A directory without the file has published nothing.
 fn published(out: &Path) -> Result<Vec<(String, bool)>, String> {
-    let path = out.join("releases");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let site = kex_format::site::parse_releases(&text)
-        .ok_or_else(|| format!("{}: not a kex release list", path.display()))?;
-    Ok(site
-        .rows
+    let rows = release_list(out)?.map_or(Vec::new(), |list| list.rows);
+    Ok(rows
         .into_iter()
         .map(|r| {
             let indexed = r.extra.iter().any(|(tag, _)| tag == HISTORY);
