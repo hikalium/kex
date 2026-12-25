@@ -168,8 +168,14 @@ struct Parser<'p> {
     chars: Vec<char>,
     at: usize,
     extended: bool,
+    /// How many groups enclose the cursor, the whole pattern included.
+    depth: u32,
     source: &'p str,
 }
+
+/// How deeply groups may nest. Reading and matching a pattern recurse once
+/// per level, so the limit keeps both within a small stack.
+const NESTING: u32 = 100;
 
 impl Parser<'_> {
     fn fail<T>(&self, what: &str) -> Result<T, Error> {
@@ -205,10 +211,15 @@ impl Parser<'_> {
     }
 
     fn alternation(&mut self, fold: &mut bool) -> Result<Node, Error> {
+        if self.depth == NESTING {
+            return self.fail("groups nested too deeply");
+        }
+        self.depth += 1;
         let mut branches = vec![self.sequence(fold)?];
         while self.eat('|') {
             branches.push(self.sequence(fold)?);
         }
+        self.depth -= 1;
         Ok(if branches.len() == 1 {
             branches.pop().unwrap()
         } else {
@@ -648,6 +659,7 @@ impl Pattern {
             chars: source.chars().collect(),
             at: 0,
             extended,
+            depth: 0,
             source,
         };
         let mut fold = false;
@@ -817,6 +829,18 @@ mod tests {
                 matches!(Pattern::new(pattern, true), Err(Error::Unsupported(_))),
                 "{pattern}"
             );
+        }
+    }
+
+    #[test]
+    fn refuses_groups_nested_too_deeply_to_read() {
+        let nested = |depth: usize| format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
+        assert!(hit(&nested(50), "a"));
+        for pattern in [nested(200_000), "(?=".repeat(200_000)] {
+            assert!(matches!(
+                Pattern::new(&pattern, true),
+                Err(Error::Unsupported(_))
+            ));
         }
     }
 
