@@ -15,6 +15,9 @@
 //! bare `-` says that where it was is not known. Neighbouring runs that
 //! could be written as one are not allowed.
 
+use std::collections::HashSet;
+use std::fmt::Write;
+
 use kex_history::index::{Span, full_id};
 
 /// Who last changed a run of lines. `C` names the commit: a position in
@@ -104,8 +107,10 @@ fn one_line(s: &str) -> bool {
     !s.is_empty() && !s.contains(['\n', '\r'])
 }
 
-fn number(s: &str) -> Option<usize> {
-    s.parse().ok().filter(|n: &usize| n.to_string() == s)
+/// A number as the writers print it: digits only, and no zero before them.
+pub(crate) fn number(s: &str) -> Option<usize> {
+    let plain = s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'));
+    s.parse().ok().filter(|_| plain)
 }
 
 fn valid_runs(runs: &[Run], commits: usize) -> bool {
@@ -129,25 +134,12 @@ impl Shard {
     /// same value.
     pub fn write(&self) -> Option<String> {
         let mut out = String::new();
-        for (n, id) in self.commits.iter().enumerate() {
-            if !full_id(id) || self.commits[..n].contains(id) {
-                return None;
-            }
-            out.push_str(&format!("C {id}\n"));
-        }
-        self.write_files(&mut out)?;
-        Some(out)
-    }
-
-    /// As [`Shard::write`], but trusts that no commit is listed twice, which
-    /// takes long to check in a large shard.
-    pub fn write_unchecked(&self) -> Option<String> {
-        let mut out = String::new();
+        let mut seen = HashSet::with_capacity(self.commits.len());
         for id in &self.commits {
-            if !full_id(id) {
+            if !full_id(id) || !seen.insert(id.as_str()) {
                 return None;
             }
-            out.push_str(&format!("C {id}\n"));
+            let _ = writeln!(out, "C {id}");
         }
         self.write_files(&mut out)?;
         Some(out)
@@ -161,21 +153,22 @@ impl Shard {
             if !one_line(&f.path) || !valid_runs(&f.runs, self.commits.len()) {
                 return None;
             }
-            out.push_str(&format!("F {} ", f.lines()));
+            let _ = write!(out, "F {} ", f.lines());
             for (n, r) in f.runs.iter().enumerate() {
                 if n > 0 {
                     out.push(',');
                 }
                 match r.by {
-                    By::Commit(n) => out.push_str(&n.to_string()),
-                    By::Older(None) => out.push('-'),
-                    By::Older(Some(line)) => out.push_str(&format!("-{line}")),
+                    By::Commit(n) => write!(out, "{n}"),
+                    By::Older(None) => write!(out, "-"),
+                    By::Older(Some(line)) => write!(out, "-{line}"),
                 }
+                .ok()?;
                 if r.len > 1 {
-                    out.push_str(&format!("*{}", r.len));
+                    let _ = write!(out, "*{}", r.len);
                 }
             }
-            out.push_str(&format!(" {}\n", f.path));
+            let _ = writeln!(out, " {}", f.path);
         }
         Some(())
     }
@@ -183,11 +176,12 @@ impl Shard {
     /// Reads a shard. Returns `None` unless every line is well formed.
     pub fn parse(text: &str) -> Option<Shard> {
         let mut shard = Shard::default();
+        let mut seen = HashSet::new();
         for line in text.lines() {
             let (tag, rest) = line.split_once(' ')?;
             match tag {
                 "C" => {
-                    if !full_id(rest) || !shard.files.is_empty() {
+                    if !full_id(rest) || !shard.files.is_empty() || !seen.insert(rest) {
                         return None;
                     }
                     shard.commits.push(rest.into());
@@ -265,7 +259,11 @@ impl Shard {
         let mut found = Found::default();
         let mut start = 1;
         for r in &file.runs {
-            let end = start + r.len - 1;
+            if start > last {
+                break;
+            }
+            // The runs are valid: their lengths add up without overflow.
+            let end = start + (r.len - 1);
             if end >= first && start <= last {
                 let range = (start.max(first), end.min(last));
                 match r.by {
@@ -286,7 +284,7 @@ impl Shard {
                     },
                 }
             }
-            start = end + 1;
+            start = end.saturating_add(1);
         }
         Some(found)
     }
@@ -335,8 +333,11 @@ impl Root {
             && self
                 .shards
                 .iter()
-                .all(|(p, s)| one_line(p) && s.packed > 0 && s.size > 0)
-            && self.shards.windows(2).all(|w| w[0].0 < w[1].0);
+                .all(|(p, s)| one_line(p) && s.packed > 0 && s.size > 0 && s.size <= MAX_SHARD)
+            && self.shards.windows(2).all(|w| w[0].0 < w[1].0)
+            && (self.shards.iter())
+                .try_fold(0usize, |sum, (_, s)| sum.checked_add(s.packed))
+                .is_some();
         if !ok {
             return None;
         }
@@ -348,7 +349,7 @@ impl Root {
             self.lines
         );
         for (path, s) in &self.shards {
-            out.push_str(&format!("S {} {} {path}\n", s.packed, s.size));
+            let _ = writeln!(out, "S {} {} {path}", s.packed, s.size);
         }
         Some(out)
     }
@@ -427,21 +428,26 @@ impl Built {
         if packed.len() != self.shards.len() {
             return None;
         }
+        let mut offset = 0usize;
+        let mut spans = Vec::with_capacity(packed.len());
+        for ((first, text), &packed) in self.shards.iter().zip(packed) {
+            let size = text.len();
+            spans.push((
+                first.clone(),
+                Span {
+                    offset,
+                    packed,
+                    size,
+                },
+            ));
+            offset = offset.checked_add(packed)?;
+        }
         Some(Root {
             commit: commit.into(),
             base: base.map(String::from),
             files: self.files,
             lines: self.lines,
-            shards: (self.shards.iter().zip(packed))
-                .map(|((first, text), &packed)| {
-                    let span = Span {
-                        offset: 0,
-                        packed,
-                        size: text.len(),
-                    };
-                    (first.clone(), span)
-                })
-                .collect(),
+            shards: spans,
         })
     }
 }
@@ -464,15 +470,20 @@ pub fn build(mut files: Vec<Blamed>, shard_bytes: usize) -> Option<Built> {
         positions.clear();
         let done = std::mem::take(shard);
         let first = done.files.first()?.path.clone();
-        Some((first, done.write_unchecked()?))
+        Some((first, done.write()?))
     };
     for f in files {
-        if bytes >= shard_bytes {
+        if bytes >= shard_bytes && !shard.files.is_empty() {
             built.shards.push(close(&mut shard, &mut positions)?);
             bytes = 0;
         }
         let mut runs: Vec<Run> = Vec::with_capacity(f.runs.len());
+        let mut lines = 0usize;
         for (len, by) in f.runs {
+            if len == 0 {
+                return None;
+            }
+            lines = lines.checked_add(len)?;
             let by = match by {
                 By::Older(line) => By::Older(line),
                 By::Commit(id) => {
@@ -495,7 +506,7 @@ pub fn build(mut files: Vec<Blamed>, shard_bytes: usize) -> Option<Built> {
         bytes += f.path.len() + 12 + 5 * runs.len();
         let file = File { path: f.path, runs };
         built.files += 1;
-        built.lines = built.lines.checked_add(file.lines())?;
+        built.lines = built.lines.checked_add(lines)?;
         shard.files.push(file);
     }
     if !shard.files.is_empty() {
@@ -556,7 +567,6 @@ mod tests {
                 id(3)
             )
         );
-        assert_eq!(shard.write_unchecked().unwrap(), text);
         assert_eq!(Shard::parse(&text), Some(shard.clone()));
         assert_eq!(Shard::parse(""), Some(Shard::default()));
         assert_eq!(shard.file("kernel/c.c").unwrap().lines(), 40);
@@ -788,6 +798,23 @@ mod tests {
             .collect();
         assert_eq!(firsts, ["a", "b", "c"]);
         assert_eq!(built.shards[2].1, format!("C {}\nF 1 0 c\n", id(1)));
+        // One file per shard, and running offsets in the root.
+        let built = build(files.clone(), 0).unwrap();
+        assert_eq!(built.shards.len(), 3);
+        let root = built.root(&id(9), None, &[4, 5, 6]).unwrap();
+        assert_eq!(root.shard("b").unwrap().offset, 4);
+        assert_eq!(root.shard("c").unwrap().offset, 9);
+        // A run without lines is no run, whatever stands before it.
+        assert_eq!(
+            build(vec![blamed("a", &[(2, Some(1)), (0, Some(1))])], 1),
+            None
+        );
+        // A commit is listed once.
+        let twice = format!("C {}\nC {}\nF 1 0 a\n", id(1), id(1));
+        assert_eq!(Shard::parse(&twice), None);
+        assert_eq!(number("07"), None);
+        assert_eq!(number("+7"), None);
+        assert_eq!(number("0"), Some(0));
         for (_, text) in &built.shards {
             assert!(Shard::parse(text).is_some());
         }

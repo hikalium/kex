@@ -367,7 +367,9 @@ impl Index {
         let len = bytes.len() as u64;
         if let ("src", Some(i), None) = (kind, a, b) {
             // A number too large for this machine names nothing.
-            let source = usize::try_from(i).ok().and_then(|i| self.sources.get_mut(&i));
+            let source = usize::try_from(i)
+                .ok()
+                .and_then(|i| self.sources.get_mut(&i));
             let source = source.filter(|s| s.0 == len);
             return source.map(|s| s.1 = Some(bytes)).is_some();
         }

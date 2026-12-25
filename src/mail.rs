@@ -364,7 +364,9 @@ impl History {
             return false;
         };
         if let Some(id) = lookup.mail.take() {
-            let whole = root.mail_shard(&id).is_some_and(|span| text.len() == span.size);
+            let whole = root
+                .mail_shard(&id)
+                .is_some_and(|span| text.len() == span.size);
             let Some(commits) = find_mail(&text, &id).filter(|_| whole) else {
                 return false;
             };

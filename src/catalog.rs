@@ -243,7 +243,11 @@ impl Catalog {
         if l.all.capacity() == 0 {
             // A path repeats its directory, which the parts name once.
             // The sizes come from the release list, so the room is bounded.
-            let size = self.parts.iter().map(|p| p.0.size).fold(0, u64::saturating_add);
+            let size = self
+                .parts
+                .iter()
+                .map(|p| p.0.size)
+                .fold(0, u64::saturating_add);
             let room = usize::try_from(size.saturating_mul(3)).map_or(ROOM, |n| n.min(ROOM));
             l.all.reserve(room);
             l.lower.reserve(room);

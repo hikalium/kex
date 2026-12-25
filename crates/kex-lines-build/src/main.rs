@@ -172,8 +172,9 @@ fn line_counts(repo: &Path, blobs: &[&str]) -> io::Result<Vec<Option<usize>>> {
     }
     let mut cmd = git(repo);
     cmd.args(["cat-file", "--batch"]);
-    let input = blobs.join("\n").into_bytes();
-    pipe(cmd, [input, b"\n".to_vec()].concat(), |out| {
+    let mut input = blobs.join("\n").into_bytes();
+    input.push(b'\n');
+    pipe(cmd, input, |out| {
         let mut counts = Vec::with_capacity(blobs.len());
         let mut head = String::new();
         let mut bytes = Vec::new();
@@ -193,8 +194,10 @@ fn line_counts(repo: &Path, blobs: &[&str]) -> io::Result<Vec<Option<usize>>> {
     })
 }
 
-/// The paths that commits after `base` up to `commit` changed. For a merge
-/// these are the paths that differ from every parent.
+/// The paths that commits after `base` up to `commit` changed, where a
+/// merge changes the paths that differ from every parent, and the paths
+/// that are not in `commit` what they are in `base`: a merge can take a
+/// file from a parent that never had what `base` has.
 fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>> {
     let mut list = git(repo);
     list.args(["rev-list", &format!("{base}..{commit}")]);
@@ -211,7 +214,12 @@ fn changed(repo: &Path, base: &str, commit: &str) -> io::Result<HashSet<String>>
         "--no-renames",
         "-z",
     ]);
-    names(cmd, ids)
+    let mut paths = names(cmd, ids)?;
+    let mut ends = git(repo);
+    ends.args(["diff-tree", "-r", "--name-only", "--no-renames", "-z"]);
+    ends.args([base, commit]);
+    paths.extend(names(ends, Vec::new())?);
+    Ok(paths)
 }
 
 /// Feeds commit IDs to a `git diff-tree --stdin -z --name-only` command and
@@ -433,7 +441,12 @@ fn open_journal(path: &Path, head: &str) -> io::Result<(Vec<Blamed>, fs::File)> 
     // A record cut inside a character is torn like any other.
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
-        Err(e) => std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid up to here"),
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).expect("valid up to here")
+        }
+        // Bytes that are no text in the middle are not a torn end, and
+        // this may not be a journal at all: nothing of it is cut off.
+        Err(_) => return Err(other("the journal is damaged")),
     };
     let (blamed, complete) = read_journal(text, head)?;
     file.set_len(complete as u64)?;
@@ -478,8 +491,11 @@ fn blame_all(
             match result.and_then(&mut done) {
                 Ok(()) => count += 1,
                 Err(e) => {
+                    // Nothing is handed over after a failure: a record
+                    // written behind a torn one would hide the tear.
                     next.store(todo.len(), Ordering::Relaxed);
-                    first_error.get_or_insert(e);
+                    first_error = Some(e);
+                    break;
                 }
             }
             let elapsed = start.elapsed();

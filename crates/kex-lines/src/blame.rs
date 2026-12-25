@@ -7,6 +7,8 @@
 
 use std::collections::HashSet;
 
+use crate::index::number;
+
 /// Lines `start..start + len` of the result, counted from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -21,10 +23,6 @@ pub struct Entry {
     /// The path in `commit`, as Git prints it: in quotes with escapes when
     /// it has unusual characters.
     pub file: String,
-}
-
-fn number(s: &str) -> Option<usize> {
-    s.parse().ok().filter(|n: &usize| n.to_string() == s)
 }
 
 /// Parses the whole output. Returns `None` when it is not what Git prints,
@@ -86,7 +84,7 @@ pub fn runs(mut entries: Vec<Entry>) -> Option<Vec<Entry>> {
     let mut next = 1usize;
     let mut out: Vec<Entry> = Vec::new();
     for e in entries {
-        if e.start != next {
+        if e.len == 0 || e.start != next {
             return None;
         }
         next = next.checked_add(e.len)?;
