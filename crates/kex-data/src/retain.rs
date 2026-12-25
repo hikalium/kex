@@ -37,12 +37,11 @@ pub fn parse_record(bytes: &[u8]) -> Option<BTreeSet<u64>> {
     if rows.next()? != HEADER {
         return None;
     }
-    let number = |s: &str| s.parse().ok().filter(|n: &u64| n.to_string() == s);
     let mut chunks = BTreeSet::new();
     let mut next = 0;
     for row in rows {
         let (first, count) = row.split_once(' ')?;
-        let (first, count) = (number(first)?, number(count)?);
+        let (first, count) = (crate::number(first)?, crate::number(count)?);
         // A run starts after a gap, or it would be part of the run before.
         if count == 0 || first < next || (first == next && next != 0) {
             return None;

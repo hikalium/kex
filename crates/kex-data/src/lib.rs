@@ -127,6 +127,11 @@ impl Sink for Directory {
     }
 }
 
+/// A decimal number without a sign or leading zeros.
+fn number(s: &str) -> Option<u64> {
+    s.parse().ok().filter(|n: &u64| n.to_string() == s)
+}
+
 fn inflate(bytes: &[u8], size: u64, what: &str) -> Result<Vec<u8>> {
     let limit = usize::try_from(size).map_err(|_| Error::Data(format!("{what}: {size} bytes")))?;
     let out = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(bytes, limit)

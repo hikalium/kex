@@ -329,11 +329,7 @@ fn parse_part(text: &str) -> Option<Vec<Doc>> {
     let row = |row: &str| {
         let (path, rest) = row.split_once('\t')?;
         let mut fields = rest.split(' ');
-        let mut number = || {
-            let digits = fields.next()?;
-            let n: u64 = digits.parse().ok()?;
-            (n.to_string() == digits).then_some(n)
-        };
+        let mut number = || crate::number(fields.next()?);
         let at = Location {
             offset: number()?,
             packed: number()?,
