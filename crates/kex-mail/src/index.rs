@@ -66,7 +66,7 @@ impl Record {
         let time = number(parts.next()?)?;
         let id = parts.next().filter(|id| lore::valid(id))?;
         let parent = parts.next()?;
-        let from = parts.next()?;
+        let from = parts.next().filter(|f| field(f))?;
         let subject = parts.next().filter(|s| field(s))?;
         (parent.is_empty() || lore::valid(parent)).then(|| Record {
             time,
@@ -570,6 +570,7 @@ mod tests {
             "1\ta@x\tp\t\t",
             "01\ta@x\t\t\t",
             "1\ta@x\t\t\t\u{1}",
+            "1\ta@x\t\t\u{1}\t",
         ] {
             assert_eq!(Record::parse(bad), None, "{bad:?}");
         }
