@@ -8,7 +8,7 @@
 
 use crate::render::{escape, icon};
 use crate::source::Location;
-use kex_format::defs::{bucket_of, parse_table};
+use kex_format::defs::parse_table;
 use kex_format::site::Location as At;
 use kex_uses::{Delta, FileUse, chunk_len, find, lines, path_chunk, valid_name};
 use std::collections::BTreeMap;
@@ -63,7 +63,8 @@ pub enum Step {
 /// One table of shards with its path list, as far as it has been fetched.
 #[derive(Default)]
 struct Layer {
-    table: Option<String>,
+    /// The first name of each shard and where the shard is, read once.
+    table: Option<Vec<(String, At)>>,
     /// Number of files and where each chunk of their paths is.
     paths: Option<(u32, Vec<At>)>,
     chunks: BTreeMap<u32, Vec<String>>,
@@ -232,10 +233,12 @@ impl Index {
                 let Some(table) = &layer.table else {
                     continue;
                 };
-                let Some(at) = parse_table(table).and_then(|t| bucket_of(&t, name)) else {
+                // The last shard whose first name is not greater.
+                let after = table.partition_point(|row| row.0.as_str() <= name);
+                let Some(row) = after.checked_sub(1).map(|i| &table[i]) else {
                     return Step::Invalid;
                 };
-                wanted.push((n, at));
+                wanted.push((n, row.1));
             }
             let missing = wanted.iter().filter(|(_, at)| self.shard(*at).is_none());
             let objects: Vec<(At, String)> = missing
@@ -368,9 +371,14 @@ impl Index {
         let of = |n: u64| Self::objects(places).get(n as usize).copied().flatten();
         match (kind, a, b) {
             ("table", Some(n), None) => {
-                let fits = of(n).is_some_and(|at| at.0.size == len) && parse_table(&text).is_some();
-                fits.then(|| self.layers[n as usize].table = Some(text))
-                    .is_some()
+                let rows = of(n)
+                    .filter(|at| at.0.size == len)
+                    .and_then(|_| parse_table(&text));
+                let own = |(name, at): (&str, At)| (name.to_string(), at);
+                rows.map(|rows| {
+                    self.layers[n as usize].table = Some(rows.into_iter().map(own).collect())
+                })
+                .is_some()
             }
             ("paths", Some(n), None) => {
                 let parsed = of(n)
