@@ -70,7 +70,12 @@ impl<'s> Mail<'s> {
     /// Opens the index stored beside the pack. A store without one fails
     /// with [`Error::Data`].
     pub fn open(store: &'s dyn Store) -> Result<Self> {
-        let text = unzip(&store.get("mail.z")?, MAX_SHARD, "mail index")?;
+        Self::beside(store, &store.get("mail.z")?)
+    }
+
+    /// [`Mail::open`] with the bytes of the root already read.
+    fn beside(store: &'s dyn Store, packed: &[u8]) -> Result<Self> {
+        let text = unzip(packed, MAX_SHARD, "mail index")?;
         let root = parse_root(text.into_bytes())?;
         Ok(Self {
             source: Source::Files(store),
@@ -101,8 +106,10 @@ impl<'s> Mail<'s> {
             (site.releases().iter()).find_map(|row| row.extra.iter().find(|(tag, _)| tag == TAG));
         match tagged {
             Some((_, at)) => Self::in_pack(site, *at),
-            None if store.get("mail.z").is_err() => Err(Error::NotFound("mail index".into())),
-            None => Self::open(store),
+            None => match store.get("mail.z") {
+                Ok(packed) => Self::beside(store, &packed),
+                Err(_) => Err(Error::NotFound("mail index".into())),
+            },
         }
     }
 

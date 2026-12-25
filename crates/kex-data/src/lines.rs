@@ -19,6 +19,8 @@ use crate::{Error, Memory, Result, Sink, Site, Store, Writer};
 use kex_format::site::{self, Location};
 use kex_history::index::Span;
 use kex_lines::index::{self, Blamed, MAX_SHARD, Root, Shard};
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Tag of the line index root in the release list.
 pub const TAG: &str = "lines";
@@ -46,6 +48,8 @@ pub struct Lines<'s> {
     pub root: Root,
     /// The index of the release that [`Root::base`] names.
     base: Option<Box<Lines<'s>>>,
+    /// The shard read last: the runs of one file ask for the same one.
+    last: RefCell<Option<(usize, Rc<Shard>)>>,
 }
 
 /// The lines of a range that one commit changed last.
@@ -79,13 +83,18 @@ impl<'s> Lines<'s> {
     /// Opens the index stored beside the pack for the release called
     /// `name`.
     pub fn open(store: &'s dyn Store, name: &str) -> Result<Self> {
-        let packed = store.get(&format!("{name}/lines.z"))?;
+        Self::beside(store, name, store.get(&format!("{name}/lines.z"))?)
+    }
+
+    /// [`Lines::open`] with the bytes of the root already read.
+    fn beside(store: &'s dyn Store, name: &str, packed: Vec<u8>) -> Result<Self> {
         let root = parse_root(unzip(&packed, MAX_ROOT, "line index")?, name)?;
         Ok(Self {
             source: Source::Files(store),
             name: name.into(),
             root,
             base: None,
+            last: RefCell::new(None),
         })
     }
 
@@ -106,6 +115,7 @@ impl<'s> Lines<'s> {
             name: name.into(),
             root,
             base: None,
+            last: RefCell::new(None),
         })
     }
 
@@ -113,10 +123,27 @@ impl<'s> Lines<'s> {
     /// pack when the release list names one, otherwise from beside the
     /// pack.
     pub fn alone(site: &'s Site<'s>, store: &'s dyn Store, row: &site::Release) -> Result<Self> {
+        match Self::found(site, store, row)? {
+            Some(lines) => Ok(lines),
+            // The error of the store says which file is missing.
+            None => Self::open(store, &row.name),
+        }
+    }
+
+    /// [`Lines::alone`], or `None` when the commit has no index. The root
+    /// beside the pack is read once to find that out.
+    fn found(
+        site: &'s Site<'s>,
+        store: &'s dyn Store,
+        row: &site::Release,
+    ) -> Result<Option<Self>> {
         let tagged = row.extra.iter().find(|(tag, _)| tag == TAG);
         let lines = match tagged {
             Some((_, at)) => Self::in_pack(site, &row.name, *at)?,
-            None => Self::open(store, &row.name)?,
+            None => match store.get(&format!("{}/lines.z", row.name)) {
+                Ok(packed) => Self::beside(store, &row.name, packed)?,
+                Err(_) => return Ok(None),
+            },
         };
         if lines.root.commit != row.commit {
             return Err(Error::Data(format!(
@@ -124,7 +151,7 @@ impl<'s> Lines<'s> {
                 row.name, lines.root.commit
             )));
         }
-        Ok(lines)
+        Ok(Some(lines))
     }
 
     /// The index of one published commit, followed by the index of its base
@@ -141,11 +168,10 @@ impl<'s> Lines<'s> {
             let Some(row) = site.releases().iter().find(|r| r.commit == base) else {
                 break;
             };
-            let tagged = row.extra.iter().any(|(tag, _)| tag == TAG);
-            if !tagged && store.get(&format!("{}/lines.z", row.name)).is_err() {
+            let Some(lines) = Self::found(site, store, row)? else {
                 break;
-            }
-            chain.push(Self::alone(site, store, row)?);
+            };
+            chain.push(lines);
         }
         let mut lines = chain.pop().expect("at least one");
         while let Some(mut upper) = chain.pop() {
@@ -172,7 +198,12 @@ impl<'s> Lines<'s> {
         }
     }
 
-    fn shard(&self, span: Span) -> Result<Shard> {
+    fn shard(&self, span: Span) -> Result<Rc<Shard>> {
+        if let Some((offset, shard)) = &*self.last.borrow()
+            && *offset == span.offset
+        {
+            return Ok(shard.clone());
+        }
         let what = self.what(span);
         let bytes = match self.source {
             Source::Files(store) => {
@@ -197,10 +228,13 @@ impl<'s> Lines<'s> {
                 site.read(at, &what)?
             }
         };
-        std::str::from_utf8(&bytes)
+        let shard = std::str::from_utf8(&bytes)
             .ok()
             .and_then(Shard::parse)
-            .ok_or_else(|| Error::Data(format!("{what}: malformed")))
+            .ok_or_else(|| Error::Data(format!("{what}: malformed")))?;
+        let shard = Rc::new(shard);
+        *self.last.borrow_mut() = Some((span.offset, shard.clone()));
+        Ok(shard)
     }
 
     /// Every file of this index alone, without its base, in the order of
@@ -250,11 +284,15 @@ impl<'s> Lines<'s> {
         }
         for older in &found.older {
             let unknown = (moved(older.first), moved(older.last));
-            let (Some(base), Some(line)) = (&self.base, older.base_line) else {
+            // A shard may name any base line, also one with no such range.
+            let range = older
+                .base_line
+                .and_then(|line| Some((line, line.checked_add(older.last - older.first)?)));
+            let (Some(base), Some(range)) = (&self.base, range) else {
                 add(changes, None, unknown);
                 continue;
             };
-            let range = (line, line + (older.last - older.first));
+            let line = range.0;
             // Wraps like `moved`: a shard may name any base line.
             let shift = shift
                 .wrapping_add_unsigned(older.first)
@@ -281,7 +319,7 @@ impl<'s> Lines<'s> {
             let mut joined: Vec<(usize, usize)> = Vec::new();
             for &(a, b) in &change.ranges {
                 match joined.last_mut() {
-                    Some(last) if last.1 + 1 == a => last.1 = b,
+                    Some(last) if last.1.checked_add(1) == Some(a) => last.1 = b,
                     _ => joined.push((a, b)),
                 }
             }

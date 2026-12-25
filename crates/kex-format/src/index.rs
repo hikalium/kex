@@ -85,6 +85,9 @@ fn entry<'a>(row: &'a str, expected: usize) -> Option<Entry<'a>> {
     let size: usize = fields.next()?.parse().ok()?;
     let lines: usize = fields.next()?.parse().ok()?;
     let kind = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
     let end = checked::entry_end(
         expected as u64,
         offset as u64,

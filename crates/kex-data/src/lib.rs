@@ -219,7 +219,11 @@ impl<'s> Site<'s> {
         let mut taken = 0;
         for (objects, start, until) in runs {
             let span: Result<Vec<Vec<u8>>> = pieces.by_ref().take(until - taken).collect();
-            let span = span.map(|pieces| pieces.concat());
+            // Most runs lie in one chunk, whose bytes are used as they are.
+            let span = span.map(|mut pieces| match pieces.len() {
+                1 => pieces.swap_remove(0),
+                _ => pieces.concat(),
+            });
             taken = until;
             for &i in objects {
                 let from = (at[i].offset - start) as usize;
@@ -707,9 +711,12 @@ impl<S: Sink> Writer<S> {
     }
 
     /// Stores the first `len` bytes of the tail as the chunk they belong to.
-    fn put_chunk(&mut self, len: usize) -> Result<()> {
-        let number = (self.end - self.tail.len() as u64) / self.list.chunk;
-        self.sink.put(&site::chunk_key(number), &self.tail[..len])?;
+    /// Stores `len` bytes of the tail from `start`, which is where a chunk
+    /// starts.
+    fn put_chunk(&mut self, start: usize, len: usize) -> Result<()> {
+        let number = (self.end - (self.tail.len() - start) as u64) / self.list.chunk;
+        self.sink
+            .put(&site::chunk_key(number), &self.tail[start..start + len])?;
         if self.tail_index {
             self.index_chunks.push(number);
         }
@@ -766,11 +773,13 @@ impl<S: Sink> Writer<S> {
             .ok_or_else(|| Error::Data(format!("cannot store an object of {size} bytes")))?;
         self.tail.extend(packed);
         self.end = end;
+        // The full chunks leave the tail in one move, however many they are.
         let chunk = self.list.chunk as usize;
-        while self.tail.len() >= chunk {
-            self.put_chunk(chunk)?;
-            self.tail.drain(..chunk);
+        let full = self.tail.len() - self.tail.len() % chunk;
+        for start in (0..full).step_by(chunk) {
+            self.put_chunk(start, chunk)?;
         }
+        self.tail.drain(..full);
         Ok(at)
     }
 
@@ -1052,7 +1061,7 @@ impl<S: Sink> Writer<S> {
     /// chunk, so that everything appended so far is stored.
     pub fn flush(&mut self) -> Result<()> {
         if !self.tail.is_empty() {
-            self.put_chunk(self.tail.len())?;
+            self.put_chunk(0, self.tail.len())?;
             self.tail.clear();
             self.end = checked::sealed_end(self.end, self.list.chunk)
                 .ok_or_else(|| Error::Data("the pack is full".into()))?;

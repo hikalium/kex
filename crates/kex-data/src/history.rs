@@ -72,7 +72,11 @@ impl<'s> History<'s> {
     /// Opens the index stored beside the pack for the release called
     /// `name`.
     pub fn open(store: &'s dyn Store, name: &str) -> Result<Self> {
-        let packed = store.get(&format!("{name}/history.z"))?;
+        Self::beside(store, name, store.get(&format!("{name}/history.z"))?)
+    }
+
+    /// [`History::open`] with the bytes of the root already read.
+    fn beside(store: &'s dyn Store, name: &str, packed: Vec<u8>) -> Result<Self> {
         let root = parse_root(unzip(&packed, MAX_ROOT, "history index")?, name)?;
         Ok(Self {
             source: Source::Files(store),
@@ -113,10 +117,10 @@ impl<'s> History<'s> {
         let history = match tagged {
             Some((_, at)) => Self::in_pack(site, &row.name, *at)?,
             None => {
-                if store.get(&format!("{}/history.z", row.name)).is_err() {
+                let Ok(packed) = store.get(&format!("{}/history.z", row.name)) else {
                     return Err(missing());
-                }
-                let beside = Self::open(store, &row.name)?;
+                };
+                let beside = Self::beside(store, &row.name, packed)?;
                 // The files beside the pack belong to the latest commit of
                 // the name.
                 if beside.root.commit != row.commit {
@@ -242,7 +246,7 @@ impl<'s> History<'s> {
                     total: 0,
                     commits: Vec::new(),
                 });
-                all.total += log.total;
+                all.total = all.total.saturating_add(log.total);
                 all.commits.extend(log.commits);
             }
         }

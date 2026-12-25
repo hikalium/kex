@@ -25,6 +25,9 @@ const HEADER: &str = "kex-index 1";
 /// How many index tables one commit may chain through its bases.
 const MAX_CHAIN: usize = 8;
 
+/// More index chunks than any site has: a record that names more is damaged.
+const MAX_CHUNKS: u64 = 1 << 24;
+
 /// Reads [`RECORD`]: the numbers of the index chunks. `None` unless the
 /// rows are well formed, ascending and apart.
 ///
@@ -47,6 +50,10 @@ pub fn parse_record(bytes: &[u8]) -> Option<BTreeSet<u64>> {
             return None;
         }
         next = first.checked_add(count)?;
+        // A damaged count must not fill the memory.
+        if chunks.len() as u64 + count > MAX_CHUNKS {
+            return None;
+        }
         chunks.extend(first..next);
     }
     Some(chunks)
