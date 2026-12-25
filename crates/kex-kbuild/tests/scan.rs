@@ -469,3 +469,20 @@ fn modifiers_before_an_assignment_may_repeat() {
     assert_eq!(conds(&index, "d/a.c"), ["x86_64: 1"]);
     assert_eq!(conds(&index, "d/b_64.c"), ["x86_64: 1"]);
 }
+
+/// Makefiles that include each other over and over stop like any other
+/// runaway Makefile.
+#[test]
+fn runaway_includes_stop_and_are_reported() {
+    let tree = tree(&[
+        ("Kbuild", "obj-y += loop/ fine/\n"),
+        ("loop/Makefile", &"include loop/Makefile\n".repeat(30)),
+        ("fine/Makefile", "obj-y += ok.o\n"),
+        ("fine/ok.c", ""),
+    ]);
+    let started = std::time::Instant::now();
+    let index = scan(&tree, &[Arch::X86_64]);
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(index.incomplete(), ["loop"]);
+    assert_eq!(conds(&index, "fine/ok.c"), ["x86_64: 1"]);
+}
