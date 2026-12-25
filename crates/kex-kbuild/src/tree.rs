@@ -229,15 +229,33 @@ impl Tree {
     }
 }
 
+/// Matches one path component, so neither side holds a `/`.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len())
-            .take_while(|&i| i == 0 || text[i - 1] != b'/')
-            .any(|i| glob_match(rest, &text[i..])),
-        Some((b'?', rest)) => !text.is_empty() && text[0] != b'/' && glob_match(rest, &text[1..]),
-        Some((c, rest)) => text.first() == Some(c) && glob_match(rest, &text[1..]),
+    let (mut p, mut t) = (0, 0);
+    // Where to resume when the text after the last `*` stops matching: the
+    // pattern after that `*`, and the text it has not yet taken.
+    let mut star = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                p += 1;
+                star = Some((p, t));
+            }
+            Some(&c) if c == b'?' || c == text[t] => {
+                p += 1;
+                t += 1;
+            }
+            _ => {
+                let Some((after, taken)) = star else {
+                    return false;
+                };
+                p = after;
+                t = taken + 1;
+                star = Some((after, t));
+            }
+        }
     }
+    pattern[p..].iter().all(|&c| c == b'*')
 }
 
 /// Resolves `.` and `..` and removes repeated slashes.
@@ -270,6 +288,18 @@ mod tests {
         assert_eq!(tree.glob("a/?"), ["a/b"]);
         assert!(tree.glob("a/missing").is_empty());
         assert!(tree.is_dir("a/b") && tree.is_dir(""));
+    }
+
+    #[test]
+    fn globs_in_time_linear_in_the_pattern() {
+        let name = "a".repeat(200);
+        let tree = Tree::new([name.clone(), "b.c".to_string()], |_| None);
+        assert!(tree.glob(&format!("{}b", "*a".repeat(40))).is_empty());
+        assert_eq!(tree.glob(&"*".repeat(1_000_000)), [name.as_str(), "b.c"]);
+        assert_eq!(tree.glob("*a*?"), [name.as_str()]);
+        assert_eq!(tree.glob("?.?"), ["b.c"]);
+        assert_eq!(tree.glob("*.c*"), ["b.c"]);
+        assert!(tree.glob("b.c?").is_empty());
     }
 
     #[test]
