@@ -17,7 +17,11 @@ test('one round of the measurement harness completes every operation', {timeout:
   const {first, move} = report.scenarios;
   assert.ok(first.transfer.largest.files['kex.wasm'] > 0);
   assert.equal(move.transfer.max, 0);
-  // A full run is 20 rounds, so one round never passes; timings are not asserted here.
+  // A full run is 20 rounds, so one round never passes. Five samples on a shared machine say
+  // little about a 95th percentile, so the times are judged by `make perf` alone. What does
+  // not depend on the machine is judged here: the bytes of the first load, a move without
+  // a request, and no failure.
   assert.ok(report.failed.includes('runs'));
+  assert.deepEqual(report.failed.filter(name => name !== 'runs' && !name.endsWith('.p95')), []);
   assert.match(summary(report), /初回の転送量/);
 });

@@ -198,6 +198,30 @@ impl Found {
     }
 }
 
+/// Where the first line of `text` starts whose first column is not `below`.
+/// The lines are sorted by that column, which a tab ends.
+fn partition(text: &str, below: impl Fn(&str) -> bool) -> usize {
+    // Both ends are starts of lines.
+    let (mut low, mut high) = (0, text.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        let start = text[low..middle].rfind('\n').map_or(low, |i| low + i + 1);
+        let end = text[start..]
+            .find('\n')
+            .map_or(text.len(), |i| start + i + 1);
+        let column = text[start..end]
+            .split(['\t', '\n'])
+            .next()
+            .unwrap_or_default();
+        if below(column) {
+            low = end;
+        } else {
+            high = start;
+        }
+    }
+    low
+}
+
 impl Index {
     fn text(&self, at: Object) -> Option<&str> {
         let object = self.objects.iter().find(|o| o.0 == at.offset)?;
@@ -207,17 +231,29 @@ impl Index {
     // The rows of `name` in the index whose table is at `table`, or the object to fetch first.
     fn rows(&self, table: Object, name: &str) -> Result<Vec<Candidate>, (Role, Object)> {
         let text = self.text(table).ok_or((Role::Table, table))?;
-        // `take` checked every object when it arrived.
-        let rows = defs::parse_table(text).unwrap_or_default();
-        let Some(at) = defs::bucket_of(&rows, name) else {
+        // `take` checked every object when it arrived, so a lookup reads
+        // only the rows of the name: the table and a bucket are large.
+        let after = partition(text, |first| first <= name);
+        let row = text[..after].lines().next_back().unwrap_or_default();
+        let mut fields = row.split(['\t', ' ']).skip(1).map(|n| n.parse().ok());
+        let (Some(offset), Some(packed), Some(size)) = (
+            fields.next().flatten(),
+            fields.next().flatten(),
+            fields.next().flatten(),
+        ) else {
             return Ok(Vec::new());
         };
+        let at = Object {
+            offset,
+            packed,
+            size,
+        };
         let bucket = self.text(at).ok_or((Role::Bucket, at))?;
-        let defs = defs::parse_bucket(bucket).unwrap_or_default();
-        let first = defs.partition_point(|d| d.name < name);
-        Ok(defs[first..]
+        let from = partition(bucket, |row| row < name);
+        let to = from + partition(&bucket[from..], |row| row <= name);
+        let defs = defs::parse_bucket(&bucket[from..to]).unwrap_or_default();
+        Ok(defs
             .iter()
-            .take_while(|d| d.name == name)
             .map(|d| Candidate {
                 kind: d.kind,
                 path: d.path.into(),
@@ -225,6 +261,17 @@ impl Index {
                 condition: d.condition.into(),
             })
             .collect())
+    }
+
+    /// The objects that every lookup reads, whatever the name: the tables
+    /// and the list of void paths. Empty once they are all here.
+    pub fn prepare(&self, places: Places) -> Vec<(Role, Object)> {
+        let tables = [Some(places.base), places.delta].into_iter().flatten();
+        tables
+            .map(|at| (Role::Table, at))
+            .chain(places.gone.map(|at| (Role::Gone, at)))
+            .filter(|need| self.text(need.1).is_none())
+            .collect()
     }
 
     /// Moves the lookup of `name` in `commit` forward for a reader standing
@@ -309,6 +356,20 @@ mod tests {
     }
     fn paths(rows: &[Candidate]) -> Vec<&str> {
         rows.iter().map(|c| c.path.as_str()).collect()
+    }
+
+    #[test]
+    fn a_lookup_finds_its_rows_in_sorted_text_without_reading_the_rest() {
+        let text = "\t1\nb\t2\nb\t3\nd\t4\n";
+        assert_eq!(partition(text, |first| first < "b"), 3);
+        assert_eq!(partition(text, |first| first <= "b"), 11);
+        assert_eq!(partition(text, |first| first <= "c"), 11);
+        assert_eq!(partition(text, |first| first <= "z"), text.len());
+        assert_eq!(partition(text, |_| false), 0);
+        assert_eq!(partition("", |_| true), 0);
+        // The last line may lack its line feed.
+        assert_eq!(partition("a\nb", |first| first <= "a"), 2);
+        assert_eq!(partition("a\nb", |first| first <= "b"), 3);
     }
 
     #[test]

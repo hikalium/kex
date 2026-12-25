@@ -684,14 +684,24 @@ impl Explorer {
             // The definitions of the name in the input: `want` and the index
             // objects to fetch, the candidates to choose from, nothing when
             // there are none, or `unavailable` without an index.
-            50 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
+            // 61 asks for what every lookup reads, ahead of the first one, and
+            // answers `ready` once it is there.
+            50 | 61 => match tree.catalog.as_ref().and_then(|i| Some((i, places(i)?))) {
                 Some((index, places)) => {
-                    match self.defs.step(loc.sha, places, input.trim(), loc.path) {
+                    let step = match action {
+                        50 => self.defs.step(loc.sha, places, input.trim(), loc.path),
+                        _ => match self.defs.prepare(places) {
+                            need if need.is_empty() => defs::Step::Ready,
+                            need => defs::Step::Need(need),
+                        },
+                    };
+                    match step {
                         defs::Step::Need(objects) => {
                             objects.iter().fold("want".into(), |want, o| {
                                 format!("{want}\n{}\t{}", index.pieces(o.1), defs::token(o.0, o.1))
                             })
                         }
+                        defs::Step::Ready if action == 61 => "ready".into(),
                         defs::Step::Ready => self.defs.found.as_ref().unwrap().choices(),
                     }
                 }

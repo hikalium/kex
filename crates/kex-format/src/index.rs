@@ -44,10 +44,35 @@ impl Index<'_> {
 /// True when every byte of the path is one the permalink grammar can carry
 /// and no component is empty, `.` or `..`.
 pub fn valid_path(path: &str) -> bool {
-    path.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"/._-,+ ".contains(&b))
-        && !path.split('/').any(|c| matches!(c, "" | "." | ".."))
+    // One pass: the browser checks every path of a commit before a search.
+    let (mut len, mut dots) = (0, true);
+    let whole = |len, dots| len > 0 && !(dots && len <= 2);
+    for b in path.bytes() {
+        if b == b'/' {
+            if !whole(len, dots) {
+                return false;
+            }
+            (len, dots) = (0, true);
+        } else if PATH_BYTE[b as usize] {
+            len += 1;
+            dots &= b == b'.';
+        } else {
+            return false;
+        }
+    }
+    whole(len, dots)
 }
+/// The bytes of a path component.
+const PATH_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = (b as u8).is_ascii_alphanumeric()
+            || matches!(b as u8, b'.' | b'_' | b'-' | b',' | b'+' | b' ');
+        b += 1;
+    }
+    table
+};
 
 fn entry<'a>(row: &'a str, expected: usize) -> Option<Entry<'a>> {
     let (path, record) = row.split_once('\t')?;

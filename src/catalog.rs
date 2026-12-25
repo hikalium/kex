@@ -45,6 +45,7 @@ pub struct Catalog {
     dirs: BTreeMap<Text, Dir>,
     /// The parts of the path search index, in order.
     parts: Vec<(At, Option<Text>)>,
+    loading: Loading,
     /// Every path, once all parts are delivered.
     paths: Option<Paths>,
     /// The further objects of the commit by their tag in the release list.
@@ -59,6 +60,17 @@ struct Paths {
     lower: Text,
     /// Where each line starts, and the length of the text last.
     starts: Vec<usize>,
+}
+
+/// The path index while its parts arrive: the parts read so far, in order.
+#[derive(Default)]
+struct Loading {
+    all: String,
+    lower: String,
+    starts: Vec<usize>,
+    /// How many parts are read, and the last directory of the latest.
+    parts: usize,
+    after: Option<Text>,
 }
 
 fn leak(bytes: Vec<u8>, size: u64) -> Option<Text> {
@@ -95,6 +107,7 @@ impl Catalog {
                 table: row.dirs,
                 dirs: BTreeMap::new(),
                 parts,
+                loading: Loading::default(),
                 paths: None,
                 extra: row.extra,
             })
@@ -222,14 +235,19 @@ impl Catalog {
         if part.1.is_none() {
             part.1 = Some(leak(bytes, part.0.size)?);
         }
-        if self.paths.is_some() || self.parts.iter().any(|p| p.1.is_none()) {
-            return Some(());
+        // Each part is read as soon as those before it are, while the others
+        // are still on their way: the last to arrive then leaves little to do.
+        let l = &mut self.loading;
+        if l.all.capacity() == 0 {
+            // A path repeats its directory, which the parts name once.
+            let size: u64 = self.parts.iter().map(|p| p.0.size).sum();
+            l.all.reserve(size as usize * 3);
+            l.lower.reserve(size as usize * 3);
         }
-        let mut all = String::new();
-        let mut starts = Vec::new();
-        let mut after = None;
-        for part in &self.parts {
-            after = Some(paths::parse_part(part.1?, after, |dir, name| {
+        while let Some(text) = self.parts.get(l.parts).and_then(|p| p.1) {
+            let (all, starts) = (&mut l.all, &mut l.starts);
+            let (from, lines) = (all.len(), starts.len());
+            let after = paths::parse_part(text, l.after, |dir, name| {
                 starts.push(all.len());
                 if !dir.is_empty() {
                     all.push_str(dir);
@@ -237,12 +255,29 @@ impl Catalog {
                 }
                 all.push_str(name);
                 all.push('\n');
-            })?);
+            });
+            let Some(after) = after else {
+                // Nothing of a part that is not well formed is kept.
+                l.all.truncate(from);
+                l.starts.truncate(lines);
+                return None;
+            };
+            l.lower.push_str(&l.all[from..]);
+            l.lower[from..].make_ascii_lowercase();
+            l.after = Some(after);
+            l.parts += 1;
         }
-        starts.push(all.len());
-        let all: Text = all.leak();
-        let lower: Text = all.to_ascii_lowercase().leak();
-        self.paths = Some(Paths { all, lower, starts });
+        if l.parts == self.parts.len() && self.paths.is_none() {
+            let mut read = std::mem::take(&mut self.loading);
+            // Nothing is left to read.
+            self.loading.parts = read.parts;
+            read.starts.push(read.all.len());
+            self.paths = Some(Paths {
+                all: read.all.leak(),
+                lower: read.lower.leak(),
+                starts: read.starts,
+            });
+        }
         Some(())
     }
 

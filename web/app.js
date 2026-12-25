@@ -207,17 +207,73 @@ async function showMail(hash, commit, signal) {
   }
 }
 // Runs an action again until Wasm holds every index object that its answer depends on.
+// Index data on its way to Wasm, by the row that asked for it. Two lookups that need
+// the same object, such as a search and the list that is drawn again under it, share
+// one request.
+const arriving = new Map();
+function hand(row, bytes) {
+  upload(bytes);
+  if (run(12, row.slice(row.indexOf('\t') + 1)) !== 'ok') throw new Error('Invalid index data');
+}
+async function alone(row, signal) {
+  const pieces = row.slice(0, row.indexOf('\t'));
+  // A row that starts with `=` names bytes that are stored as they are.
+  hand(row, pieces[0] === '=' ? await stored(pieces.slice(1), signal) : await object(pieces, signal));
+}
+// Objects that lie one after another in a pack chunk, such as the parts of the path
+// index, come as one response. Each is handed to Wasm when its bytes are there, while
+// the rest is on its way, so that little is left to do when the last byte arrives.
+function together(parts, signal) {
+  const start = parts[0].skip, size = parts.at(-1).skip + parts.at(-1).take - start;
+  const bytes = new Uint8Array(size);
+  let filled = 0;
+  let turn = fetch(`data/pack/${parts[0].n}`, {headers:{Range:`bytes=${start}-${start + size - 1}`}, signal}).then(async response => {
+    if (response.status === 206) return response.body.getReader();
+    // This server ignores Range: each object is then cut from the whole chunk.
+    await response.body?.cancel();
+  });
+  return parts.map(({row, skip, take}) => turn = turn.then(async reader => {
+    if (!reader) {
+      await alone(row, signal);
+      return;
+    }
+    for (const end = skip - start + take; filled < end;) {
+      const {done, value} = await reader.read();
+      if (done || filled + value.length > size) throw new Error('Unexpected byte range');
+      bytes.set(value, filled);
+      filled += value.length;
+    }
+    hand(row, await inflate(new Response(bytes.subarray(skip - start, skip - start + take))));
+    return reader;
+  }));
+}
+function request(rows, signal) {
+  let parts = [];
+  const send = () => {
+    const sent = parts.length > 1 ? together(parts, signal) : [alone(parts[0].row, signal)];
+    parts.forEach(({row}, i) => arriving.set(row, sent[i].finally(() => arriving.delete(row))));
+    parts = [];
+  };
+  for (const row of rows) {
+    const [, n, skip, take] = (ranges && /^(\d+):(\d+):(\d+)\t/.exec(row) || []).map(Number);
+    const last = parts.at(-1);
+    if (last && !(last.n === n && last.skip + last.take === skip)) send();
+    parts.push({row, n, skip, take});
+  }
+  if (parts.length) send();
+}
 async function settle(action, text, signal) {
   for (;;) {
     const answer = run(action, text);
     if (!answer.startsWith('want\n')) return answer;
-    await Promise.all(answer.split('\n').slice(1).map(async row => {
-      const tab = row.indexOf('\t');
-      // A row that starts with `=` names bytes that are stored as they are.
-      const bytes = row[0] === '=' ? await stored(row.slice(1, tab), signal) : await object(row.slice(0, tab), signal);
-      upload(bytes);
-      if (run(12, row.slice(tab + 1)) !== 'ok') throw new Error('Invalid index data');
-    }));
+    const rows = answer.split('\n').slice(1);
+    request(rows.filter(row => !arriving.has(row)), signal);
+    try {
+      await Promise.all(rows.map(row => arriving.get(row)));
+    } catch (error) {
+      // The request belonged to a lookup that was given up. This one asks again.
+      if (error.name !== 'AbortError' || signal?.aborted) throw error;
+    }
   }
 }
 function expand(folder) {
@@ -283,7 +339,6 @@ function showWorkspace(html, lines) {
   const target = tree.querySelector('a[title="' + CSS.escape(path) + '"]');
   if (active && active !== target) active.ariaCurrent = 'false';
   target.ariaCurrent = 'true';
-  target.scrollIntoView({block:'nearest', inline:'nearest'});
 }
 // Opens the commit chosen in the version menu: the same place when that
 // commit has it, or else the nearest place it does have.
@@ -360,13 +415,28 @@ async function draw() {
   if (compact.matches) main.classList.remove('show-context');
   $('#wrap').ariaPressed = wrap;
   $('#code').classList.toggle('wrap', wrap);
-  $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
   // The contents of the text index, so that the first search does not wait for them.
   requestIdleCallback(() => signal.aborted || settle(53, '', signal).catch(() => {}), {timeout:2000});
   showMail(canonical, commit, signal);
   showChanges(canonical, commit, signal);
   const code = $('#code');
-  if (slice !== 'ready') {
+  // The scroll positions read the layout. They are set together at the start of the next
+  // frame, when every change of this draw is in the page: the browser then lays the page
+  // out once, for the frame it paints, and not once more for each position.
+  // `around` is true for what surrounds the code: the tree and the path above it.
+  const place = around => requestAnimationFrame(() => {
+    if (signal.aborted || !code.isConnected) return;
+    if (around) {
+      $('.tree [aria-current=true]').scrollIntoView({block:'nearest', inline:'nearest'});
+      $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
+    }
+    const selected = code.querySelector('.selected');
+    if (selected) code.scrollTop = selected.offsetTop - Math.min(144, code.clientHeight * 0.23);
+  });
+  const waited = slice !== 'ready';
+  if (waited) {
+    // The person may scroll the tree while the source is on its way.
+    place(true);
     code.setAttribute('aria-busy', 'true');
     try {
       const bytes = await object(slice.slice('source '.length), signal);
@@ -385,8 +455,11 @@ async function draw() {
       code.removeAttribute('aria-busy');
     }
   }
-  code.scrollTop = code.querySelector('.selected').offsetTop - Math.min(144, code.clientHeight * 0.23);
+  place(!waited);
   if (!kept) complete(code.querySelector('.lines'), signal);
+  // What every definition lookup reads. It follows the source, so that the first click
+  // on a name and the first search do not wait for it.
+  settle(61, '', signal).catch(() => {});
 }
 const numbers = hash => /:L(\d+)(?:-L(\d+))?$/.exec(hash).slice(1).filter(Boolean).map(Number);
 // The lines on the page, if they are complete and include the selection that `hash` names.

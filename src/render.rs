@@ -154,14 +154,17 @@ fn highlight(t: &Tree, word: &str, token: Text, output: &mut String) {
 fn row(
     t: &Tree,
     loc: Location,
-    n: usize,
-    line: &str,
+    (n, line): (usize, &str),
     part: usize,
+    far: bool,
     comment: &mut bool,
     html: &mut String,
 ) {
     let selected = if (loc.start..=loc.end).contains(&n) {
         "selected"
+    } else if far {
+        // Added after the first paint: the browser lays it out when it comes near.
+        "far"
     } else {
         ""
     };
@@ -181,8 +184,8 @@ fn row(
 }
 // A file shows up to PAGE lines around the selection. The lines nearest the selection come
 // first so that they can be painted before the rest of the page is added.
-const LEAD: usize = 64;
-const TAIL: usize = 191;
+const LEAD: usize = 12;
+const TAIL: usize = 59;
 struct Span {
     first: usize,
     last: usize,
@@ -203,13 +206,20 @@ fn span(loc: Location, doc: &Document) -> Span {
         to: (loc.start + TAIL).min(last),
     }
 }
-fn rows(t: &Tree, loc: Location, doc: &Document, from: usize, to: usize, html: &mut String) {
+fn rows(
+    t: &Tree,
+    loc: Location,
+    doc: &Document,
+    (from, to): (usize, usize),
+    far: bool,
+    html: &mut String,
+) {
     if from > to {
         return;
     }
     let mut comment = doc.in_comment(from);
     for n in from..=to {
-        row(t, loc, n, doc.line(n), 1, &mut comment, html);
+        row(t, loc, (n, doc.line(n)), 1, far, &mut comment, html);
     }
 }
 fn page_link(loc: Location, n: usize) -> String {
@@ -248,11 +258,11 @@ pub fn rest(t: &Tree, loc: Location, doc: &Document) -> String {
     let mut html = String::new();
     if s.from > s.first {
         previous(loc, &s, &mut html);
-        rows(t, loc, doc, s.first, s.from - 1, &mut html);
+        rows(t, loc, doc, (s.first, s.from - 1), true, &mut html);
     }
     html.push('\0');
     if s.to < s.last {
-        rows(t, loc, doc, s.to + 1, s.last, &mut html);
+        rows(t, loc, doc, (s.to + 1, s.last), true, &mut html);
         next(loc, doc, &s, &mut html);
     }
     html
@@ -267,7 +277,7 @@ pub fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
         if s.from == s.first {
             previous(loc, &s, &mut html);
         }
-        rows(t, loc, doc, s.from, s.to, &mut html);
+        rows(t, loc, doc, (s.from, s.to), false, &mut html);
         if s.to == s.last {
             next(loc, doc, &s, &mut html);
         }
@@ -281,9 +291,9 @@ pub fn code(t: &Tree, loc: Location, doc: Option<&Document>) -> String {
                 row(
                     t,
                     loc,
-                    part.start + i,
-                    line,
+                    (part.start + i, line),
                     part.start,
+                    false,
                     &mut comment,
                     &mut html,
                 );

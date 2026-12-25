@@ -204,10 +204,16 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     await session.arm({path, line, symbol:target.symbol});
     await session.page.evaluate(hash => { location.hash = hash; }, new URL(url(path, line)).hash);
     await session.done();
+    // The pointer goes to the link first, and the button is pressed and released as two plain
+    // mouse events. Playwright's click() adds its own checks and listeners around the press,
+    // which hold the click back by several milliseconds that are not the page's.
+    const box = await session.page.locator('#code .selected code a').getByText(target.symbol, {exact:true}).first().boundingBox();
+    await session.page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await session.settle();
     const since = session.mark();
     await session.arm({...target, event:'click'});
-    await session.page.locator('#code .selected code a').getByText(target.symbol, {exact:true}).first().click();
+    await session.page.mouse.down();
+    await session.page.mouse.up();
     return {ms:await session.done(), ...await session.transfer(since)};
   }
   async function search(session, target) {

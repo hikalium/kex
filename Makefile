@@ -28,9 +28,9 @@ target/site/v6.12/lines.z: | samples/lines-v6.12.txt
 	cargo run --release --locked -p kex-lines-build -- --from samples/lines-v6.12.txt --rev adc218676eef25575469234709c2d87185ca223a --out target/site/v6.12
 
 build: target/site/data/releases target/site/v6.12/history.z target/site/v6.6/history.z target/site/v6.12/lines.z
-	cargo build --lib --release --target wasm32-unknown-unknown
+	cargo build --lib --profile wasm --target wasm32-unknown-unknown
 	mkdir -p target/site
-	cp target/wasm32-unknown-unknown/release/kex.wasm web/index.html web/style.css web/scene.svg web/app.js target/site/
+	cp target/wasm32-unknown-unknown/wasm/kex.wasm web/index.html web/style.css web/scene.svg web/app.js target/site/
 
 serve: build
 	node serve.mjs
