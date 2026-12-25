@@ -118,8 +118,8 @@ impl Node {
         }
     }
 
-    /// The ASCII characters a match can start with, as a bit set, and whether
-    /// a match can start with anything else or with nothing at all.
+    /// The ASCII characters a match that consumes something can start with,
+    /// as a bit set, and whether it can start with any other character.
     fn first(&self) -> (u128, bool) {
         match self {
             Node::Char(..) | Node::Any | Node::Class { .. } => {
@@ -133,28 +133,23 @@ impl Node {
                 (set, !ascii_only)
             }
             Node::Concat(nodes) => {
-                let mut set = 0;
+                let (mut set, mut other) = (0, false);
                 for node in nodes {
-                    let (s, open) = node.first();
+                    let (s, o) = node.first();
                     set |= s;
-                    if !open {
-                        return (set, false);
-                    }
+                    other |= o;
                     if !node.nullable() {
-                        return (set, true);
+                        break;
                     }
                 }
-                (set, true)
+                (set, other)
             }
-            Node::Alt(nodes) => nodes.iter().fold((0, false), |(set, open), node| {
+            Node::Alt(nodes) => nodes.iter().fold((0, false), |(set, other), node| {
                 let (s, o) = node.first();
-                (set | s, open || o)
+                (set | s, other || o)
             }),
-            Node::Repeat { node, min, .. } => {
-                let (s, open) = node.first();
-                (s, open || *min == 0)
-            }
-            _ => (0, true),
+            Node::Repeat { node, .. } => node.first(),
+            _ => (0, false),
         }
     }
 
@@ -669,11 +664,11 @@ impl Pattern {
             Node::Concat(nodes) => nodes.first() == Some(&Node::Start),
             _ => false,
         };
-        let (set, open) = root.first();
+        let (set, other) = root.first();
         Ok(Self {
-            root,
             anchored,
-            first: (!open).then_some(set),
+            first: (!other && !root.nullable()).then_some(set),
+            root,
         })
     }
 
@@ -780,6 +775,8 @@ mod tests {
             ("(a*)*b", "aaaa", false),
             ("a.+?c", "abcc", true),
             ("é\\b", "café au", true),
+            ("\\bé?x", "éx", true),
+            ("(?:é|^)x", "éx", true),
         ] {
             assert_eq!(hit(pattern, text), want, "{pattern} on {text:?}");
         }
