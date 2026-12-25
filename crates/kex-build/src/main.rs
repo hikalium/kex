@@ -28,6 +28,7 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 mod defs;
+mod ordered;
 mod text;
 mod uses;
 
@@ -47,10 +48,6 @@ fn part_key(part: usize) -> String {
 }
 
 type Failure = Box<dyn std::error::Error>;
-
-/// Blobs are compressed together once this many bytes or blobs are read.
-const BATCH_BYTES: usize = 16 << 20;
-const BATCH_BLOBS: usize = 1024;
 
 /// A stored blob, as one tree entry shows it.
 #[derive(Clone, Copy)]
@@ -134,10 +131,10 @@ fn parse_rows(text: &str, blobs: &mut HashMap<BlobKey, Stored>) -> Option<()> {
 }
 
 /// Reads the blobs `ids` from Git in order and hands each to `each`.
-fn read_blobs(
+fn read_blobs<'a>(
     git_dir: &str,
-    ids: &[&BlobKey],
-    mut each: impl FnMut(&BlobKey, &[u8]) -> Result<(), Failure>,
+    ids: &[&'a BlobKey],
+    mut each: impl FnMut(&'a BlobKey, &[u8]) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     if ids.is_empty() {
         return Ok(());
@@ -260,30 +257,18 @@ fn build(
             let definitions =
                 scope.spawn(|| defs::scan(git_dir, &plan, threads.saturating_sub(1).max(1)));
             let rules = scope.spawn(|| defs::build_rules(git_dir, &commit));
-            // Blobs are compressed a batch at a time, on every processor.
-            let mut batch: Vec<(&BlobKey, Vec<u8>)> = Vec::new();
-            let mut held = 0;
-            let mut store = |batch: &mut Vec<(&BlobKey, Vec<u8>)>| -> Result<(), Failure> {
-                let raws: Vec<&[u8]> = batch.iter().map(|(_, raw)| raw.as_slice()).collect();
-                let at = writer.append_all(&raws)?;
-                for ((key, raw), at) in batch.drain(..).zip(at) {
-                    let (kind, lines) = classify(&raw, key.1);
+            // Blobs are compressed on every processor while Git reads
+            // the next ones, and appended in the order of the tree.
+            let stored = ordered::ordered(
+                threads,
+                |emit| read_blobs(git_dir, &wanted, |key, raw| emit((key, raw.to_vec()))),
+                |(key, raw)| (key, kex_data::pack(&raw), raw.len(), classify(&raw, key.1)),
+                |(key, packed, size, (kind, lines))| {
+                    let at = writer.append_packed(&packed?, size as u64)?;
                     added.insert(key.clone(), Stored { at, lines, kind });
-                }
-                Ok(())
-            };
-            let mut next = wanted.iter();
-            let stored = read_blobs(git_dir, &wanted, |_, raw| {
-                let key = next.next().expect("one answer per blob");
-                held += raw.len();
-                batch.push((key, raw.to_vec()));
-                if held >= BATCH_BYTES || batch.len() >= BATCH_BLOBS {
-                    held = 0;
-                    store(&mut batch)?;
-                }
-                Ok(())
-            })
-            .and_then(|()| store(&mut batch));
+                    Ok(())
+                },
+            );
             (
                 stored,
                 definitions.join().expect("the scan does not panic"),

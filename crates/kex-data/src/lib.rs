@@ -619,7 +619,9 @@ pub struct Writer<S: Sink> {
 }
 
 /// Compresses an object for the pack and checks that it reads back.
-fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
+/// `bytes` compressed the way the pack stores an object, for
+/// [`Writer::append_packed`]. Checks that reading gives `bytes` back.
+pub fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
     let packed = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
     if inflate(&packed, bytes.len() as u64, "compressed object")? != bytes {
         return Err(Error::Data("compression did not round-trip".into()));
@@ -627,7 +629,45 @@ fn pack(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(packed)
 }
 
-/// Buckets of an index that [`Writer`] compresses together.
+/// `make(i)` for every `i` below `count`, in order, computed on every
+/// processor.
+fn on_every_processor<T: Send>(count: usize, make: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(count);
+    if threads < 2 {
+        return (0..count).map(make).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut made: Vec<Option<T>> = Vec::new();
+    made.resize_with(count, || None);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= count {
+                            break done;
+                        }
+                        done.push((i, make(i)));
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            for (i, result) in worker.join().expect("the work does not panic") {
+                made[i] = Some(result);
+            }
+        }
+    });
+    made.into_iter()
+        .map(|result| result.expect("every index is taken once"))
+        .collect()
+}
+
+/// Buckets of an index that [`Writer`] formats and compresses together.
 const BATCH: usize = 256;
 
 impl<S: Sink> Writer<S> {
@@ -726,45 +766,18 @@ impl<S: Sink> Writer<S> {
     /// and compresses them on every available processor. The pack is the
     /// same as when they are appended one by one.
     pub fn append_all<B: AsRef<[u8]> + Sync>(&mut self, objects: &[B]) -> Result<Vec<Location>> {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(objects.len());
-        if threads < 2 {
-            return objects.iter().map(|o| self.append(o.as_ref())).collect();
-        }
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let mut packed: Vec<Option<Result<Vec<u8>>>> = Vec::new();
-        packed.resize_with(objects.len(), || None);
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads)
-                .map(|_| {
-                    scope.spawn(|| {
-                        let mut done = Vec::new();
-                        loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(object) = objects.get(i) else { break };
-                            done.push((i, pack(object.as_ref())));
-                        }
-                        done
-                    })
-                })
-                .collect();
-            for worker in workers {
-                for (i, result) in worker.join().expect("compression does not panic") {
-                    packed[i] = Some(result);
-                }
-            }
-        });
-        let mut at = Vec::with_capacity(objects.len());
-        for (object, packed) in objects.iter().zip(packed) {
-            let packed = packed.expect("every object is compressed")?;
-            at.push(self.append_packed(&packed, object.as_ref().len() as u64)?);
-        }
-        Ok(at)
+        let packed = on_every_processor(objects.len(), |i| pack(objects[i].as_ref()));
+        objects
+            .iter()
+            .zip(packed)
+            .map(|(object, packed)| self.append_packed(&packed?, object.as_ref().len() as u64))
+            .collect()
     }
 
-    /// Appends what [`pack`] made of an object of `size` bytes.
-    fn append_packed(&mut self, packed: &[u8], size: u64) -> Result<Location> {
+    /// Appends what [`pack`] made of an object of `size` bytes. Packing is
+    /// most of the work of [`Writer::append`], and the caller can do it on
+    /// other threads.
+    pub fn append_packed(&mut self, packed: &[u8], size: u64) -> Result<Location> {
         self.part(self.index)?;
         let at = Location {
             offset: self.end,
@@ -858,41 +871,49 @@ impl<S: Sink> Writer<S> {
         &mut self,
         sorted: impl IntoIterator<Item = defs::Def<'a>>,
     ) -> Result<Location> {
-        let mut table = String::new();
-        let mut bucket = String::new();
-        let mut first = "";
-        let mut before: Option<defs::Def> = None;
-        // Finished buckets with their first names, compressed together.
-        let mut batch: Vec<(&str, String)> = Vec::new();
-        for def in sorted {
-            if before.is_some_and(|b| b >= def) {
-                return Err(Error::Data(format!(
-                    "definitions of {} are not sorted",
-                    def.name
-                )));
-            }
-            let new_name = before.is_none_or(|b| b.name != def.name);
-            if new_name && !bucket.is_empty() && defs::starts_bucket(def.name) {
-                batch.push((first, std::mem::take(&mut bucket)));
-                first = def.name;
-                if batch.len() == BATCH {
-                    self.definition_buckets(&mut batch, &mut table)?;
-                }
-            }
-            bucket.push_str(&defs::format_def(&def));
-            if bucket.len() as u64 > checked::MAX_FILE {
-                return Err(Error::Data(format!(
-                    "too many definitions near {}",
-                    def.name
-                )));
-            }
-            before = Some(def);
+        let sorted: Vec<defs::Def> = sorted.into_iter().collect();
+        if let Some(pair) = sorted.windows(2).find(|pair| pair[0] >= pair[1]) {
+            return Err(Error::Data(format!(
+                "definitions of {} are not sorted",
+                pair[1].name
+            )));
         }
-        if bucket.is_empty() {
+        if sorted.is_empty() {
             return Err(Error::Data("a definition index needs a definition".into()));
         }
-        batch.push((first, bucket));
-        self.definition_buckets(&mut batch, &mut table)?;
+        // Where each bucket starts, and where the last one ends.
+        let mut bounds = vec![0];
+        bounds.extend((1..sorted.len()).filter(|&i| {
+            sorted[i].name != sorted[i - 1].name && defs::starts_bucket(sorted[i].name)
+        }));
+        bounds.push(sorted.len());
+        let buckets: Vec<&[defs::Def]> = bounds
+            .windows(2)
+            .map(|pair| &sorted[pair[0]..pair[1]])
+            .collect();
+        let mut table = String::new();
+        for batch in buckets.chunks(BATCH) {
+            let packed = on_every_processor(batch.len(), |i| {
+                let near = batch[i][0].name;
+                let text: String = batch[i].iter().map(defs::format_def).collect();
+                if text.len() as u64 > checked::MAX_FILE {
+                    return Err(Error::Data(format!("too many definitions near {near}")));
+                }
+                if defs::parse_bucket(&text).is_none() {
+                    return Err(Error::Data(format!(
+                        "definitions near {near} cannot be published"
+                    )));
+                }
+                Ok((pack(text.as_bytes())?, text.len() as u64))
+            });
+            for (bucket, packed) in batch.iter().zip(packed) {
+                let (packed, size) = packed?;
+                let at = self.append_packed(&packed, size)?;
+                // The row of the first bucket carries the empty name.
+                let first = if table.is_empty() { "" } else { bucket[0].name };
+                table.push_str(&defs::format_table_row(first, at));
+            }
+        }
         if defs::parse_table(&table).is_none() {
             return Err(Error::Data(
                 "the definition table cannot be published".into(),
@@ -928,27 +949,6 @@ impl<S: Sink> Writer<S> {
             tags.push((defs::GONE_TAG, gone));
         }
         Ok(tags)
-    }
-
-    /// Appends the buckets of `batch` and adds their rows to `table`.
-    fn definition_buckets(
-        &mut self,
-        batch: &mut Vec<(&str, String)>,
-        table: &mut String,
-    ) -> Result<()> {
-        let texts: Vec<&str> = batch.iter().map(|(_, text)| text.as_str()).collect();
-        if let Some(bad) = texts.iter().find(|text| defs::parse_bucket(text).is_none()) {
-            let near = bad.split('\t').next().unwrap_or_default();
-            return Err(Error::Data(format!(
-                "definitions near {near} cannot be published"
-            )));
-        }
-        let at = self.append_all(&texts)?;
-        for ((first, _), at) in batch.iter().zip(at) {
-            table.push_str(&defs::format_table_row(first, at));
-        }
-        batch.clear();
-        Ok(())
     }
 
     /// Publishes a tree as the latest commit of `name`: writes its listings

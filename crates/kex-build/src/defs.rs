@@ -4,6 +4,7 @@
 //! The scans read the commit from Git on their own, so they can run on
 //! other threads while the files of the commit are stored.
 
+use crate::ordered::ordered;
 use crate::{BlobKey, Failure, read_blobs};
 use kex_data::{Sink, Store, Writer};
 use kex_format::defs::{self, Def};
@@ -11,7 +12,6 @@ use kex_format::kbuild;
 use kex_format::site::Location;
 use kex_scan::{FileScan, Language};
 use std::collections::HashMap;
-use std::sync::{Mutex, mpsc};
 
 /// An error of a scan, as text so that it can leave its thread.
 type Scanned<T> = Result<T, String>;
@@ -164,44 +164,22 @@ pub fn scan<'a>(git_dir: &str, plan: &Plan<'a>, threads: usize) -> Scanned<Defin
         }
         sources.push((*path, slot));
     }
-    let mut scans: Vec<Option<FileScan>> = Vec::new();
-    scans.resize_with(wanted.len(), || None);
-    // The reader hands each blob to the scanning threads and waits when
-    // they fall behind, so few blobs are in memory at once.
-    let (work, queue) = mpsc::sync_channel::<(usize, Vec<u8>)>(4 * threads.max(1));
-    let queue = Mutex::new(queue);
-    let (done, results) = mpsc::channel::<(usize, FileScan)>();
-    let read = std::thread::scope(|scope| {
-        for _ in 0..threads.max(1) {
-            let (queue, done, languages) = (&queue, done.clone(), &languages);
-            scope.spawn(move || {
-                loop {
-                    let next = queue.lock().expect("no scan panics").recv();
-                    let Ok((slot, raw)) = next else { break };
-                    let scan = kex_scan::scan(languages[slot], &raw);
-                    if done.send((slot, scan)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(done);
-        let mut slot = 0;
-        let read = read_blobs(git_dir, &wanted, |_, raw| {
-            work.send((slot, raw.to_vec()))?;
-            slot += 1;
+    let mut scans = Vec::with_capacity(wanted.len());
+    let mut slots = 0..;
+    ordered(
+        threads,
+        |emit| {
+            read_blobs(git_dir, &wanted, |_, raw| {
+                emit((slots.next().expect("unbounded"), raw.to_vec()))
+            })
+        },
+        |(slot, raw): (usize, Vec<u8>)| kex_scan::scan(languages[slot], &raw),
+        |scan| {
+            scans.push(scan);
             Ok(())
-        })
-        .map_err(|e| e.to_string());
-        drop(work);
-        for (slot, scan) in results {
-            scans[slot] = Some(scan);
-        }
-        read
-    });
-    read?;
-    let scans: Option<Vec<FileScan>> = scans.into_iter().collect();
-    let scans = scans.ok_or("a file was not scanned")?;
+        },
+    )
+    .map_err(|e| e.to_string())?;
     Ok(Definitions { sources, scans })
 }
 

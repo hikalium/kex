@@ -14,6 +14,7 @@
 use kex_format::defs;
 use kex_scan::lex;
 use std::collections::HashMap;
+use std::fmt::Write;
 
 /// Tag of the table that finds the shard of a name.
 pub const TAG: &str = "uses";
@@ -172,11 +173,15 @@ impl Builder {
             shard.push_str(name);
             let mut before = 0;
             for (i, u) in self.uses[*id as usize].iter().enumerate() {
-                shard.push(if i == 0 { '\t' } else { ' ' });
-                shard.push_str(&(u.file - before).to_string());
+                // Writing to a `String` cannot fail.
+                let _ = write!(
+                    shard,
+                    "{}{}",
+                    if i == 0 { '\t' } else { ' ' },
+                    u.file - before
+                );
                 if u.lines != 1 {
-                    shard.push('*');
-                    shard.push_str(&u.lines.to_string());
+                    let _ = write!(shard, "*{}", u.lines);
                 }
                 before = u.file;
                 index.pairs += 1;

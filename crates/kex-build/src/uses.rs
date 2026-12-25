@@ -1,64 +1,41 @@
 //! Builds the index of uses of one commit (see `docs/uses.md`).
 
+use crate::ordered::ordered;
 use crate::{BlobKey, Failure, read_blobs};
 use kex_data::{Directory, Sink, Store, Writer};
 use kex_format::site::Location;
 use std::time::Instant;
 
-/// Bytes of source that are read before they are scanned together.
-const BATCH: usize = 64 << 20;
-
-/// Scans the files of one batch on all processors and adds them in order.
-fn scan(builder: &mut kex_uses::Builder, batch: &[(&str, Vec<u8>)]) -> Result<(), Failure> {
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let share = batch.len().div_ceil(workers).max(1);
-    let counted: Vec<Vec<Vec<(&str, u32)>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = batch
-            .chunks(share)
-            .map(|files| {
-                scope.spawn(move || {
-                    files
-                        .iter()
-                        .map(|(_, bytes)| kex_uses::count(bytes))
-                        .collect()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("scanner thread"))
-            .collect()
-    });
-    for ((path, _), names) in batch.iter().zip(counted.iter().flatten()) {
-        if !builder.add(path, names) {
-            return Err(format!("{path}: cannot be added to the index of uses").into());
-        }
-    }
-    Ok(())
-}
-
 /// A file to index: its path and the blob it holds.
 type Indexed<'a> = (&'a str, &'a BlobKey);
 
-/// The index of `files`, which must be sorted by path.
+/// The index of `files`, which must be sorted by path. The files are
+/// scanned on every processor while Git reads the next ones.
 fn scan_files(git_dir: &str, files: &[Indexed]) -> Result<kex_uses::Index, Failure> {
     let ids: Vec<&BlobKey> = files.iter().map(|(_, key)| *key).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let mut builder = kex_uses::Builder::new();
-    let mut batch: Vec<(&str, Vec<u8>)> = Vec::new();
-    let mut held = 0;
-    let mut next = 0;
-    read_blobs(git_dir, &ids, |_, raw| {
-        batch.push((files[next].0, raw.to_vec()));
-        next += 1;
-        held += raw.len();
-        if held >= BATCH {
-            scan(&mut builder, &batch)?;
-            batch.clear();
-            held = 0;
-        }
-        Ok(())
-    })?;
-    scan(&mut builder, &batch)?;
+    let mut paths = files.iter().map(|(path, _)| *path);
+    ordered(
+        threads,
+        |emit| read_blobs(git_dir, &ids, |_, raw| emit(raw.to_vec())),
+        // The names borrow from the file, so they leave the thread as one
+        // text with a name per line.
+        |raw| {
+            let counted = kex_uses::count(&raw);
+            let names: String = counted.iter().flat_map(|(name, _)| [name, "\n"]).collect();
+            let lines: Vec<u32> = counted.iter().map(|(_, lines)| *lines).collect();
+            (names, lines)
+        },
+        |(names, lines)| {
+            let path = paths.next().expect("one blob per file");
+            let counted: Vec<(&str, u32)> = names.lines().zip(lines).collect();
+            if !builder.add(path, &counted) {
+                return Err(format!("{path}: cannot be added to the index of uses").into());
+            }
+            Ok(())
+        },
+    )?;
     Ok(builder.finish())
 }
 

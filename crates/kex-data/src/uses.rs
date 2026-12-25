@@ -246,14 +246,13 @@ impl Uses<'_, '_> {
 
 impl<S: Sink> Writer<S> {
     fn uses_layer(&mut self, index: &kex_uses::Index) -> Result<(Location, Location)> {
+        let shards: Vec<&str> = index.shards.iter().map(|(_, shard)| &**shard).collect();
         let mut table = String::new();
-        for (first, shard) in &index.shards {
-            let at = self.append(shard.as_bytes())?;
+        for ((first, _), at) in index.shards.iter().zip(self.append_all(&shards)?) {
             table.push_str(&defs::format_table_row(first, at));
         }
         let mut paths = format!("{}\n", index.files);
-        for chunk in &index.paths {
-            let at = self.append(chunk.as_bytes())?;
+        for at in self.append_all(&index.paths)? {
             paths.push_str(&format!("{} {} {}\n", at.offset, at.packed, at.size));
         }
         if defs::parse_table(&table).is_none() || parse_paths(&paths).is_none() {
