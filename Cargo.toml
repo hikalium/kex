@@ -19,10 +19,12 @@ strip = true
 panic = "abort"
 
 # The page downloads the Wasm before it shows anything, so it is built for
-# size: this is about 16 KiB less on the wire than the release profile.
+# size: this is about 16 KiB less on the wire than the release profile, and
+# one codegen unit is about 10 KiB less again.
 [profile.wasm]
 inherits = "release"
 opt-level = "z"
+codegen-units = 1
 
 [dependencies]
 kex-format = { path = "crates/kex-format" }
