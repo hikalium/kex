@@ -45,5 +45,7 @@ export const server = createServer(async (req, res) => {
   }
 });
 if (import.meta.main) {
-  server.listen(8080, '127.0.0.1', () => console.log('kex: http://127.0.0.1:8080/'));
+  // $PORT names another port when 8080 is taken.
+  const port = Number(process.env.PORT) || 8080;
+  server.listen(port, '127.0.0.1', () => console.log(`kex: http://127.0.0.1:${port}/`));
 }
