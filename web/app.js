@@ -393,7 +393,7 @@ async function draw() {
   query.disabled = $('#bookmarks').disabled = !slice;
   if (!slice) {
     document.title = "Unavailable selection · kex";
-    main.innerHTML = '<div class="error">This revision, file or range is unavailable in this release. <a href="#">Open schedule()</a></div>';
+    main.innerHTML = '<div class="error">This revision, file or range is unavailable in this release. <a href="#">Open the start page</a></div>';
     $('#release').textContent = $('#position').textContent = '';
     return;
   }
@@ -443,7 +443,9 @@ async function draw() {
   const place = around => requestAnimationFrame(() => {
     if (signal.aborted || !code.isConnected) return;
     if (around) {
-      $('.tree [aria-current=true]')?.scrollIntoView({block:'nearest', inline:'nearest'});
+      // The page that opened without a selection shows the tree from its top: the README
+      // it opens with is the last file of the root.
+      if (hash) $('.tree [aria-current=true]')?.scrollIntoView({block:'nearest', inline:'nearest'});
       $('.crumbs').scrollLeft = $('.crumbs').scrollWidth;
     }
     const selected = code.querySelector('.selected');
@@ -463,7 +465,7 @@ async function draw() {
       code.querySelector('.lines').innerHTML = run(7);
     } catch (error) {
       if (signal.aborted || !code.isConnected) return;
-      code.innerHTML = '<div class="source-status" role="alert">Could not load source. <button id="retry">Retry</button> <a href="#">Open schedule()</a></div>';
+      code.innerHTML = '<div class="source-status" role="alert">Could not load source. <button id="retry">Retry</button> <a href="#">Open the start page</a></div>';
       $('#retry').onclick = draw;
       console.error(error);
       return;

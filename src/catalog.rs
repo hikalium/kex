@@ -7,6 +7,8 @@ use std::fmt::Write;
 
 pub const SHA: &str = "adc218676eef25575469234709c2d87185ca223a";
 pub const PAGE: usize = 2048;
+/// The file a commit opens with when nothing names another.
+pub const START: &str = "README";
 
 pub struct Entry {
     pub path: Text,
@@ -309,6 +311,26 @@ impl Catalog {
             Item::File(entry) if entry.path == path => Some(entry),
             _ => None,
         })
+    }
+
+    /// The file the commit opens with when nothing names one: `README`,
+    /// or else what the root directory has in its place, a file whose name
+    /// starts with README or the first file of all. `README` until the
+    /// listing of the root is loaded.
+    pub fn start(&self) -> Text {
+        let files = || {
+            let items = self.items("").unwrap_or_default().iter();
+            items.filter_map(|item| match item {
+                Item::File(entry) => Some(entry.path),
+                Item::Dir(_) => None,
+            })
+        };
+        let readme = |path: &Text| path.to_ascii_uppercase().starts_with(START);
+        let other = || files().find(readme).or_else(|| files().next());
+        files()
+            .find(|&path| path == START)
+            .or_else(other)
+            .unwrap_or(START)
     }
 
     /// True once the path search index is loaded.

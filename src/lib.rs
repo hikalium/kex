@@ -200,12 +200,22 @@ impl Explorer {
             self.trees[at].catalog = Some(catalog);
         }
     }
-    /// The selection an empty hash stands for, when it is not `schedule` in
-    /// the v6.12 samples: the first published commit, while v6.12 is not
-    /// published.
+    /// The published trees as the version menu lists them: see [`rank`].
+    /// Commits of one series keep the order of the release list.
+    fn published(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.trees.len())
+            .filter(|&at| self.trees[at].catalog.is_some())
+            .collect();
+        order.sort_by_key(|&at| rank(self.trees[at].version));
+        order
+    }
+    /// The selection an empty hash stands for: the first line of the README
+    /// of the newest published series. Nothing while only the sample
+    /// excerpts are there, which open with `schedule`.
     fn landing(&self) -> Option<String> {
-        let first = self.trees.iter().find(|t| t.catalog.is_some())?;
-        (first.sha != SHA).then(|| kex_format::address::format(first.sha, START, 1, 1))
+        let tree = &self.trees[*self.published().first()?];
+        let start = tree.catalog.as_ref()?.start();
+        Some(kex_format::address::format(tree.sha, start, 1, 1))
     }
 
     fn resolve(&self, hash: &str) -> Option<Location> {
@@ -239,12 +249,7 @@ impl Explorer {
         } else {
             None
         };
-        let hash = landing.as_deref().unwrap_or(hash);
-        if hash.is_empty() {
-            let path = self.trees[0].definition("schedule")?.path.into();
-            return Some((self.trees[0].catalog.as_ref()?, path));
-        }
-        let address = kex_format::address::parse(hash)?;
+        let address = kex_format::address::parse(landing.as_deref().unwrap_or(hash))?;
         let index = self.trees[self.at(address.commit)?].catalog.as_ref()?;
         Some((index, kex_format::address::decode(address.path)))
     }
@@ -305,10 +310,14 @@ impl Explorer {
             .url();
         }
         let at = |path, start, end| kex_format::address::format(target.sha, path, start, end);
+        let start = target
+            .catalog
+            .as_ref()
+            .map_or(catalog::START, Catalog::start);
         let mut hashes = vec![
             at(loc.path, loc.start, loc.end),
             at(loc.path, 1, 1),
-            at(START, 1, 1),
+            at(start, 1, 1),
         ];
         hashes.dedup();
         hashes.join("\n")
@@ -349,11 +358,13 @@ impl Explorer {
         )
     }
     /// The options of the version menu for a page that shows `loc`: the
-    /// latest commit of every series, and the shown commit when it is an
-    /// older one.
+    /// latest commit of every series, the newest series first, and the
+    /// shown commit when it is an older one. The sample excerpts come last.
     fn versions(&self, loc: Location) -> String {
         let mut html = String::new();
-        for (i, t) in self.trees.iter().enumerate() {
+        let samples = (0..self.trees.len()).filter(|&at| self.trees[at].catalog.is_none());
+        for i in self.published().into_iter().chain(samples) {
+            let t = &self.trees[i];
             let latest = !self.trees[..i].iter().any(|o| o.version == t.version);
             if !latest && t.sha != loc.sha {
                 continue;
@@ -921,8 +932,29 @@ impl Explorer {
 /// releases that it continues.
 const CHAIN: usize = 8;
 
-/// The file a published commit opens with when nothing better is known.
-const START: &str = "README";
+/// Where a series stands in the version menu. A name that is no version
+/// number, such as `master`, is a branch that is ahead of every release and
+/// comes first. Then the newest version comes first: a stable series
+/// (`6.12`) before the release it continues (`v6.12`), and a release before
+/// its candidates (`v6.12-rc1`).
+fn rank(name: &str) -> (bool, std::cmp::Reverse<Vec<u32>>, bool, bool) {
+    let (version, candidate) = name.split_once('-').unwrap_or((name, ""));
+    let digits = version.strip_prefix('v');
+    let numbers: Option<Vec<u32>> = digits
+        .unwrap_or(version)
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect();
+    match numbers {
+        Some(numbers) => (
+            true,
+            std::cmp::Reverse(numbers),
+            !candidate.is_empty(),
+            digits.is_some(),
+        ),
+        None => (false, std::cmp::Reverse(Vec::new()), false, false),
+    }
+}
 
 /// The answer that asks the browser for index objects of the commit of
 /// `index`. Each token starts with the commit, so that the delivery finds
@@ -1033,6 +1065,56 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_series_comes_first_and_opens_without_a_selection() {
+        // The release list of a site that publishes stable series, the
+        // branch and the releases, in the order they were added.
+        let names = [
+            "6.6", "6.12", "master", "v7.4", "v6.12", "v6.6", "v7.5-rc1", "next",
+        ];
+        let mut sorted = names;
+        sorted.sort_by_key(|name| rank(name));
+        assert_eq!(
+            sorted,
+            [
+                "master", "next", "v7.5-rc1", "v7.4", "6.12", "v6.12", "6.6", "v6.6"
+            ]
+        );
+        let sha = |n: usize| n.to_string().repeat(40);
+        // The root has no file named README: the one that stands for it opens.
+        let root = "COPYING\t0 5 4 2 text\nREADME.rst\t5 5 4 2 text\n";
+        let dirs = format!("\t100 10 {}\n", root.len());
+        let mut list = String::from("kex 2 256\n");
+        for (n, name) in ["6.6", "master", "v7.4"].iter().enumerate() {
+            list += &format!("{name}\t{}\t130 10 {}\n", sha(n + 1), dirs.len());
+        }
+        // v6.12 is published too, and holds sample excerpts.
+        list += &format!("v6.12\t{SHA}\t130 10 {}\n", dirs.len());
+        let mut app = Explorer::new();
+        app.buffer = list.into();
+        assert_eq!(app.run(11), "ok");
+        let master = sha(2);
+        let objects = [
+            (format!("{master} dirs"), dirs.as_str()),
+            (format!("{master} list "), root),
+        ];
+        let of: Vec<_> = objects.iter().map(|o| (o.0.as_str(), o.1)).collect();
+        assert_eq!(settle(&mut app, 4, "", &of), "source 0:5:5");
+        let start = format!("#/linux/{master}/README.rst:L1");
+        assert_eq!(app.resolve("").unwrap().url(), start);
+        app.input = String::new();
+        app.run(0);
+        let menu = app.run(14);
+        let at = |label: &str| menu.find(&format!(">{label}</option>")).unwrap();
+        assert!(at("master") < at("v7.4") && at("v7.4") < at("v6.12"));
+        assert!(at("v6.12") < at("6.6") && at("6.6") < at("v6.6"));
+        assert!(menu.contains(" data-sample>v6.6</option>"));
+        // A file of a published commit opens at its first line, also where
+        // the samples hold an excerpt of it.
+        assert_eq!(app.trees[0].open("kernel/sched/core.c").start, 1);
+        assert_eq!(app.trees[1].open("kernel/sched/core.c").start, 6764);
+    }
+
+    #[test]
     fn every_commit_of_the_release_list_opens_and_the_menu_names_its_series() {
         let (new, old) = ("1".repeat(40), "2".repeat(40));
         let dirs = "\t100 10 20\n";
@@ -1045,7 +1127,7 @@ mod tests {
         .into();
         assert_eq!(app.run(11), "ok");
         assert_eq!(app.trees.len(), 4);
-        // v6.12 is not published here, so the page opens with the first commit.
+        // Without a selection the page opens the README of the latest commit.
         let start = format!("#/linux/{new}/README:L1");
         let objects = |sha: &str| {
             [

@@ -6,6 +6,8 @@ import {chromium} from 'playwright-core';
 import {server} from '../serve.mjs';
 
 const executablePath = process.env.CHROMIUM || '/usr/bin/chromium';
+// schedule() in v6.12, where most of the tests start.
+const start = '#/linux/adc218676eef25575469234709c2d87185ca223a/kernel/sched/core.c:L6775';
 let origin;
 before(async () => {
   server.listen(0, '127.0.0.1');
@@ -14,7 +16,7 @@ before(async () => {
 });
 after(() => server.close());
 
-async function launch(t, width, args = []) {
+async function launch(t, width, args = [], hash = start) {
   const browser = await chromium.launch({executablePath, args});
   const errors = [];
   t.after(async () => {
@@ -24,10 +26,40 @@ async function launch(t, width, args = []) {
   const page = await browser.newPage({viewport:{width, height:860}});
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto(origin + '/?tracking=discard');
-  await page.waitForSelector('[data-range=L6775] .selected');
+  await page.goto(origin + '/?tracking=discard' + hash);
+  await page.waitForSelector('.selected');
   return page;
 }
+
+test('the page without a selection opens the README, and a file opens at its first line', async t => {
+  const p = await launch(t, 1440, [], '');
+  const readme = '#/linux/adc218676eef25575469234709c2d87185ca223a/README:L1';
+  await p.waitForSelector(`[data-hash="${readme}"] .selected`);
+  assert.equal(new URL(p.url()).hash, readme);
+  assert.equal(await p.textContent('.selected code'), 'Linux kernel');
+  assert.equal(await p.getAttribute('.tree [aria-current=true]', 'title'), 'README');
+  // The tree starts at its top, though the README is the last file of the root.
+  await p.waitForTimeout(200);
+  assert.equal(await p.locator('.tree').evaluate(el => el.scrollTop), 0);
+  // The published commit comes before the sample excerpts in the menu.
+  assert.deepEqual(await p.locator('#version option').allTextContents(), ['v6.12', 'v6.6']);
+  // A file of the tree and a path from the search open at the top, also where the samples
+  // hold an excerpt of the file.
+  await p.click('.tree summary:text-is("kernel")');
+  await p.click('.tree summary:text-is("sched")');
+  await p.click('.tree a[title="kernel/sched/core.c"]');
+  await p.waitForSelector('[data-path="kernel/sched/core.c"][data-range=L1] .selected');
+  await p.fill('#query', 'include/linux/sched.h');
+  await p.waitForSelector('#results:not([aria-busy])');
+  assert.match(await p.getAttribute('#results a', 'href'), /include\/linux\/sched\.h:L1$/);
+  // The brand leads back to the start, and so does the link of an unavailable selection.
+  await p.click('.brand');
+  await p.waitForSelector(`[data-hash="${readme}"] .selected`);
+  await p.evaluate(() => { location.hash = '#/linux/nothing'; });
+  assert.equal(await p.textContent('.error a'), 'Open the start page');
+  await p.click('.error a');
+  await p.waitForSelector(`[data-hash="${readme}"] .selected`);
+});
 
 test('range anchor, browser history, bookmarks and a fresh context', async t => {
   const p = await launch(t, 1440);
@@ -123,7 +155,10 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   assert.equal(await p.locator('.line').count(), 4096);
   assert.equal(await top(), before);
   assert.match(await p.textContent('.selected code'),/CONFIG_SCHED_CLASS_EXT/);
+  // A path from the search opens the file at its first line.
   await search('kernel/sched/fair.c');
+  assert.equal(await p.getAttribute('#source', 'data-range'), 'L1');
+  await jump(8879);
   await p.waitForSelector('.lines[data-complete]');
   await p.locator('#code').evaluate(el => { el.scrollTop = el.scrollHeight; });
   await p.waitForSelector('.page[data-more=d12463]');
@@ -155,7 +190,7 @@ test('full release: directory, paths, link targets, binary, empty and last lines
   await p.evaluate(() => location.hash = location.hash.replace('222948','222949'));
   await p.waitForSelector('.error');
   await p.click('.error a');
-  await p.waitForSelector('[data-range=L6775] .selected');
+  await p.waitForSelector('[data-path=README][data-range=L1] .selected');
   await p.selectOption('#version','v6.6');
   await p.waitForSelector('[data-range=L6764]');
   await p.click('.num[href$=L9026]',{modifiers:['Shift']});
@@ -663,7 +698,7 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
     const list = await (await route.fetch()).text();
     await route.fulfill({body:list.replace(/\tmail:[^\t\n]*/g, '')});
   });
-  await bare.goto(origin + '/?tracking=discard');
+  await bare.goto(origin + '/?tracking=discard' + start);
   await bare.waitForSelector('#mails article .thread-open', {state:'attached'});
   assert.equal(await bare.locator('#mails .thread-open').first().isVisible(), false);
 });
@@ -694,7 +729,7 @@ test('the page reads the data from the site that it names, on another origin', a
     const response = await route.fetch();
     await route.fulfill({response, body:(await response.text()).replace('<html ', `<html data-site="${site}" `)});
   });
-  await p.goto(origin + '/?tracking=discard');
+  await p.goto(origin + '/?tracking=discard' + start);
   await p.waitForSelector('[data-range=L6775] .selected');
   await p.click('[title="kernel/sched/fair.c"]');
   await p.waitForSelector('[data-path="kernel/sched/fair.c"] .selected');
@@ -722,11 +757,17 @@ test('every commit of the release list opens from the version menu and by its pe
     const bare = copy(older).split('\t').slice(0, 3).join('\t');
     await route.fulfill({body:[head, row, copy(latest), bare, ''].join('\n')});
   });
+  // Without a selection the page opens the README of the newest series, which is the
+  // branch: the menu lists it first, then the releases, then the sample excerpts.
   await p.goto(origin + '/?tracking=discard');
-  await p.waitForSelector('[data-range=L6775] .selected');
+  await p.waitForSelector(`[data-hash="#/linux/${latest}/README:L1"] .selected`);
   const options = () => p.locator('#version option').allTextContents();
-  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master']);
+  assert.deepEqual(await options(), ['master', 'v6.12', 'v6.6']);
   // The switch keeps the file and the lines when the other commit has them.
+  await p.selectOption('#version', 'v6.12');
+  await p.waitForSelector('[data-version="v6.12"][data-path=README] .selected');
+  await p.goto(origin + '/?tracking=discard' + start);
+  await p.waitForSelector('[data-range=L6775] .selected');
   await p.selectOption('#version', 'master');
   await p.waitForSelector(`[data-hash="#/linux/${latest}/kernel/sched/core.c:L6775"] .selected`);
   assert.equal(await p.textContent('#release'), 'master · ' + latest.slice(0, 12));
@@ -744,7 +785,7 @@ test('every commit of the release list opens from the version menu and by its pe
   // A permalink to an older commit of a series opens, and the menu says which commit it is.
   await p.goto(origin + `/?tracking=discard#/linux/${older}/fs/open.c:L1438`);
   await p.waitForSelector('[data-path="fs/open.c"][data-range=L1438] .selected');
-  assert.deepEqual(await options(), ['v6.12', 'v6.6', 'master', 'master @ ' + older.slice(0, 12)]);
+  assert.deepEqual(await options(), ['master', 'master @ ' + older.slice(0, 12), 'v6.12', 'v6.6']);
   assert.equal(await p.locator('#version').inputValue(), older);
   // The older commit has no indexes: its source opens, the page says what
   // is missing, and a click on a name says so instead of doing nothing.

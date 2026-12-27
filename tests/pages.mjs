@@ -73,7 +73,7 @@ test('Pages works under /kex/ on a server that ignores Range and preserves deep 
   page.on('pageerror', e => errors.push(e.message));
   page.setDefaultTimeout(10000);
   const base = `http://127.0.0.1:${server.address().port}/kex/`;
-  await page.goto(base);
+  await page.goto(`${base}#/linux/${rev}/kernel/sched/core.c:L6775`);
   await page.waitForSelector('[data-range=L6775] .selected');
   // The directory table, the listings of three directories and one file, each in at most two chunks,
   // and the chunks with the history index and the line index when their requests have already left.
@@ -104,5 +104,9 @@ test('Pages works under /kex/ on a server that ignores Range and preserves deep 
   await page.waitForSelector('#results:not([aria-busy]) a[href$="/include/linux/irqbypass.h:L1"]');
   // Each of the two page loads learns from its first pack request that the server sends whole chunks.
   assert.equal(requests.filter(([,range]) => range).length, 2);
+  // Without a selection the page opens the README, and names it in the address.
+  await page.goto(base);
+  await page.waitForSelector('[data-path=README][data-range=L1] .selected');
+  assert.equal(page.url(), `${base}#/linux/${rev}/README:L1`);
   assert.deepEqual(errors, []);
 });

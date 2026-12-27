@@ -198,10 +198,10 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     };
   }
 
-  // One page with warm caches, standing on the default selection.
+  // One page with warm caches, standing on the first target.
   async function warm() {
     const session = await open(targets[0]);
-    await session.page.goto(base);
+    await session.page.goto(url(targets[0].path, targets[0].line));
     await session.done();
     return session;
   }
@@ -246,7 +246,7 @@ export async function measure({rounds = 20, timeout = 10000, root = 'target/page
     }, move);
     await run('search', warm, search);
     await run('coldSearch', null, async (session, target) => {
-      await session.page.goto(base);
+      await session.page.goto(url(targets[0].path, targets[0].line));
       await session.done();
       return search(session, target);
     });

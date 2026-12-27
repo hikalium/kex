@@ -100,19 +100,26 @@ impl Tree {
     pub fn file(&self, path: Text) -> impl Iterator<Item = &Part> {
         self.parts.iter().filter(move |p| p.path == path)
     }
+    /// Where a link to the file at `path` leads: its first line. An
+    /// excerpt of the samples has no first line, and opens at the first name
+    /// it defines.
     pub fn open(&self, path: Text) -> Location {
+        let top = Location {
+            sha: self.sha,
+            path,
+            start: 1,
+            end: 1,
+        };
+        if self.catalog.is_some() {
+            return top;
+        }
         if path == "kernel/sched/core.c"
             && let Some(&start) = self.defs.get("schedule")
         {
             return start;
         }
         let Some(p) = self.file(path).next() else {
-            return Location {
-                sha: self.sha,
-                path,
-                start: 1,
-                end: 1,
-            };
+            return top;
         };
         let n = p.names.first().map_or(p.start, |s| s.1);
         p.at(self.sha, n, n)

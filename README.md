@@ -13,6 +13,9 @@ at the same lines:
 
     #/linux/adc218676eef25575469234709c2d87185ca223a/kernel/sched/core.c:L6775-L6788
 
+Without a selection, the page opens the `README` of the newest published
+series: `master`, or else the highest version.
+
 All data is served as static files. There is no server-side code; the
 browser and the `kex` command fetch only the byte ranges they need.
 
@@ -32,7 +35,8 @@ make check      # rustfmt, clippy, unit, Wasm and browser tests
 The first build fetches Linux v6.12 from GitHub and writes the data to
 `target/site/data/`. Nothing under `target/` is committed.
 
-Set `CHROMIUM` if the browser is not at `/usr/bin/chromium`.
+Set `CHROMIUM` if the browser is not at `/usr/bin/chromium`, and `PORT`
+to serve on another port than 8080.
 
 ## Command line
 
@@ -99,7 +103,8 @@ and `search`.
 
 `kex` reads `target/site/data` by default. `--data` or `$KEX_DATA` names
 another directory or an `http(s)://` URL. `--json` prints one object per
-line. `kex --help` lists every command.
+line. `kex --help` lists every command, and `kex --version` prints the
+version.
 
 `make build` indexes a few sample commits and mails. The full indexes are
 optional because they need the kernel history:
