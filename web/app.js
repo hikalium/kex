@@ -177,7 +177,7 @@ function historyRoot(commit, index = 'history') {
 // Fills the panel that names the commits which last changed the selection
 // `hash`. The line index gives the commit IDs; their subjects and mails come
 // from the commits the Mailing list panel has fetched for the same file.
-async function showChanges(hash, version, signal) {
+async function showChanges(hash, version, signal, mails) {
   try {
     if (!await historyRoot(version, 'lines') || signal.aborted) return;
     // One shard of each index that holds lines of the file.
@@ -194,6 +194,26 @@ async function showChanges(hash, version, signal) {
     if (signal.aborted || !$('#changes')) return;
     $('#changes').outerHTML = "<details open id='changes'><summary>Last changed by</summary><p class='status' role='alert'>Could not load the commits for these lines.</p></details>";
     console.error(error);
+    return;
+  }
+  // The history of the file names most of the commits. The others, such as
+  // the ones from before the file was renamed, are looked up one by one: a
+  // shard of each history index that may hold them, the newest index first.
+  try {
+    await mails;
+    for (let rows; !signal.aborted && (rows = run(47, hash));) {
+      const needs = rows.trim().split('\n').map(row => row.split(' '));
+      const fetched = await Promise.all(needs.map(([commit, , ...slice]) => historyBytes(commit, slice.join(' '))));
+      if (signal.aborted) return;
+      needs.forEach(([commit, id], n) => {
+        upload(fetched[n]);
+        if (run(48, `${commit} ${id} ${hash}`) !== 'ready') throw new Error('Invalid history data');
+      });
+      $('#changes').outerHTML = run(43, hash);
+    }
+  } catch (error) {
+    // The panel stays as it is: these commits keep their IDs.
+    if (!signal.aborted) console.error(error);
   }
 }
 // Fills the Mailing list panel of the selection `hash` once its commits arrive.
@@ -435,8 +455,7 @@ async function draw() {
   $('#code').classList.toggle('wrap', wrap);
   // The contents of the text index, so that the first search does not wait for them.
   requestIdleCallback(() => signal.aborted || settle(53, '', signal).catch(() => {}), {timeout:2000});
-  showMail(canonical, commit, signal);
-  showChanges(canonical, commit, signal);
+  showChanges(canonical, commit, signal, showMail(canonical, commit, signal));
   const code = $('#code');
   // The scroll positions read the layout. They are set together at the start of the next
   // frame, when every change of this draw is in the page: the browser then lays the page

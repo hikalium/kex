@@ -35,6 +35,8 @@ struct Row<'a> {
     /// `None` when the lines are older than the base of the index and no
     /// index of the base names their commit.
     commit: Option<&'a str>,
+    /// The place in the chain of the index that named the commit.
+    depth: usize,
     /// Inclusive line ranges of the selection, lines counted from 1.
     ranges: Vec<(usize, usize)>,
 }
@@ -48,12 +50,14 @@ enum Stop {
     Missing,
 }
 
-/// Adds `range` to the ranges of `commit`.
-fn add<'a>(rows: &mut Vec<Row<'a>>, commit: Option<&'a str>, range: (usize, usize)) {
+/// Adds `range` to the ranges of `commit`, which the index at `depth` of
+/// the chain named.
+fn add<'a>(rows: &mut Vec<Row<'a>>, commit: Option<&'a str>, depth: usize, range: (usize, usize)) {
     match rows.iter_mut().find(|r| r.commit == commit) {
         Some(row) => row.ranges.push(range),
         None => rows.push(Row {
             commit,
+            depth,
             ranges: vec![range],
         }),
     }
@@ -92,7 +96,7 @@ fn collect<'a>(
     let found = (shard.changed_by(file, first, last)).ok_or(Stop::Missing)?;
     for change in found.changes {
         for (a, b) in change.ranges {
-            add(rows, Some(change.commit), (moved(a), moved(b)));
+            add(rows, Some(change.commit), depth, (moved(a), moved(b)));
         }
     }
     for older in found.older {
@@ -102,7 +106,7 @@ fn collect<'a>(
             .base_line
             .and_then(|line| Some((line, line.checked_add(older.last - older.first)?)));
         let (Some(_), Some(range)) = (chain.get(depth + 1), range) else {
-            add(rows, None, unknown);
+            add(rows, None, depth, unknown);
             continue;
         };
         // Wraps like `moved`: a shard may name any base line.
@@ -111,7 +115,7 @@ fn collect<'a>(
             .wrapping_sub_unsigned(range.0);
         match collect(chain, depth + 1, path, range, shift, rows) {
             // The base index does not have these lines after all.
-            Err(Stop::Missing) => add(rows, None, unknown),
+            Err(Stop::Missing) => add(rows, None, depth, unknown),
             other => other?,
         }
     }
@@ -135,7 +139,19 @@ fn changed_by<'a>(chain: &[&'a Lines], loc: Location) -> Result<Vec<Row<'a>>, St
         }
         row.ranges = joined;
     }
+    // In the order of the lines, until the dates of the commits are known.
+    rows.sort_by_key(|row| row.ranges[0]);
     Ok(rows)
+}
+
+/// The commits that last changed the selection `loc`, in the order of
+/// their lines, each with the place in `chain` of the index that named it.
+/// Empty while a shard is still to be fetched.
+pub fn commits<'a>(chain: &[&'a Lines], loc: Location) -> Vec<(usize, &'a str)> {
+    let rows = changed_by(chain, loc).unwrap_or_default();
+    (rows.iter())
+        .filter_map(|row| Some((row.depth, row.commit?)))
+        .collect()
 }
 
 /// The index of `chain` that still needs a shard before the lines of `loc`
@@ -231,8 +247,15 @@ fn range_links(loc: Location, ranges: &[(usize, usize)]) -> String {
 /// The panel for the selection `loc`: the commits that last changed its
 /// lines, newest first. `chain` is the index of the commit and the indexes
 /// that continue it. `mail` is what the Mailing list panel has for the same
-/// file; a commit it does not hold is shown by its ID alone.
-pub fn section(loc: Location, chain: &[&Lines], mail: &View) -> String {
+/// file, and `named` answers for the commits that were looked up one by
+/// one; a commit that neither holds is shown by its ID alone, after the
+/// others.
+pub fn section<'a>(
+    loc: Location,
+    chain: &[&Lines],
+    mail: &View<'a>,
+    named: &dyn Fn(&str) -> Option<&'a Commit>,
+) -> String {
     // The element is always there, so that the page can replace it.
     let hidden = "<details id='changes' hidden></details>".to_string();
     if !chain[0].installed() {
@@ -262,11 +285,10 @@ pub fn section(loc: Location, chain: &[&Lines], mail: &View) -> String {
         Err(Stop::Missing) => return hidden,
     };
     let (changes, older): (Vec<_>, Vec<_>) = found.iter().partition(|row| row.commit.is_some());
-    let known = |id: &str| -> Option<&Commit> { mail.commit(id) };
+    let known = |id: &str| -> Option<&Commit> { mail.commit(id).or_else(|| named(id)) };
     let mut rows: Vec<_> = (changes.iter())
         .map(|change| (known(change.commit.unwrap()), change))
         .collect();
-    rows.sort_by_key(|(_, change)| change.ranges[0]);
     // Newest first; commits without a date keep the order of their lines.
     rows.sort_by_key(|(commit, _)| {
         let time = commit.map(|c| std::cmp::Reverse(c.time));

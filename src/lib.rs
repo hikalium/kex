@@ -124,6 +124,42 @@ impl Explorer {
             .map(|i| self.histories[i].view(path));
         mail::View::join(views.collect(), self.histories[at].per_path())
     }
+    /// The commits that last changed the selection `loc` of tree `at` and
+    /// that the history of its file does not list, in the order of their
+    /// lines, each with the tree whose line index named it. `trees` is the
+    /// chain of line indexes of `at`. No more than [`NAMED`] are looked up
+    /// for one selection: each can take a request of its own.
+    fn unnamed(&self, at: usize, loc: Location, trees: &[usize]) -> Vec<(usize, String)> {
+        let chain: Vec<&lines::Lines> = trees.iter().map(|&i| &self.line_indexes[i]).collect();
+        let view = self.view(at, loc.path);
+        // The history of the file names most commits without a request.
+        if matches!(view, mail::View::Loading) {
+            return Vec::new();
+        }
+        (lines::commits(&chain, loc).into_iter())
+            .filter(|(_, id)| view.commit(id).is_none())
+            .take(NAMED)
+            .map(|(depth, id)| (trees[depth], id.to_string()))
+            .collect()
+    }
+    /// The trees whose history indexes can hold a commit that the line
+    /// index of `tree` names, in the order they are asked.
+    ///
+    /// A line index with a base names only commits that came after the
+    /// base, which are the commits of the history index of the same tree.
+    /// A complete line index names commits of any age. Those that the
+    /// history of a file does not list are mostly old ones, from before
+    /// the file was renamed or beyond the newest that are listed, so the
+    /// oldest history index is asked first: each index that is asked in
+    /// vain costs a request.
+    fn holders(&self, tree: usize) -> Vec<usize> {
+        if self.line_indexes[tree].base().is_some() {
+            return vec![tree];
+        }
+        let mut chain = self.chain(tree);
+        chain.reverse();
+        chain
+    }
     /// Moves the lookup from the search box forward: the bytes to fetch
     /// next, `html` when every index has been searched, or nothing.
     fn pump(&mut self) -> String {
@@ -597,12 +633,25 @@ impl Explorer {
             });
             return base.unwrap_or_default().into();
         }
-        if (41..=43).contains(&action) {
+        if (41..=43).contains(&action) || action == 47 || action == 48 {
             // The panel for the commits that last changed the selection in
             // the input: 41 names the commit whose line index still needs
             // bytes and, after a space, which bytes; 42 takes them; 43
-            // renders the panel.
-            let Some(loc) = self.resolve(&input) else {
+            // renders the panel. 47 lists what is to be fetched before the
+            // commits that the history of the file does not list can be
+            // named: a row for each shard, with the commit whose history
+            // index holds it, a commit to look up, and which bytes. 48
+            // takes the bytes of one row: its input is the first two
+            // fields of the row, a space and the selection.
+            let (asked, hash) = match action {
+                48 => {
+                    let mut fields = input.splitn(3, ' ');
+                    let asked = fields.next().zip(fields.next());
+                    (asked, fields.next().unwrap_or_default())
+                }
+                _ => (None, input.as_str()),
+            };
+            let Some(loc) = self.resolve(hash) else {
                 return String::new();
             };
             let at = self.at(loc.sha).unwrap();
@@ -611,6 +660,40 @@ impl Explorer {
             let trees = self.line_chain(at);
             fn chain<'a>(all: &'a [lines::Lines], trees: &[usize]) -> Vec<&'a lines::Lines> {
                 trees.iter().map(|&i| &all[i]).collect()
+            }
+            if action == 47 || action == 48 {
+                let wanted = self.unnamed(at, loc, &trees);
+                let ids: Vec<String> = wanted.iter().map(|(_, id)| id.clone()).collect();
+                if let Some((sha, id)) = asked {
+                    let bytes = std::mem::take(&mut self.buffer);
+                    let ok =
+                        (self.at(sha)).is_some_and(|i| self.histories[i].name(id, &ids, bytes));
+                    return if ok { "ready".into() } else { String::new() };
+                }
+                // One index after the other, until one holds the commit.
+                let mut rows: Vec<(usize, String, String)> = Vec::new();
+                for (tree, id) in &wanted {
+                    for i in self.holders(*tree) {
+                        if let Some(Some(_)) = self.histories[i].named(id) {
+                            break;
+                        }
+                        if let Some(need) = self.histories[i].need_commit(id) {
+                            if !rows.iter().any(|row| row.0 == i && row.2 == need) {
+                                rows.push((i, id.clone(), need));
+                            }
+                            break;
+                        }
+                    }
+                }
+                let rows = rows.into_iter().map(|(i, id, need)| {
+                    let first = self.histories[i].first();
+                    format!(
+                        "{} {id} {}\n",
+                        self.trees[i].sha,
+                        self.place(i, first, need)
+                    )
+                });
+                return rows.collect();
             }
             let missing = lines::need(&chain(&self.line_indexes, &trees), loc)
                 .map(|(i, range)| (trees[i], range));
@@ -628,6 +711,7 @@ impl Explorer {
                     loc,
                     &chain(&self.line_indexes, &trees),
                     &self.view(at, loc.path),
+                    &|id| (self.histories.iter()).find_map(|h| h.named(id).flatten()),
                 ),
                 _ => String::new(),
             };
@@ -931,6 +1015,10 @@ impl Explorer {
 /// The most history indexes that are read as one: a stable series and the
 /// releases that it continues.
 const CHAIN: usize = 8;
+
+/// The most commits of one selection that are looked up one by one, when
+/// the history of the file does not list them.
+const NAMED: usize = 12;
 
 /// Where a series stands in the version menu. A name that is no version
 /// number, such as `master`, is a branch that is ahead of every release and
@@ -1334,6 +1422,125 @@ mod tests {
         assert_eq!(lines_of(&panel, 2), "4–5");
         // A root of the wrong length is refused.
         assert_eq!(run(&mut app, 45, &release, b"kex-lines 1\n".to_vec()), "");
+    }
+
+    #[test]
+    fn commits_that_the_history_of_the_file_does_not_list_are_looked_up_by_their_ids() {
+        use kex_lines::index::{Blamed, By, build};
+        use mail::tests::{commit, id, index_of};
+        let (release, stable) = ("a".repeat(40), "b".repeat(40));
+        let dirs = "\t100 10 20\n";
+        let root = "README\t0 5 8 4 text\n";
+        // Commit 1 is in the release and changed README under its name.
+        // Commit 2 is in the release too, and commit 4 in the stable
+        // series, but neither is in the log of README: they changed the
+        // file under another name. Commit 3 is in no index, as a merge.
+        let at = |n: u8, time: i64, paths: &[&str]| {
+            let mut c = commit(n, &[], paths);
+            c.time = time;
+            c
+        };
+        let old = vec![at(2, 200, &[]), at(1, 100, &["README"])];
+        let new = vec![at(4, 400, &[])];
+        let (old_root, old_pack) = index_of(&release, None, old);
+        let (new_root, new_pack) = index_of(&stable, Some(&release), new);
+        // The line index of the stable commit is a complete one.
+        let by = |n: u8| By::Commit(id(n));
+        let runs = vec![(1, by(1)), (1, by(2)), (1, by(3)), (1, by(4))];
+        let built = build(
+            vec![Blamed {
+                path: "README".into(),
+                runs,
+            }],
+            1 << 20,
+        )
+        .unwrap();
+        let line_shards: Vec<&str> = built.shards.iter().map(|s| s.1.as_str()).collect();
+        let lens: Vec<usize> = line_shards.iter().map(|t| t.len()).collect();
+        let line_root = built.root(&stable, None, &lens).unwrap().write().unwrap();
+        let mut pack = vec![0; 1000];
+        let mut put = |shards: &str, root: &[u8]| {
+            pack.extend(shards.bytes());
+            pack.extend(root);
+            format!("{} {} {}", pack.len() - root.len(), root.len(), root.len())
+        };
+        let old_at = put(&old_pack, &old_root);
+        let new_at = put(&new_pack, &new_root);
+        let lines_at = put(&line_shards.concat(), line_root.as_bytes());
+        let fetch = |pieces: &str| -> Vec<u8> {
+            let numbers: Vec<usize> = pieces.split(':').map(|n| n.parse().unwrap()).collect();
+            assert_eq!(numbers[0], 0, "{pieces}");
+            pack[numbers[1]..numbers[1] + numbers[2]].to_vec()
+        };
+        let mut app = Explorer::new();
+        app.buffer = format!(
+            "kex 2 1048576\nlinux-9.9.y\t{stable}\t130 10 {0}\thistory:{new_at}\tlines:{lines_at}\nv9.9\t{release}\t130 10 {0}\thistory:{old_at}\n",
+            dirs.len()
+        )
+        .into();
+        assert_eq!(app.run(11), "ok");
+        let hash = format!("#/linux/{stable}/README:L1-L4");
+        let objects = [
+            (format!("{stable} dirs"), dirs),
+            (format!("{stable} list "), root),
+        ];
+        let objects: Vec<_> = objects.iter().map(|o| (o.0.as_str(), o.1)).collect();
+        assert!(settle(&mut app, 4, &hash, &objects).starts_with("source 0:"));
+        let run = |app: &mut Explorer, action: u32, text: &str, bytes: Vec<u8>| {
+            app.input = text.into();
+            app.buffer = bytes;
+            app.run(action)
+        };
+        for commit in [&stable, &release] {
+            let pieces = run(&mut app, 27, commit, Vec::new());
+            assert_eq!(run(&mut app, 28, commit, fetch(&pieces)), "ready");
+        }
+        let pieces = run(&mut app, 44, &stable, Vec::new());
+        assert_eq!(run(&mut app, 45, &stable, fetch(&pieces)), "ready");
+        let need = run(&mut app, 41, &hash, Vec::new());
+        let pieces = need.split_once(" pack ").unwrap().1;
+        assert_eq!(run(&mut app, 42, &hash, fetch(pieces)), "ready");
+        // Nothing is looked up before the history of the file is there: it
+        // names most commits without a request.
+        assert_eq!(run(&mut app, 47, &hash, Vec::new()), "");
+        while let Some(pieces) = (run(&mut app, 21, &hash, Vec::new())).strip_prefix("pack ") {
+            assert_eq!(run(&mut app, 22, &hash, fetch(pieces)), "ready");
+        }
+        // The history of the file names commit 1 alone. The others follow
+        // it by their IDs, in the order of their lines.
+        let place = |panel: &str, what: &str| panel.find(what).unwrap_or_else(|| panic!("{what}"));
+        let panel = run(&mut app, 43, &hash, Vec::new());
+        assert!(panel.contains("<span class='count'>4</span>"));
+        assert!(!panel.contains("subject 2 ") && !panel.contains("subject 4 "));
+        let ids = [2, 3, 4].map(|n| place(&panel, &format!("View commit {}", id(n))));
+        assert!(place(&panel, "subject 1 ") < ids[0] && ids.is_sorted());
+        // The oldest index is asked first: one shard holds all three IDs.
+        let mut asked = Vec::new();
+        loop {
+            let rows = run(&mut app, 47, &hash, Vec::new());
+            if rows.is_empty() {
+                break;
+            }
+            assert_eq!(rows.lines().count(), 1, "{rows}");
+            let fields: Vec<&str> = rows.trim_end().splitn(4, ' ').collect();
+            assert_eq!(fields[2], "pack");
+            let input = format!("{} {} {hash}", fields[0], fields[1]);
+            assert_eq!(run(&mut app, 48, &input, b"bad".to_vec()), "");
+            assert_eq!(run(&mut app, 48, &input, fetch(fields[3])), "ready");
+            asked.push(fields[0].to_string());
+        }
+        assert_eq!(asked, [release.clone(), stable.clone()]);
+        // Now the commits are in the order of their dates, the newest
+        // first, and the one that no index holds comes last.
+        let panel = run(&mut app, 43, &hash, Vec::new());
+        let order = [
+            place(&panel, "subject 4 "),
+            place(&panel, "subject 2 "),
+            place(&panel, "subject 1 "),
+            place(&panel, &format!("View commit {}", id(3))),
+        ];
+        assert!(order.is_sorted(), "{panel}");
+        assert!(!panel.contains(&format!("View commit {}", id(2))));
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub struct History {
     /// Where the first shard is in the pack of the published data, when
     /// the index is stored there and not in a pack of its own.
     first: Option<u64>,
+    /// Commits that were looked up by ID, for the lines they changed last.
+    /// `None` is a commit that this index does not hold.
+    named: Vec<(String, Option<Commit>)>,
 }
 
 /// What the Mailing list panel can show for a file.
@@ -109,6 +112,7 @@ impl History {
         self.root = root.filter(|r| r.commit == sha);
         self.shard = None;
         self.first = None;
+        self.named.clear();
         self.root.is_some()
     }
 
@@ -167,6 +171,45 @@ impl History {
             }
             _ => false,
         }
+    }
+
+    /// What looking up the commit `id` found: `None` before it was looked
+    /// up, `Some(None)` when this index does not hold it.
+    pub fn named(&self, id: &str) -> Option<Option<&Commit>> {
+        let found = self.named.iter().find(|(named, _)| named == id);
+        found.map(|(_, commit)| commit.as_ref())
+    }
+
+    /// The byte range of the pack to fetch before the commit `id` can be
+    /// named, or `None` when nothing is to be fetched: it was looked up,
+    /// or the index has no commit that starts as it does.
+    pub fn need_commit(&self, id: &str) -> Option<String> {
+        if self.named(id).is_some() {
+            return None;
+        }
+        self.root.as_ref()?.commit_shard(id).map(slice)
+    }
+
+    /// Takes the bytes [`History::need_commit`] asked for on behalf of
+    /// `id`, and looks up every commit of `ids` that the same shard holds.
+    pub fn name(&mut self, id: &str, ids: &[String], bytes: Vec<u8>) -> bool {
+        let Some(root) = &self.root else {
+            return false;
+        };
+        let span = root.commit_shard(id);
+        let shard = text(bytes)
+            .filter(|t| span.is_some_and(|s| s.size == t.len()))
+            .and_then(|t| Shard::parse(&t));
+        let Some(shard) = shard else {
+            return false;
+        };
+        for id in ids.iter().filter(|id| root.commit_shard(id) == span) {
+            if !self.named.iter().any(|(named, _)| named == id) {
+                let found = shard.commits.iter().find(|c| c.id == *id).cloned();
+                self.named.push((id.clone(), found));
+            }
+        }
+        true
     }
 
     pub fn view(&self, path: &str) -> View<'_> {
