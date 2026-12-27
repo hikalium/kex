@@ -184,7 +184,24 @@ fn digits_for(count: usize, per_shard: usize) -> usize {
 /// `commits` are newest first and carry all of their changed paths.
 /// `live` says whether a path exists in the release: only those get a log.
 pub fn build(
+    commits: Vec<Commit>,
+    live: &dyn Fn(&str) -> bool,
+    options: Options,
+) -> Result<Built, Error> {
+    build_after(commits, &[], live, options)
+}
+
+/// Builds every shard of an index that leaves out the commits of a base.
+///
+/// `older` are commits of the base, newest first, with the paths they
+/// changed among those that the release has and the base does not: a file
+/// that was removed before the base and came back after it. They are
+/// listed after `commits` in the logs of those paths, so that the log of
+/// such a file is whole. The base has no log for it to continue in. They
+/// are in no other shard: the index of the base holds them.
+pub fn build_after(
     mut commits: Vec<Commit>,
+    older: &[Commit],
     live: &dyn Fn(&str) -> bool,
     options: Options,
 ) -> Result<Built, Error> {
@@ -194,7 +211,7 @@ pub fn build(
     // Path logs: positions in `commits`, newest first.
     let mut logs: HashMap<&str, (usize, Vec<usize>)> = HashMap::new();
     let mut seen: HashSet<&str> = HashSet::new();
-    for (n, c) in commits.iter().enumerate() {
+    for (n, c) in commits.iter().chain(older).enumerate() {
         seen.clear();
         for t in &c.paths {
             if !live(&t.path) || !seen.insert(&t.path) {
@@ -227,7 +244,7 @@ pub fn build(
         }
         let mut positions = Vec::with_capacity(list.len());
         for n in list {
-            let c = &commits[n];
+            let c = (commits.get(n)).unwrap_or_else(|| &older[n - commits.len()]);
             let at = *local.entry(n).or_insert_with(|| {
                 let refs: Vec<Ref> = c
                     .refs
@@ -265,7 +282,7 @@ pub fn build(
         close(&mut shard, first)?;
     }
 
-    if let Some(c) = commits.iter().find(|c| !full_id(&c.id)) {
+    if let Some(c) = commits.iter().chain(older).find(|c| !full_id(&c.id)) {
         return Err(unwritable(&c.id));
     }
 
@@ -445,6 +462,29 @@ mod tests {
             build(twice, &|_| true, Options::default()),
             Err(Error::Duplicate(id(1)))
         );
+    }
+
+    #[test]
+    fn older_commits_are_listed_in_the_logs_alone() {
+        // The file `back` was removed before the base and added again by
+        // commit 5. Commits 2 and 1 of the base changed it before.
+        let commits = vec![commit(5, &[(Kind::Link, "m5@x")], &["back", "a"])];
+        let older = [
+            commit(2, &[(Kind::Link, "m2@x")], &["back"]),
+            commit(1, &[], &["back"]),
+        ];
+        let built = build_after(commits, &older, &|_| true, Options::default()).unwrap();
+        assert_eq!((built.commits, built.mails), (1, 1));
+        let shard = Shard::parse(&built.path_shards[0].1).unwrap();
+        let log = shard.path("back").unwrap();
+        assert_eq!(log.total, 3);
+        let ids: Vec<&str> = log.commits.iter().map(|&n| &*shard.commits[n].id).collect();
+        assert_eq!(ids, [id(5), id(2), id(1)]);
+        assert_eq!(shard.commits[log.commits[1]].mails(), ["m2@x"]);
+        assert_eq!(shard.path("a").unwrap().total, 1);
+        // The commits of the base are in its own index.
+        assert!(!built.commit_shards.iter().any(|text| text.contains(&id(2))));
+        assert!(!built.mail_shards.iter().any(|text| text.contains("m2@x")));
     }
 
     #[test]

@@ -111,6 +111,86 @@ fn rev_list(repo: &Path, rev: &str, not: Option<&str>) -> io::Result<Vec<String>
     Ok(text(cmd)?.lines().map(String::from).collect())
 }
 
+/// The non-merge commits reachable from `base` that changed one of
+/// `paths`, which is sorted, newest first, each with the paths of `paths`
+/// that it changed. Every such commit is listed, also one on a side branch
+/// whose change a merge did not take, as in the logs of the other paths.
+///
+/// Git answers this for a few paths, but takes many minutes for the
+/// thousands that a release adds, so the changed paths of every commit of
+/// the base are read here, as they are for an index without a base.
+fn older_commits(repo: &Path, base: &str, paths: &[&str]) -> io::Result<Vec<Commit>> {
+    let ids = rev_list(repo, base, None)?;
+    let parts: Vec<&[String]> = ids
+        .chunks(ids.len().div_ceil(8 * parallel::threads()).max(1))
+        .collect();
+    let found = parallel::map(parts.len(), |part| -> io::Result<_> {
+        let (changed, _) = read_paths(repo, parts[part])?;
+        let mut found = Vec::new();
+        for (id, mut touched) in parts[part].iter().zip(changed) {
+            touched.retain(|t| paths.binary_search(&t.path.as_str()).is_ok());
+            if !touched.is_empty() {
+                found.push((id.clone(), touched));
+            }
+        }
+        Ok(found)
+    });
+    let mut kept = Vec::new();
+    for part in found {
+        kept.extend(part?);
+    }
+    let ids: Vec<String> = kept.iter().map(|(id, _)| id.clone()).collect();
+    let objects = read_commits(repo, &ids)?;
+    let commits = kept.into_iter().zip(objects);
+    Ok(commits
+        .map(|((id, paths), (author, time, parsed))| Commit {
+            id,
+            time,
+            author,
+            subject: parsed.subject,
+            refs: parsed.refs,
+            paths,
+            more_paths: 0,
+        })
+        .collect())
+}
+
+/// The commits of `ids` as the index stores them.
+fn commits_of(repo: &Path, ids: &[String]) -> io::Result<(Vec<Commit>, usize)> {
+    // Comparing trees is most of the work, so the commits are spread over
+    // more Git processes than there are processors, which evens out runs
+    // of commits that change many paths. The messages are read meanwhile.
+    let parts: Vec<&[String]> = ids
+        .chunks(ids.len().div_ceil(8 * parallel::threads()).max(1))
+        .collect();
+    let (objects, changed) = thread::scope(|scope| {
+        let objects = scope.spawn(|| read_commits(repo, ids));
+        let changed = parallel::map(parts.len(), |part| read_paths(repo, parts[part]));
+        (objects.join().expect("the reader does not panic"), changed)
+    });
+    let objects = objects?;
+    let mut paths = Vec::with_capacity(ids.len());
+    let mut skipped = 0;
+    for part in changed {
+        let (changed, unprintable) = part?;
+        paths.extend(changed);
+        skipped += unprintable;
+    }
+    let mut commits: Vec<Commit> = Vec::with_capacity(ids.len());
+    for ((id, (author, time, parsed)), paths) in ids.iter().zip(objects).zip(paths) {
+        commits.push(Commit {
+            id: id.clone(),
+            time,
+            author,
+            subject: parsed.subject,
+            refs: parsed.refs,
+            paths,
+            more_paths: 0,
+        });
+    }
+    Ok((commits, skipped))
+}
+
 /// Text as Git stores it: UTF-8 when it is valid, Latin-1 otherwise.
 fn decode(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
@@ -492,37 +572,7 @@ fn run(a: &Args) -> io::Result<()> {
         start.elapsed().as_secs_f64()
     );
 
-    // Comparing trees is most of the work, so the commits are spread over
-    // more Git processes than there are processors, which evens out runs
-    // of commits that change many paths. The messages are read meanwhile.
-    let parts: Vec<&[String]> = ids
-        .chunks(ids.len().div_ceil(8 * parallel::threads()).max(1))
-        .collect();
-    let (objects, changed) = thread::scope(|scope| {
-        let objects = scope.spawn(|| read_commits(&a.repo, &ids));
-        let changed = parallel::map(parts.len(), |part| read_paths(&a.repo, parts[part]));
-        (objects.join().expect("the reader does not panic"), changed)
-    });
-    let objects = objects?;
-    let mut paths = Vec::with_capacity(ids.len());
-    let mut skipped = 0;
-    for part in changed {
-        let (changed, unprintable) = part?;
-        paths.extend(changed);
-        skipped += unprintable;
-    }
-    let mut commits: Vec<Commit> = Vec::with_capacity(ids.len());
-    for ((id, (author, time, parsed)), paths) in ids.iter().zip(objects).zip(paths) {
-        commits.push(Commit {
-            id: id.clone(),
-            time,
-            author,
-            subject: parsed.subject,
-            refs: parsed.refs,
-            paths,
-            more_paths: 0,
-        });
-    }
+    let (mut commits, skipped) = commits_of(&a.repo, &ids)?;
     println!(
         "Read messages and changed paths ({:.1}s); skipped {skipped} unprintable paths",
         start.elapsed().as_secs_f64()
@@ -533,12 +583,33 @@ fn run(a: &Args) -> io::Result<()> {
         println!("Copied {added} mail links from mainline commits");
     }
 
+    // A file that the release has and the base does not may have been in
+    // the history of the base all the same: removed, and added again
+    // since. Its older commits are in no log of the index of the base,
+    // which lists the files of the base alone, so they are listed here.
+    let mut older = Vec::new();
+    if let Some(base) = &base {
+        let before = live_paths(&a.repo, base)?;
+        let mut added: Vec<&str> = (live.difference(&before)).map(String::as_str).collect();
+        added.sort_unstable();
+        if !added.is_empty() {
+            older = older_commits(&a.repo, base, &added)?;
+        }
+        println!(
+            "{} files are not in the base; {} commits of the base changed them ({:.1}s)",
+            added.len(),
+            older.len(),
+            start.elapsed().as_secs_f64()
+        );
+    }
+
     let with_mail = commits.iter().filter(|c| !c.mails().is_empty()).count();
     let options = Options {
         per_path: a.per_path,
         ..Options::default()
     };
-    let built = build::build(commits, &|path| live.contains(path), options).map_err(other_from)?;
+    let built = build::build_after(commits, &older, &|path| live.contains(path), options)
+        .map_err(other_from)?;
     let (root_len, pack_len) = publish(&a.out, &commit, base, a.per_path, &built, a.data)?;
     println!(
         "{} commits ({with_mail} with a mail link), {} Message-IDs",
