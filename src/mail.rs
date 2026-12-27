@@ -189,31 +189,24 @@ pub(crate) fn commit_url(id: &str) -> String {
     format!("https://github.com/torvalds/linux/commit/{id}")
 }
 
-/// A lore search for `words`, as a URL that is safe in a quoted attribute.
-fn search_url(words: &str) -> String {
-    format!("https://lore.kernel.org/all/?q={}", lore::escape(words))
-}
-
 /// One commit as an article. `tail` is HTML to put at its end.
-pub(crate) fn entry(html: &mut String, c: &Commit, tail: &str) {
+///
+/// The title opens the mail the commit links to. A commit without a `Link:`
+/// has no mail that can be named, so its title opens the commit itself and
+/// never a search. With `mail`, the article reads as a mail: the line below
+/// the title names the sender, and the commit has a link of its own.
+pub(crate) fn entry(html: &mut String, c: &Commit, mail: bool, tail: &str) {
     let subject = escape(&c.subject);
     let mails = c.mails();
+    let commit = commit_url(&c.id);
     let (href, title) = match mails.first() {
         Some(id) => (lore::url(id), "Mail linked from the commit"),
-        None => (
-            search_url(&c.subject),
-            "No Link: in the commit; search lore for the subject",
-        ),
-    };
-    let mark = if mails.is_empty() {
-        "searchIcon"
-    } else {
-        "external"
+        None => (commit.clone(), "No Link: in the commit; view the commit"),
     };
     write!(
         html,
         "<article><a target='_blank' rel='noreferrer' title='{title}' href='{href}'>{subject}{}</a>",
-        icon(mark)
+        icon("external")
     )
     .unwrap();
     for (n, id) in mails.iter().enumerate().skip(1) {
@@ -225,15 +218,26 @@ pub(crate) fn entry(html: &mut String, c: &Commit, tail: &str) {
         )
         .unwrap();
     }
-    write!(
-        html,
-        "<a class='meta' target='_blank' rel='noreferrer' href='{}' title='Commit author and date · {}'>Commit: {} · {}</a>{tail}</article>",
-        commit_url(&c.id),
-        c.id,
-        escape(&c.author),
-        iso_date(c.time)
-    )
-    .unwrap();
+    let (author, date) = (escape(&c.author), iso_date(c.time));
+    if mail {
+        // `git am` takes the author and the author date from the mail.
+        write!(
+            html,
+            "<a class='meta' target='_blank' rel='noreferrer' href='{href}' title='Sender and date of the patch'>From: {author} · {date}</a>\
+             <a class='meta' target='_blank' rel='noreferrer' href='{commit}' title='View commit {}'>Commit {}</a>",
+            c.id,
+            &c.id[..12]
+        )
+        .unwrap();
+    } else {
+        write!(
+            html,
+            "<a class='meta' target='_blank' rel='noreferrer' href='{commit}' title='Commit author and date · {}'>Commit: {author} · {date}</a>",
+            c.id
+        )
+        .unwrap();
+    }
+    write!(html, "{tail}</article>").unwrap();
 }
 
 /// The Mailing list panel for the file at `loc`.
@@ -271,7 +275,7 @@ pub fn section(t: &Tree, loc: Location, view: &View) -> String {
                         attr(id)
                     )
                 });
-                entry(&mut html, c, &thread.unwrap_or_default());
+                entry(&mut html, c, true, &thread.unwrap_or_default());
             }
             if commits.len() > SHOWN {
                 html.push_str("</details>");
@@ -577,13 +581,17 @@ pub(crate) mod tests {
         assert!(html.contains("<span class='count'>30</span>"));
         assert_eq!(html.matches("<article>").count(), 30);
         assert!(html.contains("<details class='more'><summary>10 more commits</summary>"));
-        // Linked mails open on lore; commits without one search for the subject.
+        // Linked mails open on lore; commits without one open the commit, not a search.
         assert!(
             html.contains("href='https://lore.kernel.org/all/m%271@x/'>subject 28 &lt;&amp;&gt;")
         );
         assert!(html.contains("href='https://lore.kernel.org/all/m2@x/'>Mail 2</a>"));
-        assert!(html.contains("href='https://lore.kernel.org/all/?q=subject%2029%20%3C%26%3E'"));
-        assert!(html.contains("Commit: A &lt;b&gt; · 2023-09-08"));
+        assert!(html.contains("'>subject 29 &lt;&amp;&gt;") && !html.contains("?q=subject"));
+        assert!(html.contains(
+            "href='https://lore.kernel.org/all/m%271@x/' title='Sender and date of the patch'>From: A &lt;b&gt; · 2023-09-08"
+        ));
+        assert!(!html.contains("Commit: "));
+        assert_eq!(html.matches("'>Commit ").count(), 30);
         assert!(!html.contains("<b>") && !html.contains("m'1"));
     }
 
