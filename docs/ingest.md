@@ -129,15 +129,8 @@ GitHub Pages は、カスタムドメインを設定すると以前の `https://
 
 ## 画面を Cloudflare Pages から配信する
 
-公開ジョブ（Publish kex）は、変数に応じて画面を Cloudflare Pages にも送ります。データと同じシークレットを使います。
-
-| 変数 | 内容 |
-| --- | --- |
-| `KEX_UI_PAGES_PROJECT` | 画面を送る Pages のプロジェクトの名前。空の間は送らない |
-| `KEX_PAGE_URL` | 画面の URL（`https://<ホスト>/`）。設定すると、GitHub Pages には画面の代わりにこの URL へ移動するページを公開する |
+変数 `KEX_UI_PAGES_PROJECT` に Pages のプロジェクトの名前を設定すると、公開ジョブ（Publish kex）は画面をそのプロジェクトに送り、GitHub Pages には何も送りません。空の間は GitHub Pages に公開します。データと同じシークレットを使います。
 
 送信は [`deploy/wrangler/publish-page.sh`](../deploy/wrangler/publish-page.sh) が行います。プロジェクトがなければ作り、`target/pages` 全体をデプロイし、`pages.dev` のホストが新しい `app.js` を返すまで待ちます。Pages は `404.html` のないサイトを単一ページのアプリケーションとみなし、存在しないパスに `index.html` を 200 で返します。画面は索引のないリリースを 404 で見分けるので、このスクリプトは `404.html` を足します。
-
-`KEX_PAGE_URL` を設定した後の GitHub Pages には、[`deploy/moved.sh`](../deploy/moved.sh) が作る `index.html` と `404.html` だけが載ります。どちらもスクリプトで新しい URL へ移動し、`#` 以降を引き継ぎます。GitHub Pages からカスタムドメインを外すと `https://<所有者>.github.io/<リポジトリ>/` はこのページを返すので、以前のリンクは引き続き使えます。
 
 Cloudflare の Web Analytics は、Pages のプロジェクトの Metrics で有効にします。Cloudflare が次のデプロイから HTML に計測用のスクリプトを足します。

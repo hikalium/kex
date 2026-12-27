@@ -120,7 +120,7 @@ optional because they need the kernel history:
 ## Publishing
 
 - `.github/workflows/pages.yml` runs `make check` on every push to `main`
-  and publishes `target/pages/` to GitHub Pages.
+  and publishes `target/pages/` to Cloudflare Pages.
 - `.github/workflows/ingest.yml` runs daily. It adds the latest mainline
   and longterm commits and publishes the data. See `docs/ingest.md`.
 
