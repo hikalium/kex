@@ -6,6 +6,8 @@
 <link rel="icon" type="image/png" sizes="32x32" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAA6ElEQVR42mNgGGDASIpiST3b/8Soe37pMNHmMg36ECDW1+SGxoCHwOCNAkqDntioYCHWgGcXD6HwpfTtSJIftFHAQqoGmM9w+RhdfNCHwNCLgmcXDzEwbDGEYGTxVgYGBp/zIyAEGBiQfAoLBTJ8TrQD8KZqPBbD9BEqDxhxlYAfywOpGtT8neuxloij2ZARX+WDHP/cy/pR5L5GFZJcemKrnEajYOgURKTE+fBtkhFb1+NL9SQ54FnrZ9KKYLQaEu6gal7K24TEtPeetVIpEf7fbPCfgeEz1eIZEpIG/xl9LzAOukQ4CgCVwFXullWivwAAAABJRU5ErkJggg==">
 <link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' shape-rendering='crispEdges'%3E%3Cpath fill='%23192e3d' d='M11 1h10v2h3v3h2v10h2v3h2v6h-4v3h-4v2H10v-2H6v-3H2v-6h2v-3h2V6h2V3h3z'/%3E%3Cpath fill='white' d='M10 7h4v2h4V7h4v8h2v4h1v6h-4v2H11v-2H7v-6h1v-4h2z'/%3E%3Cpath fill='%23192e3d' d='M12 9h2v3h-2zm6 0h2v3h-2z'/%3E%3Cpath fill='%23ffb330' d='M13 12h6v2h-2v1h-2v-1h-2zM7 26h6v4H5v-2h2zm12 0h6v2h2v2h-8z'/%3E%3Cpath fill='%230aa58e' d='M6 16h20v3H14v4h-4v-4H6z'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
+<!-- The stored theme is set before the first paint, so that the page does not flash in the other one. -->
+<script>try { if (localStorage.getItem('kex:theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
   <symbol id="searchIcon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
   <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 21V4q0-1 1-1h10q1 0 1 1v17l-6-4z"/></symbol>
@@ -25,12 +27,14 @@
   <symbol id="x" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
   <symbol id="codeIcon" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
   <symbol id="refs" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="13" r="2.5"/><path d="M6 8v8m0-9q0 6 6 6h3"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2m0 15v2M2.5 12h2m15 0h2M5.3 5.3l1.4 1.4m10.6 10.6 1.4 1.4m0-13.4-1.4 1.4M6.7 17.3l-1.4 1.4"/></symbol>
   <symbol id="mail" viewBox="0 0 24 24"><rect x="2" y="4.5" width="20" height="15" rx="2"/><path d="m3 6 9 7 9-7"/></symbol>
 </svg>
 <header>
   <a href="#" class="brand" aria-label="kex home">
     <svg viewBox="0 0 32 32" shape-rendering="crispEdges" aria-hidden="true">
-      <path fill="#192e3d" d="M11 1h10v2h3v3h2v10h2v3h2v6h-4v3h-4v2H10v-2H6v-3H2v-6h2v-3h2V6h2V3h3z"/>
+      <path class="body" d="M11 1h10v2h3v3h2v10h2v3h2v6h-4v3h-4v2H10v-2H6v-3H2v-6h2v-3h2V6h2V3h3z"/>
       <path fill="white" d="M10 7h4v2h4V7h4v8h2v4h1v6h-4v2H11v-2H7v-6h1v-4h2z"/>
       <path fill="#192e3d" d="M12 9h2v3h-2zm6 0h2v3h-2z"/>
       <path fill="#ffb330" d="M13 12h6v2h-2v1h-2v-1h-2zM7 26h6v4H5v-2h2zm12 0h6v2h2v2h-8z"/>
@@ -42,6 +46,7 @@
     <button id="bookmarks" disabled title="Bookmarks"><svg><use href="#bookmark"/></svg><span>Bookmarks</span></button>
     <button id="helpButton" title="Help and shortcuts"><svg><use href="#help"/></svg></button>
     <a href="https://github.com/hikalium/kex" title="kex on GitHub" target="_blank" rel="noreferrer"><svg><use href="#github"/></svg></a>
+    <button id="theme" role="switch" aria-checked="true" aria-label="Dark mode" title="Dark mode"><span><svg><use href="#moon"/></svg><svg><use href="#sun"/></svg></span></button>
   </div>
   <div id="saved" class="popup" hidden></div>
   <div id="choices" class="popup" hidden aria-label="Definitions"></div>
@@ -56,6 +61,7 @@
   <p><b>Code.</b> Click a name to open its definition. When several places define it, choose from the list, which gives the kind and the #if condition of each. Context then counts the lines that mention the name, and “Show the lines” lists them file by file. Use the line field and Enter to jump within a file. A large file first shows 2,048 lines around the selection, and the rest follows as you scroll.</p>
   <p><b>Context.</b> “Last changed by” names the commits that last changed the selected lines. “Mailing list” lists the commits that changed the file, with the titles, senders and dates of their patches: a title opens the linked mail on lore, or the commit itself when the commit links no mail, and “Show thread” lists the replies and the other versions of the series. “Maintainers” shows the sections of MAINTAINERS that match the file.</p>
   <p><b>Sharing.</b> Click a line number, then Shift + click another in the same file (the same excerpt on the v6.6 sample) to select a range. Copy link pins the commit, file and lines. Bookmarks stay in this browser.</p>
+  <p><b>Colors.</b> The switch at the top right changes between the dark and the light theme. The page starts in the dark one, and the choice stays in this browser.</p>
   <p><kbd>/</kbd> Search &nbsp; <kbd>↑</kbd> <kbd>↓</kbd> Choose &nbsp; <kbd>Enter</kbd> Open &nbsp; <kbd>Esc</kbd> Close</p>
   <p>Linux · GPL-2.0 · <a href="https://github.com/torvalds/linux" target="_blank" rel="noreferrer">Upstream source</a></p>
 </dialog>

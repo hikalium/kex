@@ -21,6 +21,8 @@ function dismiss() {
   results.hidden = saved.hidden = choices.hidden = true;
   query.blur();
 }
+// index.html has already set the theme that the browser stored; dark is the default.
+$('#theme').ariaChecked = document.documentElement.dataset.theme !== 'light';
 function bookmarks() {
   try {
     const list = JSON.parse(localStorage.getItem('kex:bookmarks'));
@@ -967,6 +969,15 @@ document.addEventListener('click', async e => {
       wrap = $('#code').classList.toggle('wrap');
       target.ariaPressed = wrap;
       $('.selected')?.scrollIntoView({block:'center'}); break;
+    case 'theme': {
+      const dark = target.ariaChecked !== 'true';
+      if (dark) delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = 'light';
+      target.ariaChecked = dark;
+      // Without storage the choice holds until the page is closed.
+      try { localStorage.setItem('kex:theme', dark ? 'dark' : 'light'); } catch {}
+      break;
+    }
     case 'save': {
       const list = new Set(bookmarks()), hash = $('#source').dataset.hash;
       const add = !list.delete(hash);
