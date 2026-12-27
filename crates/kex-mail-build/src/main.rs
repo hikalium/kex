@@ -39,7 +39,8 @@ Usage: kex-mail-build extract --repo <git dir> --list <name> --epoch <n>
        kex-mail-build covers --state <dir> --ids <file> [--missing <file>]
 
 extract  reads the mails that one epoch of a list gained since the last run
-         and adds their header fields to <state>/<name>.<n>.z
+         and adds their header fields to <state>/<name>.<n>.z, which
+         continues in <name>.<n>.z.1 and so on once it passes 16 MiB
 fetch    clones the epochs of a list from the archive into <work>, one at
          a time, runs extract on each and removes the clone. It starts
          with the newest epoch and stops after the first one whose mails
@@ -64,6 +65,9 @@ covers   counts how many of the Message-IDs in <file>, one per line, each
 
 /// The first line of a state file starts with this.
 const STATE: &str = "kex-mail-extract 1";
+/// Largest part of a compressed state file, in bytes (16 MiB). The data
+/// site takes no file over 25 MiB.
+const MAX_PART: usize = 16 << 20;
 /// Largest decompressed state file `index` accepts, in bytes.
 const MAX_STATE: usize = 4 << 30;
 /// A sender's clock may be this far from the archive's, in seconds, before
@@ -164,8 +168,33 @@ impl State {
         (words.next().is_none() && source.valid()).then_some(state)
     }
 
+    /// Where part `n` of a state file is: the file itself for 0, and the
+    /// file's name with `.<n>` after it for the parts that follow.
+    fn part(path: &Path, n: usize) -> PathBuf {
+        if n == 0 {
+            return path.to_path_buf();
+        }
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".{n}"));
+        name.into()
+    }
+
+    /// The compressed bytes of a state file: its parts in order, up to the
+    /// first one that is not there.
+    fn packed(path: &Path) -> io::Result<Vec<u8>> {
+        let mut packed = fs::read(path)?;
+        for n in 1.. {
+            match fs::read(State::part(path, n)) {
+                Ok(bytes) => packed.extend(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(packed)
+    }
+
     fn read(path: &Path) -> io::Result<State> {
-        let packed = fs::read(path)?;
+        let packed = State::packed(path)?;
         let bytes = decompress_to_vec_zlib_with_limit(&packed, MAX_STATE)
             .map_err(|e| other(format!("{}: {e}", path.display())))?;
         String::from_utf8(bytes)
@@ -174,17 +203,38 @@ impl State {
             .ok_or_else(|| other(format!("{}: malformed state file", path.display())))
     }
 
-    /// Writes the file under a temporary name first, so that a run that
-    /// stops halfway leaves the old state in place.
     fn write(&self, dir: &Path) -> io::Result<()> {
+        self.write_parts(dir, MAX_PART)
+    }
+
+    /// Writes the compressed state in parts of at most `max` bytes, so
+    /// that no file outgrows what the site may hold however many mails an
+    /// epoch has. Each part is written under a temporary name first, and
+    /// the first part, which names the others by being there, is put in
+    /// place last. A run that stops between two parts leaves parts of two
+    /// states, which do not decompress, so the mix is refused when read.
+    fn write_parts(&self, dir: &Path, max: usize) -> io::Result<()> {
         let text = format!(
             "{STATE} {} {} {}\n{}",
             self.list, self.epoch, self.head, self.lines
         );
+        let packed = compress_to_vec_zlib(text.as_bytes(), 6);
         let path = State::path(dir, &self.list, self.epoch);
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, compress_to_vec_zlib(text.as_bytes(), 6))?;
-        fs::rename(tmp, path)
+        let parts: Vec<&[u8]> = packed.chunks(max).collect();
+        for (n, bytes) in parts.iter().enumerate().rev() {
+            fs::write(&tmp, bytes)?;
+            fs::rename(&tmp, State::part(&path, n))?;
+        }
+        // The parts a longer state left behind.
+        for n in parts.len().. {
+            match fs::remove_file(State::part(&path, n)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1026,5 +1076,58 @@ mod tests {
         ] {
             assert!(State::parse(&bad).is_none(), "{bad:?}");
         }
+    }
+    #[test]
+    fn splits_state_files_into_parts() {
+        let dir = std::env::temp_dir().join(format!("kex-mail-parts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state = |mails: usize| State {
+            list: "lkml".into(),
+            epoch: 3,
+            head: "a".repeat(40),
+            // Lines that do not compress to nothing.
+            lines: (0..mails)
+                .map(|n| format!("{n}\t{:x}@x\t\t\t\n", hash(&n.to_string())))
+                .collect(),
+        };
+        let path = State::path(&dir, "lkml", 3);
+        let sizes = || -> Vec<u64> {
+            (0..)
+                .map_while(|n| fs::metadata(State::part(&path, n)).ok())
+                .map(|meta| meta.len())
+                .collect()
+        };
+
+        let long = state(4000);
+        long.write_parts(&dir, 1000).unwrap();
+        let parts = sizes();
+        assert!(parts.len() > 2, "{parts:?}");
+        assert!(parts.iter().all(|&size| size <= 1000), "{parts:?}");
+        assert!(parts[..parts.len() - 1].iter().all(|&size| size == 1000));
+        assert_eq!(State::read(&path).unwrap().lines, long.lines);
+        // The parts are not state files of their own.
+        assert_eq!(states(&dir).unwrap().len(), 1);
+
+        // A part that is missing or belongs to another state is refused.
+        let last = State::part(&path, parts.len() - 1);
+        let bytes = fs::read(&last).unwrap();
+        fs::remove_file(&last).unwrap();
+        assert!(State::read(&path).is_err());
+        fs::write(&last, vec![0; bytes.len()]).unwrap();
+        assert!(State::read(&path).is_err());
+
+        // A shorter state leaves no part of the longer one behind, and a
+        // state under the limit is one file, as before.
+        let short = state(2000);
+        short.write_parts(&dir, 1000).unwrap();
+        assert!(sizes().len() < parts.len());
+        assert_eq!(State::read(&path).unwrap().lines, short.lines);
+        short.write(&dir).unwrap();
+        assert_eq!(sizes().len(), 1);
+        assert_eq!(State::read(&path).unwrap().lines, short.lines);
+        let names: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
