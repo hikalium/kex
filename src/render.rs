@@ -183,7 +183,11 @@ fn row(
         ..loc
     }
     .url();
-    write!(html,"<div class='line {selected}' data-part='{part}'><a class='num' href='{url}' title='Shift + click to select a range'>{n}</a><code>").unwrap();
+    write!(
+        html,
+        "<div class='line {selected}' data-part='{part}'><a class='num' href='{url}'>{n}</a><code>"
+    )
+    .unwrap();
     if line.len() > 8192 || !(loc.path.ends_with(".c") || loc.path.ends_with(".h")) {
         html.push_str(&escape(line));
     } else {

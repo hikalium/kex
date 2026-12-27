@@ -902,7 +902,7 @@ document.addEventListener('keydown', e => {
 $('#bookmarks').onclick = () => {
   const open = saved.hidden;
   dismiss();
-  saved.innerHTML = '<h3>Bookmarks</h3>' + (bookmarks().map(hash => run(3, hash)).join('') || '<p>Use the bookmark icon beside Copy link to save a selection.</p>');
+  saved.innerHTML = '<h3>Bookmarks</h3>' + (bookmarks().map(hash => run(3, hash)).join('') || '<p>No bookmarks</p>');
   saved.hidden = !open;
 };
 $('#helpButton').onclick = () => $('#guide').showModal();

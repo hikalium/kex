@@ -114,7 +114,6 @@ article svg {width:13px; height:13px; color:var(--sub); margin-left:6px}
 footer {height:34px; padding:0 20px; background:var(--soft); border-top:1px solid var(--line); gap:22px; color:var(--sub); font-size:12px; flex:none}
 footer i {width:7px; height:7px; background:#109988; border-radius:50%}
 footer>span {flex:none}
-footer>span:last-child {margin-left:auto}
 #position {font-family:var(--mono); flex:0 1 auto; display:block; padding-left:22px; border-left:1px solid #d9e1e7}
 dialog {padding:24px; max-width:min(510px,94vw); line-height:1.65}
 #guide {max-width:min(640px,94vw); max-height:94vh; overflow:auto}
@@ -137,7 +136,7 @@ dialog input {width:100%; padding:8px; border:1px solid var(--line)}
   nav {display:none; position:absolute; inset:0 auto 0 0; z-index:2; box-shadow:6px 0 20px #21344816}
   .show-tree nav {display:flex}
   .show-tree #files {position:absolute; z-index:3; background:#e0f3f0; top:9px; left:230px}
-  footer>span:last-child,.actions span {display:none}
+  .actions span {display:none}
   header {gap:20px; padding:0 14px}
 }
 @media(max-width:640px){
