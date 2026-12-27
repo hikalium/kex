@@ -97,6 +97,35 @@ fn prints_whole_files_ranges_context_and_json() {
 }
 
 #[test]
+fn answers_help_and_version_without_data_and_says_what_is_wrong() {
+    let nowhere = std::env::temp_dir().join("kex-cli-no-such-data");
+    for args in [&["--help"][..], &["-h"], &["help"], &["cat", "--help"]] {
+        let (code, out, err) = kex(&nowhere, args);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, kex_cli::USAGE, ""));
+    }
+    for args in [&["--version"][..], &["-V"]] {
+        let (code, out, _) = kex(&nowhere, args);
+        assert_eq!(code, 0);
+        assert_eq!(out, format!("kex {}\n", env!("CARGO_PKG_VERSION")));
+    }
+    // A mistake is named in two lines; only the bare command prints the help.
+    let (code, out, err) = kex(&nowhere, &["frobnicate"]);
+    assert_eq!((code, out.as_str()), (2, ""));
+    assert_eq!(
+        err,
+        "kex: unknown command or wrong arguments: frobnicate\nTry 'kex --help' for the commands.\n"
+    );
+    let (code, _, err) = kex(&nowhere, &[]);
+    assert_eq!(code, 2);
+    assert!(err.starts_with("kex: a command is required\n") && err.contains(kex_cli::USAGE));
+    // A directory without data is named, with the ways to name another.
+    let (code, out, err) = kex(&nowhere, &["revs"]);
+    assert_eq!((code, out.as_str()), (3, ""));
+    assert!(err.contains("no kex data in") && err.contains("kex-cli-no-such-data"));
+    assert!(err.contains("--data or $KEX_DATA"), "{err}");
+}
+
+#[test]
 fn separates_no_match_usage_and_data_errors() {
     let dir = site("codes");
     for args in [

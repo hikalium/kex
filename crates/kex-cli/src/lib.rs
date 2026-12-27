@@ -20,6 +20,7 @@ pub const USAGE: &str = "\
 kex - read published kex data
 
 Usage: kex [--data <dir or URL>] [--json] <command>
+       kex --help | --version
 
 Commands:
   revs                      list published commits, the latest of each name first
@@ -451,15 +452,26 @@ fn open(data: &str) -> Result<Box<dyn Store>, Error> {
             let cert_file = std::env::var("SSL_CERT_FILE").ok();
             Box::new(http::Http::new(data, cert_file.as_deref())?)
         } else {
+            // The default is a directory of a kex checkout, which is not
+            // there when the command runs anywhere else.
+            if !std::path::Path::new(data).join("releases").is_file() {
+                return Err(Error::Data(format!(
+                    "no kex data in {data}: name a directory that kex-build wrote, or the \
+                     URL where one is served, with --data or $KEX_DATA"
+                )));
+            }
             Box::new(Directory(data.into()))
         },
     )
 }
 
 fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome {
-    let mut flags = args.iter().take_while(|a| *a != "--");
-    if flags.any(|a| a == "-h" || a == "--help") {
+    let flags = || args.iter().take_while(|a| *a != "--");
+    if flags().any(|a| a == "-h" || a == "--help") || args == ["help"] {
         return Ok(out.write_all(USAGE.as_bytes())?);
+    }
+    if flags().any(|a| a == "-V" || a == "--version") {
+        return Ok(writeln!(out, "kex {}", env!("CARGO_PKG_VERSION"))?);
     }
     let o = options(args, env)?;
     let words: Vec<&str> = o.words.iter().map(String::as_str).collect();
@@ -516,8 +528,14 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
 pub fn run(args: &[String], env: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match dispatch(args, env, out) {
         Ok(()) => 0,
-        Err(Failure::Usage(message)) => {
+        // A command line without a command gets the whole help. Any other
+        // mistake gets its message, which the help would push out of view.
+        Err(Failure::Usage(message)) if args.is_empty() => {
             let _ = writeln!(err, "kex: {message}\n\n{USAGE}");
+            2
+        }
+        Err(Failure::Usage(message)) => {
+            let _ = writeln!(err, "kex: {message}\nTry 'kex --help' for the commands.");
             2
         }
         Err(Failure::Query(e @ Error::NotFound(_))) => {
