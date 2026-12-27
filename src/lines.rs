@@ -310,7 +310,7 @@ pub fn section<'a>(
         let lines = range_links(loc, &change.ranges);
         let id = change.commit.unwrap();
         match commit {
-            Some(c) => entry(&mut html, c, false, &lines),
+            Some(c) => entry(&mut html, c, &lines),
             None => write!(
                 html,
                 "<article><a target='_blank' rel='noreferrer' title='View commit {id}' href='{}'>Commit {}{}</a>{lines}</article>",

@@ -16,6 +16,8 @@ use std::fmt::Write;
 const KEPT: usize = 8;
 /// Most days read for the versions of one series.
 const DAYS: usize = 8;
+/// Single mails whose headers are kept.
+const KNOWN: usize = 512;
 /// Mails of a thread that are listed.
 const LISTED: usize = 200;
 
@@ -50,6 +52,9 @@ pub struct Index {
     /// such mail.
     thread: Option<Vec<Message>>,
     versions: Option<Vec<Version>>,
+    /// Mails that were looked up one by one, oldest first. `None` for a
+    /// mail the index does not have.
+    known: Vec<(String, Option<Message>)>,
 }
 
 impl Index {
@@ -69,6 +74,77 @@ impl Index {
         Some((at, format!("s {} {}", span.offset, span.size)))
     }
 
+    /// The thread of the mail `id` from the shards that are held, or what
+    /// to fetch first. Empty when the index has no such mail.
+    fn find(&self, place: At, id: &str) -> Result<Vec<Message>, Step> {
+        let Some(root) = &self.root else {
+            return Err(Step::Need(vec![(place, "root".into())]));
+        };
+        let wait = |span: Span| match Self::need(root, place, span) {
+            Some(need) => Step::Need(vec![need]),
+            None => Step::Invalid,
+        };
+        // An empty shard of IDs: the index has no such mail.
+        let Some(ids) = root.id_shard(id) else {
+            return Ok(Vec::new());
+        };
+        let text = self.shard(ids).ok_or_else(|| wait(ids))?;
+        let days = find_days(text, hash(id), root.id_digits).ok_or(Step::Invalid)?;
+        for day in days {
+            let Some(span) = root.day_shard(day) else {
+                continue;
+            };
+            let text = self.shard(span).ok_or_else(|| wait(span))?;
+            let rows = parse_day(text).ok_or(Step::Invalid)?;
+            if let Some(mails) = thread(&rows, id) {
+                return Ok(mails);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Moves the lookup of the one mail `id` forward, apart from the thread
+    /// that [`Index::step`] looks up. On `Ready`, [`Index::line`] has the
+    /// sender, the date and the subject of the mail.
+    pub fn mail(&mut self, place: At, id: &str) -> Step {
+        if self.place != Some(place) {
+            *self = Self {
+                place: Some(place),
+                ..Self::default()
+            };
+        }
+        if self.known.iter().any(|(known, _)| known == id) {
+            return Step::Ready;
+        }
+        match self.find(place, id) {
+            Ok(mails) => {
+                if self.known.len() == KNOWN {
+                    self.known.remove(0);
+                }
+                let mail = mails.into_iter().find(|mail| mail.id == id);
+                self.known.push((id.into(), mail));
+                Step::Ready
+            }
+            Err(step) => step,
+        }
+    }
+
+    /// What the link to the mail `id` says: the `From:`, the date and the
+    /// subject of the mail itself. Empty when the mail was not looked up or
+    /// the index does not have it.
+    pub fn line(&self, id: &str) -> String {
+        let mail = self.known.iter().find(|(known, _)| known == id);
+        let Some(mail) = mail.and_then(|(_, mail)| mail.as_ref()) else {
+            return String::new();
+        };
+        format!(
+            "From: {} · {} · {}",
+            escape(&mail.from),
+            iso_date(mail.time),
+            escape(&mail.subject)
+        )
+    }
+
     /// Moves the lookup of the thread of mail `id` forward. `place` is
     /// where the release list says the root of the index is. On `Ready`,
     /// [`Index::thread`] has the answer.
@@ -83,42 +159,20 @@ impl Index {
             self.id = id.into();
             (self.thread, self.versions) = (None, None);
         }
+        if self.thread.is_none() {
+            match self.find(place, id) {
+                Ok(found) => self.thread = Some(found),
+                Err(step) => return step,
+            }
+        }
         let Some(root) = &self.root else {
-            return Step::Need(vec![(place, "root".into())]);
+            return Step::Invalid;
         };
         // A shard that is not held yet, as the next thing to fetch.
         let wait = |span: Span| match Self::need(root, place, span) {
             Some(need) => Step::Need(vec![need]),
             None => Step::Invalid,
         };
-        if self.thread.is_none() {
-            // An empty shard of IDs: the index has no such mail.
-            let mut found = Vec::new();
-            if let Some(ids) = root.id_shard(id) {
-                let Some(text) = self.shard(ids) else {
-                    return wait(ids);
-                };
-                let Some(days) = find_days(text, hash(id), root.id_digits) else {
-                    return Step::Invalid;
-                };
-                for day in days {
-                    let Some(span) = root.day_shard(day) else {
-                        continue;
-                    };
-                    let Some(text) = self.shard(span) else {
-                        return wait(span);
-                    };
-                    let Some(rows) = parse_day(text) else {
-                        return Step::Invalid;
-                    };
-                    if let Some(mails) = thread(&rows, id) {
-                        found = mails;
-                        break;
-                    }
-                }
-            }
-            self.thread = Some(found);
-        }
         if self.versions.is_none() {
             let head = self.thread.as_ref().and_then(|t| t.first());
             let key = head.and_then(|head| subject::series(&head.from, &head.subject));
@@ -381,6 +435,42 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reads_the_sender_the_date_and_the_subject_of_one_mail() {
+        let first = 5000;
+        let (pack, place) = publish(records(), first);
+        let mut index = Index::default();
+        assert_eq!(index.line("re@x"), "");
+        let mut rounds = 0;
+        let mut ask = |index: &mut Index, id: &str| loop {
+            match index.mail(place, id) {
+                Step::Ready => break,
+                Step::Invalid => panic!("invalid"),
+                Step::Need(objects) => {
+                    for (at, token) in objects {
+                        rounds += 1;
+                        let from = (at.offset - first) as usize;
+                        let bytes = pack[from..from + at.packed as usize].to_vec();
+                        assert!(index.deliver(&token, bytes), "{token}");
+                    }
+                }
+            }
+        };
+        ask(&mut index, "re@x");
+        let line = index.line("re@x");
+        assert!(
+            line.starts_with("From: ") && line.contains("&lt;") && line.contains(" · 1970-01-")
+        );
+        assert!(!line.contains('<'), "{line}");
+        // A mail the index lacks is remembered as missing, and says nothing.
+        ask(&mut index, "nobody@x");
+        assert_eq!(index.line("nobody@x"), "");
+        assert_eq!(index.mail(place, "nobody@x"), Step::Ready);
+        // The thread that was looked up stays apart from the single mails.
+        assert_eq!(index.thread(), "");
+        let _ = rounds;
     }
 
     #[test]

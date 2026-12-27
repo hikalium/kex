@@ -652,6 +652,12 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
   const subjects = id => p.locator(`${thread}[data-id="${id}"] a`).evaluateAll(all => all.map(a => a.textContent.split(' · ').pop()));
   // A patch that was posted twice: the commit links the second posting.
   const second = '20240809092240.6921-1-kprateek.nayak@amd.com';
+  // The link to a mail names the sender, the date and the subject of the mail itself,
+  // and the line of the commit names the author of the commit.
+  const linked = `#mails article a.meta[href="https://lore.kernel.org/all/${second}/"]`;
+  await p.waitForSelector(`${linked}:has-text("From:")`);
+  assert.equal(await p.textContent(linked), 'From: Sample Sender <sender@example.org> · 2024-08-09 · [PATCH v2] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()');
+  assert.match(await p.textContent(`#mails article:has(${linked.slice(15)}) a.meta:has-text("Commit:")`), /^Commit: .+ · \d{4}-\d\d-\d\d$/);
   await p.click(open(second));
   await p.waitForSelector(`${thread}[data-id="${second}"] a`);
   assert.deepEqual((await subjects(second)).map(s => s.slice(0, 14)), ['[PATCH v2] sch', 'Re: [PATCH v2]']);
@@ -700,6 +706,7 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
   });
   await bare.goto(origin + '/?tracking=discard' + start);
   await bare.waitForSelector('#mails article .thread-open', {state:'attached'});
+  assert.equal(await bare.textContent('#mails article a[data-mail]'), 'Mail');
   assert.equal(await bare.locator('#mails .thread-open').first().isVisible(), false);
 });
 

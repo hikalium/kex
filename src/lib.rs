@@ -534,6 +534,31 @@ impl Explorer {
                 && self.histories[at].install_at(self.trees[at].sha, bytes, root.offset);
             return if ok { "ready".into() } else { String::new() };
         }
+        if action == 70 || action == 71 {
+            // The headers of the one mail whose Message-ID is in the input,
+            // from the mail index: 70 answers like 59, and 71 gives what
+            // the link to the mail says, or nothing for a mail the index
+            // does not have.
+            if action == 71 {
+                return self.threads.line(&input);
+            }
+            let index = self
+                .mails
+                .and_then(|(at, root)| Some((self.trees[at].catalog.as_ref()?, root)));
+            let Some((index, root)) = index else {
+                return "unavailable".into();
+            };
+            if !kex_history::lore::valid(&input) {
+                return String::new();
+            }
+            return match self.threads.mail(root, &input) {
+                threads::Step::Need(objects) => objects.iter().fold("want".into(), |want, o| {
+                    format!("{want}\n{}\tmail {}", index.pieces(o.0), o.1)
+                }),
+                threads::Step::Ready => "ready".into(),
+                threads::Step::Invalid => "invalid".into(),
+            };
+        }
         if action == 59 || action == 60 {
             // The thread of the mail whose Message-ID is in the input, from
             // the mail index, which is the same for every commit. 59

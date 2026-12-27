@@ -329,6 +329,7 @@ function expand(folder) {
   }).finally(() => folder.ariaBusy = null);
 }
 main.addEventListener('toggle', e => {
+  if (e.target.matches?.('details.more')) mails();
   if (e.target.id === 'maintainers') {
     // Once opened, the section is filled for every file that is shown.
     maintained = e.target.open;
@@ -656,6 +657,40 @@ async function discussion(button) {
     console.error(error);
   }
 }
+// A link to a mail says what the mail index has for that mail: its sender, its date
+// and its subject. The panels are drawn again as their data arrives, so every link
+// that is in the page and not inside a folded list is filled, one mail at a time.
+const headers = new Map();
+let heading = false;
+async function mails() {
+  if (heading || !document.body.classList.contains('threads')) return;
+  heading = true;
+  try {
+    for (;;) {
+      const link = [...main.querySelectorAll('a[data-mail]')].find(a => !a.closest('details.more:not([open])'));
+      if (!link) break;
+      const id = link.dataset.mail;
+      if (!headers.has(id)) {
+        try {
+          headers.set(id, await settle(70, id) === 'ready' ? run(71, id) : '');
+        } catch (error) {
+          // The link keeps its plain name, and is asked about again when the panel is drawn again.
+          console.error(error);
+        }
+      }
+      for (const a of main.querySelectorAll('a[data-mail]')) {
+        if (a.dataset.mail !== id) continue;
+        delete a.dataset.mail;
+        // The answer is HTML that Wasm escaped.
+        if (headers.get(id)) a.innerHTML = headers.get(id);
+        else if (headers.has(id)) a.textContent += ' · not in the mail index';
+      }
+    }
+  } finally {
+    heading = false;
+  }
+}
+new MutationObserver(mails).observe(main, {childList:true, subtree:true});
 // Fills the Maintainers section: fetches the MAINTAINERS file of the commit
 // when Wasm does not hold it yet.
 let maintained = false;
