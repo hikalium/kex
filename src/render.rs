@@ -572,11 +572,23 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
         String::new()
     };
     let range = url.rsplit_once(':').unwrap().1;
+    // The commit whose tree is shown. It is named with its version, so that
+    // it is not read as the commit that last changed the file: those are in
+    // the Context, under Last changed by.
+    let shown = format!(
+        "<a title='The tree shown: {} at commit {}. The commits that changed this file are in the Context.' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{}'>{}{} @ {}</a>",
+        escape(t.version),
+        t.sha,
+        t.sha,
+        icon("branch"),
+        escape(t.version),
+        t.sha.get(..10).unwrap_or(t.sha),
+    );
     format!(
         r#"{nav}    <section id='source' data-hash='{url}' data-version='{}' data-path='{}' data-range='{range}' data-words='{}'>
     <div class='bar'><button id='files' title='Toggle files'>{}</button><div class='crumbs'>{crumbs}</div><button id='save' title='Bookmark selection'>{}</button><button id='copy' aria-label='Copy link' title='Copy link'>{}<span>Copy link</span></button><button id='info' title='Toggle context'>{}</button></div>
     <div class='tools'>{outline}{jump}
-    <a title='View commit {}' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/commit/{}'>{}{}</a><button id='wrap' aria-pressed='false' title='Wrap lines'>{}</button><a title='Full file on GitHub' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/blob/{}/{}#{range}'>{}</a></div>
+    {shown}<button id='wrap' aria-pressed='false' title='Wrap lines'>{}</button><a title='Full file on GitHub' target='_blank' rel='noreferrer' href='https://github.com/torvalds/linux/blob/{}/{}#{range}'>{}</a></div>
     <div id='code' tabindex='0' aria-label='Source code'><div class='lines'>{}</div></div></section>
     <aside><div class='bar'>{}Context<button id='close' title='Hide context'>{}</button></div><div class='context'>{}</div></aside>"#,
         t.version,
@@ -586,10 +598,6 @@ fn frame(t: &Tree, loc: Location, lines: &str, tree: bool, mail: &View) -> Strin
         icon("bookmark"),
         icon("link"),
         icon("panel"),
-        t.sha,
-        t.sha,
-        icon("commit"),
-        t.sha.get(..10).unwrap_or(t.sha),
         icon("wrapIcon"),
         t.sha,
         encode(loc.path),
