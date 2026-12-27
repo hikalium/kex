@@ -660,10 +660,20 @@ async function discussion(button) {
 // A link to a mail says what the mail index has for that mail: its sender, its date
 // and its subject. The panels are drawn again as their data arrives, so every link
 // that is in the page and not inside a folded list is filled, one mail at a time.
+// Each mail costs two shards of the mail index, which the first view must not pay for:
+// nothing is fetched until the pointer, the focus or a touch reaches one of the two panels
+// that list mails. From then on the links are filled as they are drawn.
 const headers = new Map();
-let heading = false;
+let heading = false, wanted = false;
+for (const type of ['pointerover', 'focusin', 'touchstart']) {
+  main.addEventListener(type, e => {
+    if (wanted || !e.target.closest?.('#mails,#changes')) return;
+    wanted = true;
+    mails();
+  }, {passive:true});
+}
 async function mails() {
-  if (heading || !document.body.classList.contains('threads')) return;
+  if (!wanted || heading || !document.body.classList.contains('threads')) return;
   heading = true;
   try {
     for (;;) {
