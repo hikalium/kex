@@ -41,9 +41,12 @@ to serve on another port than 8080.
 ## Command line
 
 ```sh
-cargo build --release -p kex-cli
-alias kex=target/release/kex
+cargo install --locked --git https://github.com/hikalium/kex kex-cli
 ```
+
+This installs the `kex` command. The package name `kex-cli` is needed
+because the repository holds other programs too. From a checkout,
+`cargo install --locked --path crates/kex-cli` installs the same command.
 
 Print lines with context:
 
