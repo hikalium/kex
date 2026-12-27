@@ -601,6 +601,70 @@ test('a word is offered as a link only where it names a definition of the index'
   assert.match(await p.textContent('.selected code'), /wait_for_completion\(struct completion/);
 });
 
+test('a path that a file writes leads to the file or the directory it names', async t => {
+  const p = await launch(t, 1440);
+  const sha = (await p.getAttribute('#source', 'data-hash')).split('/')[2];
+  const open = async (path, n) => {
+    await p.evaluate(hash => { location.hash = hash; }, `#/linux/${sha}/${path}:L${n}`);
+    await p.waitForSelector(`[data-path="${path}"][data-range=L${n}] .selected code`);
+  };
+  // Points at `word` on line `n`, and gives the text that is underlined once the lookup of
+  // it has answered.
+  const point = async (n, word) => {
+    const lookup = p.waitForResponse(() => true, {timeout:300}).catch(() => {});
+    const [x, y] = await middle(p, n, word);
+    await p.mouse.move(x + 1, y);
+    await p.mouse.move(x, y);
+    await lookup;
+    await p.waitForFunction(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+    return [x, y, await p.evaluate(() => [...CSS.highlights.get('name') ?? []].join())];
+  };
+  const follow = async (n, word, path, to) => {
+    const [x, y] = await point(n, word);
+    // The headers of every architecture take several requests.
+    await p.waitForFunction(path => [...CSS.highlights.get('name') ?? []].join() === path, path);
+    await p.mouse.click(x, y);
+    if (to) await p.waitForSelector(`[data-path="${to}"] .selected`);
+  };
+  // The path in the comment at the top of a file, with its full stop left out.
+  await open('kernel/sched/core.c', 3);
+  await follow(3, 'core', 'kernel/sched/core.c', 'kernel/sched/core.c');
+  // A header of the kernel, one beside the file, and one that is reached through `..`.
+  await follow(10, 'highmem', 'linux/highmem.h', 'include/linux/highmem.h');
+  assert.match(p.url(), /include\/linux\/highmem\.h:L1$/);
+  await open('kernel/sched/core.c', 88);
+  await follow(88, 'sched', 'sched.h', 'kernel/sched/sched.h');
+  await open('kernel/sched/core.c', 97);
+  await follow(97, 'io_uring', '../../io_uring/io-wq.h', 'io_uring/io-wq.h');
+  // <asm/…> in a file of no architecture: the reader chooses the architecture.
+  await open('kernel/sched/core.c', 79);
+  await follow(79, 'switch_to', 'asm/switch_to.h');
+  await p.waitForSelector('#choices:not([hidden]) a');
+  assert.match(await p.textContent('#choices h3'), /^\d+ files for asm\/switch_to\.h$/);
+  await p.click('#choices a:has-text("arch/x86/include/asm/switch_to.h")');
+  await p.waitForSelector('[data-path="arch/x86/include/asm/switch_to.h"] .selected');
+  // In a file of an architecture it is the header of that architecture.
+  await open('arch/x86/kernel/setup.c', 50);
+  await follow(50, 'realmode', 'asm/realmode.h', 'arch/x86/include/asm/realmode.h');
+  // A document and a build file name paths from the root of the tree.
+  await open('Documentation/scheduler/sched-design-CFS.rst', 16);
+  await follow(16, 'scheduler', 'Documentation/scheduler/sched-eevdf.rst', 'Documentation/scheduler/sched-eevdf.rst');
+  await open('Makefile', 354);
+  await follow(354, 'scripts', 'scripts/Kbuild.include', 'scripts/Kbuild.include');
+  // A path that the tree does not have, a path of the running system and words with a
+  // slash are no links.
+  await open('Documentation/scheduler/sched-design-CFS.rst', 101);
+  for (const [n, word] of [[101, 'debug'], [119, 'reworked'], [143, 'rt']]) {
+    assert.equal((await point(n, word))[2], '');
+  }
+  // A directory is shown in the tree.
+  await open('MAINTAINERS', 103);
+  await follow(103, '6lowpan', 'net/6lowpan/');
+  await p.waitForSelector('details[data-dir="net/6lowpan/"] > summary:focus');
+  assert.match(p.url(), /MAINTAINERS:L103$/);
+  assert.equal(await p.textContent('#toast'), '');
+});
+
 test('a click on a name counts its references, and the list leads to each line', async t => {
   const p = await launch(t, 1440);
   const [x, y] = await p.locator('.line:has(.num[href$=":L6780"]) code').evaluate(code => {

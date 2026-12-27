@@ -587,6 +587,77 @@ function wordAt(x, y) {
   const member = !prose && /(->|\.)$/.test(text.slice(0, start));
   return {name, range, member};
 }
+// The path under a point of the code, as Wasm takes it: `<` or `"` and the path of an
+// include directive, or a space and a path that other text writes, with the line after a
+// colon when it names one. A word without a slash is a path only in prose, and only with
+// the ending of a file name: in code it is the member of a structure.
+function pathAt(x, y) {
+  const at = document.caretPositionFromPoint?.(x, y), node = at?.offsetNode;
+  const inside = node?.nodeType === Node.TEXT_NODE && node.parentElement;
+  const code = inside && !inside.closest('a') && inside.closest('#code code');
+  if (!code) return null;
+  // A path can cross the pieces that the line is colored in.
+  const nodes = [], text = code.textContent;
+  let offset = 0, length = 0;
+  for (const walk = document.createTreeWalker(code, NodeFilter.SHOW_TEXT); walk.nextNode();) {
+    if (walk.currentNode === node) offset = length + at.offset;
+    nodes.push([walk.currentNode, length]);
+    length += walk.currentNode.length;
+  }
+  let start = offset, end = offset, kind = ' ';
+  const include = /^\s*(#\s*include(_next)?|\/include\/|\.include)\s*[<"]/.exec(text);
+  if (include && offset >= include[0].length) {
+    start = include[0].length;
+    kind = text[start - 1];
+    end = start + text.slice(start).search(/[>"]|$/);
+  } else {
+    const part = /[\w.\/+-]/;
+    while (start > 0 && part.test(text[start - 1])) start--;
+    while (end < text.length && part.test(text[end])) end++;
+    // The full stop of a sentence, and the root of the tree in a Makefile: `$(srctree)/`.
+    while (end > start && text[end - 1] === '.') end--;
+    if (text[start] === '/' && !/[)}]/.test(text[start - 1])) return null;
+    while (text[start] === '/') start++;
+  }
+  const name = text.slice(start, end);
+  const prose = $('#source').dataset.words !== 'names' || !!inside.closest('.comment,.string');
+  if (name.length > 255 || !/[a-z]/i.test(name) || kind === ' ' && !name.includes('/') && !(prose && /\.[a-z]\w*$/i.test(name))) return null;
+  const line = kind === ' ' && /^:\d{1,7}\b/.exec(text.slice(end)) || '';
+  const range = document.createRange();
+  const edge = (set, n) => {
+    const [found, before] = nodes.findLast(([, before]) => before <= n);
+    set.call(range, found, n - before);
+  };
+  edge(range.setStart, start);
+  edge(range.setEnd, end + line.length);
+  const box = range.getBoundingClientRect();
+  if (x < box.left || x > box.right || y < box.top || y > box.bottom) return null;
+  return {name: kind + name + line, range};
+}
+// Where the path that `pathAt` found leads in the commit on screen: the answer of Wasm,
+// which is empty when the commit has no such file. Until that is known, a promise of it.
+function linked({name}) {
+  const {hash} = $('#source').dataset;
+  const key = hash.split(':L')[0] + '\t' + name;
+  if (!held.has(key)) {
+    const answer = settle(65, hash + '\t' + name);
+    held.set(key, answer);
+    answer.then(to => held.set(key, to), () => held.delete(key));
+  }
+  return held.get(key);
+}
+// Opens the file that a path names, lists the files when it depends on the architecture,
+// or shows the directory in the tree.
+function follow(to, x, y) {
+  if (!to.startsWith('dir ')) return choose(to, x, y);
+  const dir = to.slice(4);
+  for (const match of dir.matchAll(/\//g)) openFolder(dir.slice(0, match.index + 1));
+  main.classList.remove('show-context', 'hide-tree');
+  if (narrow.matches) main.classList.add('show-tree');
+  const folder = document.querySelector('details[data-dir="' + CSS.escape(dir) + '"] > summary');
+  folder?.scrollIntoView({block:'center'});
+  folder?.focus();
+}
 // What the indexes of the commit on screen hold for a name: `defined` when one defines it,
 // `used` when it is a member that files mention, or false. Until that is known, a promise
 // of it.
@@ -608,13 +679,16 @@ let pointing, pointer;
 function point() {
   pointing = 0;
   const {target, x, y} = pointer;
-  let word = target.isConnected && target.closest('#code code') && wordAt(x, y);
-  if (word) {
-    const how = known(word);
-    // Look again when the answer arrives, unless the pointer has moved on by then.
-    if (how instanceof Promise) how.then(() => pointer.x === x && pointer.y === y && point(), () => {});
-    if (how instanceof Promise || !how) word = null;
+  const code = target.isConnected && target.closest('#code code');
+  // A path is looked up before the name that is part of it.
+  let word = code && pathAt(x, y), how = word && linked(word);
+  if (!how) {
+    word = code && wordAt(x, y);
+    how = word && known(word);
   }
+  // Look again when the answer arrives, unless the pointer has moved on by then.
+  if (how instanceof Promise) how.then(() => pointer.x === x && pointer.y === y && point(), () => {});
+  if (how instanceof Promise || !how) word = null;
   main.classList.toggle('pointing', !!word);
   if (word) CSS.highlights.set('name', new Highlight(word.range));
   else CSS.highlights.delete('name');
@@ -767,6 +841,10 @@ async function define(name, x, y) {
   if (signal.aborted || html === 'sample') return;
   if (html === 'unavailable') return notify('Definitions are not published for this commit');
   if (!html) return notify(`No definition of ${name} in the index`);
+  choose(html, x, y);
+}
+// Opens the only link of a list from Wasm, or shows the list near the pointer.
+function choose(html, x, y) {
   choices.innerHTML = html;
   if (choices.firstElementChild.hasAttribute('data-direct')) return choices.querySelector('a').click();
   choices.hidden = false;
@@ -995,6 +1073,9 @@ document.addEventListener('click', async e => {
   if (!e.target.closest('#search,#saved,#bookmarks,#choices') || target?.matches('.popup a')) dismiss();
   if (!target) {
     const plain = !e.button && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && getSelection().isCollapsed;
+    const path = plain && pathAt(e.clientX, e.clientY);
+    const to = path && await Promise.resolve(linked(path)).catch(() => '');
+    if (to) return follow(to, e.clientX, e.clientY);
     const word = plain && wordAt(e.clientX, e.clientY);
     // A name is a link only when an index holds it.
     const how = word && await Promise.resolve(known(word)).catch(() => false);

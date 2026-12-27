@@ -298,6 +298,12 @@ impl Catalog {
         self.dirs.keys().copied()
     }
 
+    /// The directory at `path`, which has no trailing slash, once the
+    /// directory table is loaded.
+    pub fn directory(&self, path: &str) -> Option<Text> {
+        Some(*self.dirs.get_key_value(path)?.0)
+    }
+
     /// The loaded listing of `dir` (a path ending in `/`, or the empty
     /// path), directories first.
     pub fn items(&self, dir: &str) -> Option<&[Item]> {

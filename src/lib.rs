@@ -1,5 +1,6 @@
 mod catalog;
 mod defs;
+mod links;
 use catalog::{Catalog, Document, SHA};
 mod lines;
 mod mail;
@@ -329,6 +330,54 @@ impl Explorer {
             return format!("source {}", index.pieces(entry.at));
         }
         "ready".into()
+    }
+    /// Where a path that a file writes leads. The input is the hash of the
+    /// shown file, a tab, `<` or `"` for the path of an include directive or
+    /// a space for a path in other text, the path, and after a colon the
+    /// line when the text names one. The answer is `want` and the listings
+    /// to fetch, a list of links like the one of the definitions, `dir` and
+    /// the path of a directory of the tree, or nothing when the commit has
+    /// no such file.
+    fn follow(&self, input: &str) -> String {
+        let found = input.split_once('\t').and_then(|(hash, written)| {
+            let loc = self.resolve(hash)?;
+            let tree = &self.trees[self.at(loc.sha)?];
+            let kind = written.chars().next()?;
+            let (text, line) = match written[1..].rsplit_once(':') {
+                Some((text, line)) => (text, line.parse().ok()?),
+                None => (&written[1..], 1),
+            };
+            Some((tree, tree.catalog.as_ref()?, loc, kind, text, line))
+        });
+        let Some((tree, index, loc, kind, text, line)) = found else {
+            return String::new();
+        };
+        match links::find(index, loc.path, kind, text) {
+            links::Found::Need(wants) => want(index, &wants),
+            links::Found::Dir(dir) => format!("dir {dir}/"),
+            links::Found::Nothing => String::new(),
+            links::Found::Files(files) => {
+                let direct = if files.len() == 1 { " data-direct" } else { "" };
+                let title = format!("{} files for {}", files.len(), render::escape(text));
+                let mut html = format!("<div{direct}><h3>{title}</h3>");
+                for entry in &files {
+                    // A line that the file no longer has is left out.
+                    let n = if files.len() == 1 && line <= entry.lines.max(1) {
+                        line.max(1)
+                    } else {
+                        1
+                    };
+                    let to = Location {
+                        sha: loc.sha,
+                        path: entry.path,
+                        start: n,
+                        end: n,
+                    };
+                    html.push_str(&render::bookmark(tree, to));
+                }
+                html + "</div>"
+            }
+        }
     }
     /// Where the switch to tree `to` may lead from `loc`, best first, a
     /// hash per line. The browser opens the first one that exists there.
@@ -740,6 +789,9 @@ impl Explorer {
                 ),
                 _ => String::new(),
             };
+        }
+        if action == 65 {
+            return self.follow(&input);
         }
         if matches!(action, 0 | 9 | 10) {
             self.current = self.resolve(&input);
@@ -1686,6 +1738,131 @@ mod tests {
                 .collect::<Vec<_>>(),
             [318, 6788, 6829, 6842, 7577]
         );
+    }
+    #[test]
+    fn a_written_path_leads_to_the_file_or_directory_it_names() {
+        // The listing of every directory of a small tree: files with two lines each.
+        let tree = [
+            ("", "Kconfig arch/ include/ kernel/ tools/"),
+            ("arch", "arm64/ x86/"),
+            ("arch/arm64", "include/"),
+            ("arch/arm64/include", "asm/"),
+            ("arch/arm64/include/asm", "page.h"),
+            ("arch/x86", "include/ kernel/"),
+            ("arch/x86/include", "asm/ uapi/"),
+            ("arch/x86/include/asm", "page.h"),
+            ("arch/x86/include/uapi", "asm/"),
+            ("arch/x86/include/uapi/asm", "byteorder.h"),
+            ("arch/x86/kernel", "setup.c"),
+            ("include", "asm-generic/ linux/ uapi/"),
+            ("include/asm-generic", "bug.h page.h"),
+            ("include/linux", "sched.h"),
+            ("include/uapi", "linux/"),
+            ("include/uapi/linux", "sched.h types.h"),
+            ("kernel", "fork.c sched/"),
+            ("kernel/sched", "core.c sched.h"),
+            ("tools", "include/ perf/"),
+            ("tools/include", "linux/"),
+            ("tools/include/linux", "types.h"),
+            ("tools/perf", "perf.c"),
+        ];
+        let listings: Vec<(String, String)> = tree
+            .iter()
+            .map(|(dir, names)| {
+                let rows = names.split(' ').map(|name| match name.strip_suffix('/') {
+                    Some(_) => format!("{name}\n"),
+                    None => format!("{name}\t0 5 4 2 text\n"),
+                });
+                (format!("{SHA} list {dir}"), rows.collect())
+            })
+            .collect();
+        let dirs: String = (tree.iter().zip(&listings))
+            .map(|((dir, _), (_, listing))| format!("{dir}\t100 10 {}\n", listing.len()))
+            .collect();
+        let mut app = Explorer::new();
+        app.buffer = format!("kex 2 256\nv6.12\t{SHA}\t130 10 {}\n", dirs.len()).into();
+        assert_eq!(app.run(11), "ok");
+        let table = (format!("{SHA} dirs"), dirs);
+        let objects: Vec<(&str, &str)> = std::iter::once(&table)
+            .chain(&listings)
+            .map(|(token, object)| (token.as_str(), object.as_str()))
+            .collect();
+        // What the path `written` in the file `from` leads to: the paths and
+        // lines of the links, `dir` and a directory, or nothing.
+        let mut follow = |from: &str, written: &str| {
+            let hash = format!("#/linux/{SHA}/{from}:L1");
+            assert!(settle(&mut app, 4, &hash, &objects).starts_with("source "));
+            let html = settle(&mut app, 65, &format!("{hash}\t{written}"), &objects);
+            if html.is_empty() || html.starts_with("dir ") {
+                return html;
+            }
+            assert_eq!(
+                html.matches("<a ").count() == 1,
+                html.contains(" data-direct>")
+            );
+            let links = html.split("href='").skip(1).map(|link| {
+                let hash = link.split('\'').next().unwrap();
+                hash.strip_prefix(&format!("#/linux/{SHA}/")).unwrap()
+            });
+            links.collect::<Vec<_>>().join(" ")
+        };
+        // An include between quotes is looked up beside the file first.
+        let core = "kernel/sched/core.c";
+        assert_eq!(follow(core, "\"sched.h"), "kernel/sched/sched.h:L1");
+        assert_eq!(follow(core, "\"../fork.c"), "kernel/fork.c:L1");
+        assert_eq!(follow(core, "\"linux/sched.h"), "include/linux/sched.h:L1");
+        // The kernel's own header comes before the one for user space.
+        assert_eq!(follow(core, "<linux/sched.h"), "include/linux/sched.h:L1");
+        assert_eq!(
+            follow(core, "<linux/types.h"),
+            "include/uapi/linux/types.h:L1"
+        );
+        assert_eq!(follow(core, "<sched.h"), "");
+        assert_eq!(follow(core, "<linux/missing.h"), "");
+        assert_eq!(follow(core, "<../../../kernel/fork.c"), "");
+        // tools/ keeps its own copies of the headers.
+        let perf = "tools/perf/perf.c";
+        assert_eq!(
+            follow(perf, "<linux/types.h"),
+            "tools/include/linux/types.h:L1"
+        );
+        assert_eq!(follow(perf, "<linux/sched.h"), "include/linux/sched.h:L1");
+        // The architecture of the file decides what <asm/…> names, down to
+        // the generic header. Elsewhere it is any of them.
+        let setup = "arch/x86/kernel/setup.c";
+        assert_eq!(
+            follow(setup, "<asm/page.h"),
+            "arch/x86/include/asm/page.h:L1"
+        );
+        assert_eq!(
+            follow(setup, "<asm/byteorder.h"),
+            "arch/x86/include/uapi/asm/byteorder.h:L1"
+        );
+        assert_eq!(follow(setup, "<asm/bug.h"), "include/asm-generic/bug.h:L1");
+        assert_eq!(
+            follow(core, "<asm/page.h"),
+            "arch/arm64/include/asm/page.h:L1 arch/x86/include/asm/page.h:L1 \
+             include/asm-generic/page.h:L1"
+        );
+        assert_eq!(follow(core, "<asm/bug.h"), "include/asm-generic/bug.h:L1");
+        assert_eq!(follow(core, "<asm/missing.h"), "");
+        // Other text names a path from the root or from its own directory,
+        // with a line when the file has it.
+        assert_eq!(follow(core, " kernel/fork.c"), "kernel/fork.c:L1");
+        assert_eq!(follow(core, " kernel/fork.c:2"), "kernel/fork.c:L2");
+        assert_eq!(follow(core, " kernel/fork.c:3"), "kernel/fork.c:L1");
+        assert_eq!(follow(core, " sched.h"), "kernel/sched/sched.h:L1");
+        assert_eq!(follow(core, " ./sched.h"), "kernel/sched/sched.h:L1");
+        assert_eq!(follow(core, " linux/sched.h"), "");
+        assert_eq!(follow(core, " <b>/x"), "");
+        assert_eq!(follow("Kconfig", " kernel/sched/"), "dir kernel/sched/");
+        assert_eq!(follow(core, " arch/x86"), "dir arch/x86/");
+        assert_eq!(follow(core, "<linux"), "");
+        // The samples and an unknown file have nothing to follow.
+        app.input = "#/linux/nothing\t kernel/fork.c".into();
+        assert_eq!(app.run(65), "");
+        app.input = " kernel/fork.c".into();
+        assert_eq!(app.run(65), "");
     }
     #[test]
     fn mixed_case_paths_and_calls_before_any_definition() {
