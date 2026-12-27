@@ -173,6 +173,19 @@ jobs:
             echo "Files to delete, the indexes of commits that are no longer the latest: $(wc -l < "$RUNNER_TEMP/delete")."
             echo "Files on the site after this run: $(wc -l < "$DATA/ingest/files") of 20000."
           } >> "$GITHUB_STEP_SUMMARY"
+      # README.md shows commands with their output, and an installed kex
+      # reads this data. A run that publishes has every file, so the
+      # commands run here against what is about to be published, and data
+      # that would break them does not go out (tests/readme.mjs). The first
+      # run for a new site is not held back: it has no line index for v6.12
+      # yet (--lines-limit), and nothing it builds is kept unless it publishes.
+      - name: Run the commands of README.md against the data to publish
+        if: env.PUBLISH == 'true' && env.DATA_URL != ''
+        env:
+          KEX_README_DATA: ${{ env.DATA }}
+        run: |
+          cargo build --release --locked -p kex-cli
+          node --test tests/readme.mjs
       # The files of $RUNNER_TEMP/delete are already gone from $DATA, and a
       # deployment switches the whole site at once, so neither list is used
       # here: readers see the old site or the new one.

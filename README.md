@@ -114,6 +114,11 @@ $ kex def schedule
 Other commands: `revs`, `ls`, `stat`, `verify`, `commit`, `mail`, `thread`
 and `search`.
 
+`kex revs` lists what `<rev>` can name: a release by its tag (`v6.12`), and
+`master` and each longterm series (`6.12`) at their latest commit. `search`
+reads the text index, which the published data has for `master` and the
+longterm series, and not for a release tag.
+
 `--data` or `$KEX_DATA` names the data: a directory or an `http(s)://` URL.
 With neither, `kex` reads `target/site/data` if `make build` wrote it there,
 and otherwise the published data at <https://kex-data.hikalium.dev/>, so an
@@ -141,6 +146,9 @@ optional because they need the kernel history:
 
 - `.github/workflows/pages.yml` runs `make check` on every push to `main`
   and publishes `target/pages/` to Cloudflare Pages.
+- `.github/workflows/readme.yml` installs `kex` as this file says and runs
+  the commands above against the published data. `tests/readme.mjs` holds
+  the check, which `make check` runs against the data of `make build` too.
 - `.github/workflows/ingest.yml` runs daily. It adds the latest mainline
   and longterm commits and publishes the data. See `docs/ingest.md`.
 

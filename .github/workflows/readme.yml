@@ -1,0 +1,67 @@
+name: README commands
+
+# Installs kex the way README.md says and runs every command that README.md
+# shows, from an empty directory, against the published data that an installed
+# kex reads by default. The output has to be what README.md shows
+# (tests/readme.mjs). `make check` runs the same commands against the data of
+# `make build`, which says nothing about what is published.
+#
+# Runs when the README, the command or the check changes, after every ingest,
+# which is what changes the published data, and once a day.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - Makefile
+      - Cargo.lock
+      - Cargo.toml
+      - rust-toolchain.toml
+      - crates/**
+      - tests/readme.mjs
+      - .github/workflows/readme.yml
+  workflow_run:
+    workflows: [Ingest kernel series]
+    types: [completed]
+  schedule:
+    - cron: '47 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readme-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  published:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # The line of README.md itself, so that a reader who copies it gets a
+      # kex that runs. It installs the main branch of the repository.
+      - name: Install kex with the command of README.md
+        run: |
+          rustup toolchain install # the version of rust-toolchain.toml
+          install=$(grep -m 1 '^cargo install ' README.md)
+          echo "$install"
+          case "$install" in
+            'cargo install --locked --git https://github.com/hikalium/kex '*) ;;
+            *) echo "::error::README.md has no cargo install line for this repository"; exit 1 ;;
+          esac
+          $install --root "$RUNNER_TEMP/kex"
+          "$RUNNER_TEMP/kex/bin/kex" --version
+      - name: Run the commands of README.md against the published data
+        env:
+          KEX_README_DATA: published
+          KEX_README_KEX: ${{ runner.temp }}/kex/bin/kex
+        run: node --test tests/readme.mjs
