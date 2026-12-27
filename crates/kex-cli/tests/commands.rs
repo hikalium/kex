@@ -100,7 +100,10 @@ fn prints_whole_files_ranges_context_and_json() {
 fn answers_help_and_version_without_data_and_says_what_is_wrong() {
     let nowhere = std::env::temp_dir().join("kex-cli-no-such-data");
     let help = kex(&nowhere, &["--help"]).1;
-    assert!(help.starts_with("Usage: kex [--data <dir or URL>] [--json] [-V] [<command>]"));
+    assert!(help.starts_with("Usage: kex [--data <dir or URL>] [--json] <command> [<args>]\n"));
+    // The help fits a terminal: the commands, and where to read more.
+    assert!(help.lines().count() <= 40 && help.lines().all(|line| line.len() <= 80));
+    assert!(help.contains("See 'kex <command> --help' for the arguments of a command."));
     for command in [
         "revs", "ls", "cat", "stat", "verify", "refs", "log", "commit", "mail", "thread", "def",
         "uses", "search",
@@ -113,8 +116,8 @@ fn answers_help_and_version_without_data_and_says_what_is_wrong() {
             assert!(out.starts_with(&format!("Usage: kex {command}")), "{out}");
         }
     }
-    assert!(help.contains("Exit codes: 0 results, 1 nothing matches, 2 usage error"));
-    for args in [&["-h"][..], &["help"]] {
+    // kex alone prints the same help, as cargo and gh do.
+    for args in [&["-h"][..], &["help"], &[], &["--json"]] {
         let (code, out, err) = kex(&nowhere, args);
         assert_eq!((code, out.as_str(), err.as_str()), (0, help.as_str(), ""));
     }
@@ -123,16 +126,13 @@ fn answers_help_and_version_without_data_and_says_what_is_wrong() {
         assert_eq!(code, 0);
         assert_eq!(out, format!("kex {}\n", env!("CARGO_PKG_VERSION")));
     }
-    // A mistake is named in a few lines; only the bare command prints the help.
+    // A mistake is named in a few lines, without the help.
     let (code, out, err) = kex(&nowhere, &["frobnicate"]);
     assert_eq!((code, out.as_str()), (2, ""));
     assert_eq!(
         err,
         "kex: unknown command: frobnicate\nTry 'kex --help' for the commands.\n"
     );
-    let (code, _, err) = kex(&nowhere, &[]);
-    assert_eq!(code, 2);
-    assert!(err.starts_with("kex: a command is required\n") && err.contains(help.trim_end()));
     // A command with wrong arguments is known: its synopsis follows.
     let wrong = |args: &[&str], said: &str, synopsis: &str| {
         let (code, out, err) = kex(&nowhere, args);
@@ -201,8 +201,7 @@ fn separates_no_match_usage_and_data_errors() {
         assert!(err.starts_with("kex: not found"), "{err}");
     }
     for args in [
-        &[][..],
-        &["frobnicate"],
+        &["frobnicate"][..],
         &["cat"],
         &["cat", "v1"],
         &["cat", "v1:Makefile", "-C", "2"],

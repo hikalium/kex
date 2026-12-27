@@ -118,8 +118,15 @@ and `search`.
 With neither, `kex` reads `target/site/data` if `make build` wrote it there,
 and otherwise the published data at <https://kex-data.hikalium.dev/>, so an
 installed `kex` works from any directory. `--json` prints one object per
-line. `kex --help` lists every command, `kex <command> --help` describes
+line. `kex` alone lists every command, `kex <command> --help` describes
 the arguments of one, and `kex --version` prints the version.
+
+HTTPS servers are checked against Mozilla's root certificates, or against
+the PEM file `$SSL_CERT_FILE` names. A proxy is taken from `$ALL_PROXY`,
+`$HTTPS_PROXY` or `$HTTP_PROXY`, unless `$NO_PROXY` matches.
+
+`kex` exits with 0 when it printed results, 1 when nothing matches, 2 for a
+mistake on the command line and 3 when the data cannot be read.
 
 `make build` indexes a few sample commits and mails. The full indexes are
 optional because they need the kernel history:

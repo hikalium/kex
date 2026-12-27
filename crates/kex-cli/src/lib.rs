@@ -143,45 +143,28 @@ fn row_count(text: &str) -> Result<usize, String> {
     number(text).ok_or_else(|| "a number is required".into())
 }
 
-/// Read published kex data: Linux kernel sources and their indexes.
+/// Read Linux kernel sources and their indexes.
 #[derive(FromArgs)]
 #[argh(
     name = "kex",
+    usage = "[--data <dir or URL>] [--json] <command> [<args>]",
     help_triggers("-h", "--help", "help"),
+    example = "kex ls\nkex cat v6.12:kernel/sched/core.c:L6775-L6777\nkex def schedule",
     note = "\
-<rev> is a release name (v6.12), a commit ID, or a unique prefix of 7 or
-more hex digits. Without <rev>, a command reads the newest release: a
-branch such as master if one is published, and the highest version
-otherwise. kex revs lists the releases.
+<rev> is a release name (v6.12) or a commit ID. Without one, kex reads the
+newest release; kex revs lists them.
+<position> is [<rev>]:<path>[:L<first>[-L<last>]] or a kex permalink.
 
-<position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>], or a kex
-permalink (anything containing #/linux/<commit>/<path>:L<first>). :<path>
-is a path in the newest release.
-
---data defaults to $KEX_DATA. It names a directory that kex-build wrote, or
-the https:// or http:// URL where one is served. With neither, kex reads
-target/site/data if kex-build wrote it there (a kex checkout after make
-build), and otherwise the published data at
-https://kex-data.hikalium.dev/
-HTTPS servers are checked against Mozilla's root certificates, or against
-the PEM file $SSL_CERT_FILE names. A proxy is taken from $ALL_PROXY,
-$HTTPS_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
-
---data and --json are also read after the command. After --, an argument
-that starts with - is not an option: kex search v6.12 -- '->next'
-
-kex <command> --help describes the arguments of a command.
-
-Exit codes: 0 results, 1 nothing matches, 2 usage error, 3 data error."
+See 'kex <command> --help' for the arguments of a command."
 )]
 struct Kex {
-    /// the data to read: a directory that kex-build wrote, or its URL
+    /// read this data, not $KEX_DATA or the published data
     #[argh(option, arg_name = "dir or URL")]
     data: Option<String>,
     /// print one JSON object per line
     #[argh(switch)]
     json: bool,
-    /// print the version of kex
+    /// print the version
     #[argh(switch, short = 'V')]
     version: bool,
     #[argh(subcommand)]
@@ -195,23 +178,29 @@ enum Command {
     Ls(Ls),
     Cat(Cat),
     Stat(Stat),
-    Verify(Verify),
-    Refs(Refs),
+    Def(Def),
+    Uses(Uses),
+    Search(Search),
     Log(Log),
     Commit(Commit),
     Mail(Mail),
     Thread(Thread),
-    Def(Def),
-    Uses(Uses),
-    Search(Search),
+    Refs(Refs),
+    Verify(Verify),
 }
 
-/// List the published commits, the latest of each name first.
+/// List the published releases
 #[derive(FromArgs)]
-#[argh(subcommand, name = "revs", usage = "", help_triggers("-h", "--help"))]
+#[argh(
+    subcommand,
+    name = "revs",
+    help_triggers("-h", "--help"),
+    note = "Each row is the name and the commit of a release, and whether it is the\n\
+            latest commit of that name."
+)]
 struct Revs {}
 
-/// List a directory: the root of the newest release unless one is named.
+/// List a directory
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -231,7 +220,7 @@ struct Ls {
     directory: Option<String>,
 }
 
-/// Print a file, or some of its lines.
+/// Print a file or some of its lines
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -250,7 +239,7 @@ struct Cat {
     position: String,
 }
 
-/// Describe a file: its kind, lines, bytes and path.
+/// Print the kind, lines, bytes and path of a file
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -264,7 +253,7 @@ struct Stat {
     position: String,
 }
 
-/// Read every file and check it against its listing.
+/// Check every file against its listing
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -278,7 +267,7 @@ struct Verify {
     rev: Option<String>,
 }
 
-/// List the cross references of a file or of some of its lines.
+/// List who maintains a file
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -296,15 +285,16 @@ struct Refs {
     position: String,
 }
 
-/// List the commits that changed a file, with their mails. With lines,
-/// list the commits that last changed them.
+/// List the commits that changed a file or some of its lines
 #[derive(FromArgs)]
 #[argh(
     subcommand,
     name = "log",
     usage = "<position>",
     help_triggers("-h", "--help"),
-    example = "kex log v6.12:kernel/sched/core.c\nkex log v6.12:kernel/sched/core.c:L6775"
+    example = "kex log v6.12:kernel/sched/core.c\nkex log v6.12:kernel/sched/core.c:L6775",
+    note = "A file lists every commit that changed it, with the mails of each. Lines\n\
+            list the commits that last changed them."
 )]
 struct Log {
     /// the file, or the lines of it, to list the commits of: [<rev>]:<path>[:L<first>[-L<last>]]
@@ -313,7 +303,7 @@ struct Log {
     position: String,
 }
 
-/// Describe a commit and what it relates to.
+/// Describe a commit and what it relates to
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -331,7 +321,7 @@ struct Commit {
     second: Option<String>,
 }
 
-/// Find the commits that link to a mail.
+/// Find the commits that link to a mail
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -349,7 +339,7 @@ struct Mail {
     second: Option<String>,
 }
 
-/// Show the thread of a mail and the versions of its series.
+/// Show the thread of a mail and the versions of its series
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -363,7 +353,7 @@ struct Thread {
     mail: String,
 }
 
-/// List where a name is defined.
+/// List where a name is defined
 #[derive(FromArgs)]
 #[argh(
     subcommand,
@@ -397,14 +387,15 @@ struct Def {
     second: Option<String>,
 }
 
-/// Print the lines that mention an identifier, as path:line:text.
+/// Print the lines that mention an identifier
 #[derive(FromArgs)]
 #[argh(
     subcommand,
     name = "uses",
     usage = "[<rev>] <name> [--files] [--count] [-n <n>]",
     help_triggers("-h", "--help"),
-    example = "kex uses schedule -n 3\nkex uses v6.12 schedule --count"
+    example = "kex uses schedule -n 3\nkex uses v6.12 schedule --count",
+    note = "Each row is path:line:text."
 )]
 struct Uses {
     /// print the lines per file, without reading sources
@@ -424,15 +415,15 @@ struct Uses {
     second: Option<String>,
 }
 
-/// Print the lines that contain a text, as path:line:text. Letters match
-/// in either case.
+/// Print the lines that contain a text
 #[derive(FromArgs)]
 #[argh(
     subcommand,
     name = "search",
     usage = "[<rev>] <text> [-n <n>] [--after <position>] [--cost]",
     help_triggers("-h", "--help"),
-    example = "kex search 'static void __sched'\nkex search v6.12 -- '->next'"
+    example = "kex search 'static void __sched'\nkex search v6.12 -- '->next'",
+    note = "Each row is path:line:text. Letters match in either case."
 )]
 struct Search {
     /// lines per page: 20 unless given
@@ -797,11 +788,9 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
     if kex.version {
         return Ok(writeln!(out, "kex {}", env!("CARGO_PKG_VERSION"))?);
     }
+    // Without a command, kex says what it can do, as cargo and gh do.
     let Some(command) = kex.command else {
-        return Err(Failure::Usage(
-            "a command is required".into(),
-            format!("\n{}", help(None).trim_end()),
-        ));
+        return Ok(out.write_all(help(None).as_bytes())?);
     };
     let mut o = Options {
         data: match kex.data {
@@ -873,8 +862,7 @@ fn dispatch(args: &[String], env: Option<&str>, out: &mut dyn Write) -> Outcome 
 pub fn run(args: &[String], env: Option<&str>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match dispatch(args, env, out) {
         Ok(()) => 0,
-        // A mistake gets its message and where to read more. Only a command
-        // line without a command gets the whole help, as its hint.
+        // A mistake gets its message and where to read more.
         Err(Failure::Usage(message, hint)) => {
             let _ = writeln!(err, "kex: {message}\n{hint}");
             2
