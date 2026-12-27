@@ -8,3 +8,4 @@ description = "Chooses the kernel series to publish, fetches them and stages the
 [dependencies]
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
+kex-uses = { path = "../kex-uses" }

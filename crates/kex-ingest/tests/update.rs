@@ -515,6 +515,131 @@ fn indexes_the_history_of_every_commit_and_of_its_base() {
 
 #[cfg(unix)]
 #[test]
+fn gives_base_releases_definitions_and_uses_and_restores_the_ones_they_lost() {
+    use kex_data::{Directory, Site};
+    let dir = std::env::temp_dir().join(format!("kex-ingest-bases-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    wrapper(&dir, "kex-build");
+
+    git(&source, &["init", "-q", "-b", "master"]);
+    let base = commit(&source, "kernel/a.c", "int a;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12", "v6.12"]);
+    let stable = commit(&source, "kernel/a.c", "int a;\nint fix;\n");
+    git(&source, &["tag", "-a", "-m", "v6.12.1", "v6.12.1"]);
+    let latest = commit(&source, "include/b.h", "#define B 1\n");
+    git(&source, &["tag", "-a", "-m", "v7.4", "v7.4"]);
+    let master = commit(&source, "kernel/d.c", "int d;\n");
+    let world = World {
+        url: format!("file://{}", source.display()),
+        dir: dir.clone(),
+    };
+    std::fs::write(
+        dir.join("releases.json"),
+        r#"{"latest_stable":{"version":"7.4"},"releases":[
+            {"moniker":"mainline","version":"7.4","iseol":false},
+            {"moniker":"longterm","version":"6.12.1","iseol":false}]}"#,
+    )
+    .unwrap();
+    let rows = |state: [&str; 4]| {
+        format!(
+            "v6.12\t{base}\trefs/tags/v6.12\t{}\nv7.4\t{latest}\trefs/tags/v7.4\t{}\n\
+             master\t{master}\trefs/heads/master\t{}\n6.12\t{stable}\trefs/tags/v6.12.1\t{}\n",
+            state[0], state[1], state[2], state[3]
+        )
+    };
+    // What `kex def <rev> a` and `kex uses <rev> a` find, as counts.
+    let answers = |rev: &str| {
+        let store = Directory(dir.join("data"));
+        let site = Site::open(&store).unwrap();
+        let release = site.release(rev).unwrap();
+        let definitions = release.definitions("a").map(|found| found.len());
+        let uses = (release.uses()).and_then(|index| Ok(index.find("a")?.len()));
+        (
+            definitions.map_err(|e| e.to_string()),
+            uses.map_err(|e| e.to_string()),
+        )
+    };
+    let update =
+        |world: &World| world.run("update", &["--with-bases", "--kex-build-arg", "--text"]);
+
+    // A release is asked for by its tag, so the base releases are indexed
+    // like the series, except for the text index.
+    let (code, _, err) = update(&world);
+    assert_eq!(code, 0, "{err}");
+    world.deploy();
+    for rev in ["v6.12", "6.12", "v7.4", "master"] {
+        assert_eq!(answers(rev), (Ok(1), Ok(1)), "{rev}");
+    }
+    let list = std::fs::read_to_string(dir.join("data/releases")).unwrap();
+    let row = |list: &str, id: &str| {
+        list.lines()
+            .find(|row| row.contains(id))
+            .unwrap()
+            .to_string()
+    };
+    assert!(!row(&list, &base).contains("\ttext:"), "{list}");
+    assert!(row(&list, &stable).contains("\ttext:"), "{list}");
+
+    // Data that was published while base releases kept no index: their
+    // rows name no definitions and no uses, and the records are gone.
+    let stripped: String = list
+        .lines()
+        .map(|row| {
+            let is_base = row.starts_with("v6.12\t") || row.starts_with("v7.4\t");
+            let fields: Vec<&str> = row
+                .split('\t')
+                .filter(|field| {
+                    let index = ["defs", "kbuild", "uses"]
+                        .iter()
+                        .any(|tag| field.starts_with(tag));
+                    !(is_base && index)
+                })
+                .collect();
+            fields.join("\t") + "\n"
+        })
+        .collect();
+    assert_ne!(stripped, list);
+    std::fs::write(dir.join("data/releases"), &stripped).unwrap();
+    for id in [&base, &latest] {
+        for kind in ["defs", "uses"] {
+            let _ = std::fs::remove_file(dir.join(format!("data/build/{kind}/{id}")));
+        }
+    }
+    assert_eq!(
+        answers("v6.12"),
+        (
+            Err("not found: definition index of v6.12".into()),
+            Err("not found: index of uses of v6.12".into())
+        )
+    );
+    assert_eq!(
+        world.run("plan", &["--with-bases"]).1,
+        rows(["unindexed", "unindexed", "published", "published"])
+    );
+
+    // The next update gives them the indexes again and keeps them.
+    let (code, _, err) = update(&world);
+    assert_eq!(code, 0, "{err}");
+    world.deploy();
+    for rev in ["v6.12", "6.12", "v7.4", "master"] {
+        assert_eq!(answers(rev), (Ok(1), Ok(1)), "{rev}");
+    }
+    let (code, out, err) = update(&world);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, rows(["published"; 4]));
+    assert_eq!(world.uploads(), Vec::<String>::new());
+    assert_eq!(world.deletes(), Vec::<String>::new());
+    for rev in ["v6.12", "6.12", "v7.4", "master"] {
+        assert_eq!(answers(rev), (Ok(1), Ok(1)), "{rev}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn indexes_the_lines_of_series_and_of_the_bases_under_stable_releases() {
     let dir = std::env::temp_dir().join(format!("kex-ingest-lines-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

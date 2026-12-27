@@ -34,8 +34,9 @@ usage: kex-ingest plan    --releases <releases.json> --out <data dir> [options]
        kex-ingest missing --out <data dir> [--all]
 
 plan     prints one row per series: name, commit, ref, and `new`, `published`,
-         or `unindexed` (published, and --history-build or --lines-build would
-         add an index)
+         or `unindexed` (published without an index that update would add: the
+         definitions and uses of kex-build, or the index of --history-build
+         or --lines-build)
 update   fetches the new commits, runs kex-build and stages the changed files
 verify   checks local files against ingest/files; --all also requires every file
 missing  prints the files of ingest/files that are absent locally (--all), or
@@ -74,8 +75,9 @@ options for update:
   --mail-since <day>    leave out mails sent before this day, as YYYY-MM-DD
   --mail-archive <url>  where the lists are (default: lore.kernel.org)
   --kex-build-arg <arg> an extra argument for kex-build, such as --text, when it
-                        builds master and the stable series; base releases are
-                        built without it; repeatable
+                        builds master and the stable series; base releases get
+                        definitions and uses only and are built without it;
+                        repeatable
   --delete-list <file>  write the published paths to delete after the upload
   --keep-indexes <n>    commits per series that keep their indexes (default: 1);
                         0 deletes nothing
@@ -254,6 +256,16 @@ fn published(out: &Path) -> Result<Vec<(String, bool)>, String> {
         .collect())
 }
 
+/// The published commits that `kex def` and `kex uses` can answer for:
+/// `kex-build` gives every commit it indexes an index of uses.
+fn searchable(out: &Path) -> Result<Vec<String>, String> {
+    let rows = release_list(out)?.map_or(Vec::new(), |list| list.rows);
+    Ok((rows.into_iter())
+        .filter(|r| r.extra.iter().any(|(tag, _)| tag == kex_uses::TAG))
+        .map(|r| r.commit)
+        .collect())
+}
+
 /// The tag of the line index in a row of the release list, as
 /// `kex-lines-build` writes it.
 const LINES: &str = "lines";
@@ -272,6 +284,10 @@ struct Planned {
     published: bool,
     /// Published with a history index.
     indexed: bool,
+    /// Published with the indexes of `kex-build`: definitions and uses.
+    /// Every target has them, base releases too, because people ask for a
+    /// release by its tag (`kex def v6.12 schedule`).
+    searchable: bool,
     /// Published with a line index.
     lined: bool,
     /// A line index is kept for this target: for a series people follow,
@@ -298,7 +314,8 @@ impl Indexes {
 
 impl Planned {
     fn state(&self, indexes: Indexes) -> &'static str {
-        let unindexed = (indexes.history && !self.indexed)
+        let unindexed = !self.searchable
+            || (indexes.history && !self.indexed)
             || (indexes.lines && self.wants_lines && !self.lined);
         match (self.published, unindexed) {
             (false, _) => "new",
@@ -321,6 +338,7 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         std::fs::read_to_string(releases).map_err(|e| format!("{}: {e}", releases.display()))?;
     let targets = series::select(&text, options.with_stable, options.with_bases)?;
     let done = published(out)?;
+    let searchable = searchable(out)?;
     let lined = lined(out)?;
     let stable_bases: Vec<String> = (targets.iter())
         .filter(|t| t.remote == Remote::Stable)
@@ -354,6 +372,7 @@ fn plan(options: &Options) -> Result<Vec<Planned>, Failure> {
         planned.push(Planned {
             wants_lines: !series::is_base(&target.series) || stable_bases.contains(&target.series),
             lined: lined.iter().any(|row| row.commit == commit),
+            searchable: searchable.contains(&commit),
             target,
             url,
             commit,
@@ -522,9 +541,9 @@ fn prune(out: &Path, keep: usize, stderr: &mut dyn Write) -> Result<Vec<String>,
     };
     let dir = kex_data::Directory(out.into());
     let site = kex_data::Site::open(&dir).map_err(|e| e.to_string())?;
-    // A base release is published for the indexes that continue into it,
-    // and keeps only those.
-    let kept = retain::newest(site.releases(), keep, |name| !series::is_base(name));
+    // A base release has one commit, which keeps its indexes like the
+    // latest commit of any other series.
+    let kept = retain::newest(site.releases(), keep, |_| true);
     let plan = retain::plan(&site, &index, &kept)
         .map_err(|e| format!("cannot tell which indexes are still needed: {e}"))?;
     // kex-build's records say where every file, listing and part of the
@@ -970,7 +989,11 @@ fn update(
     print_plan(&planned, Indexes::of(options), stdout)?;
     let mut commits: Vec<String> = planned.iter().map(|p| p.commit.clone()).collect();
     let mut builds = Vec::new();
-    for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
+    // A published commit without the indexes of kex-build goes to kex-build
+    // again, which adds them: the base releases lost theirs while only the
+    // latest commit of a series kept them.
+    let unbuilt = |p: &Planned| !p.published || !p.searchable;
+    for (at, p) in planned.iter().enumerate().filter(|(_, p)| unbuilt(p)) {
         commits[at] = fetch(git_dir, &p.url, &p.target.refname, Without::History)?;
         builds.push((series::is_base(&p.target.series), at));
     }
@@ -995,8 +1018,9 @@ fn update(
             .kex_build
             .clone()
             .unwrap_or_else(|| "kex-build".into());
-        // Base releases first and without the extra arguments: they are
-        // not the latest of a series, so they get no index of their own.
+        // Base releases first and without the extra arguments: they get
+        // definitions and uses, and not the indexes the arguments ask for,
+        // such as the text index, which is as large as the sources.
         for base in [true, false] {
             let names: Vec<&String> = builds
                 .iter()
@@ -1013,9 +1037,9 @@ fn update(
             }
             build(&program, command.args(names))?;
         }
-        let done = published(out)?;
-        for (at, p) in planned.iter().enumerate().filter(|(_, p)| !p.published) {
-            if !done.iter().any(|(id, _)| *id == commits[at]) {
+        let done = searchable(out)?;
+        for (at, p) in planned.iter().enumerate().filter(|(_, p)| unbuilt(p)) {
+            if !done.contains(&commits[at]) {
                 return Err(format!(
                     "kex-build did not publish {} at {}",
                     p.target.series, commits[at]

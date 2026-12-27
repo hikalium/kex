@@ -16,6 +16,10 @@
 //! of `kex-ingest` deletes when the commit is no longer the latest of its
 //! series (see `docs/retention.md`).
 //!
+//! A commit that is already published is left as it is, unless its row
+//! names no index of uses: then the run adds the indexes and nothing else,
+//! which gives them back to a commit that was published without them.
+//!
 //! What a build adds is in proportion to what the commit changes: a
 //! directory with the files it had in an earlier commit shares that
 //! commit's listing, a part of the path index with the same paths is
@@ -326,10 +330,17 @@ fn build(
         ]))
         .map_err(|_| format!("{rev} is not a commit in {git_dir}"))?;
         let commit = String::from_utf8(commit)?.trim().to_string();
-        if writer.releases().iter().any(|r| r.commit == commit) {
-            println!("{name}: {commit} is already published");
-            continue;
-        }
+        // A published commit that lost its indexes, as the base releases
+        // did while only the latest commit of a series kept them, gets
+        // them again: its files are in the pack, so only indexes are added.
+        let reindex = match writer.releases().iter().find(|r| r.commit == commit) {
+            Some(row) if row.extra.iter().any(|(tag, _)| tag == kex_uses::TAG) => {
+                println!("{name}: {commit} is already published");
+                continue;
+            }
+            Some(_) => true,
+            None => false,
+        };
         let root = output(git(git_dir).args(["rev-parse", &format!("{commit}^{{tree}}")]))?;
         let listing = String::from_utf8(output(git(git_dir).args(["ls-tree", "-rtz", &commit]))?)?;
         let mut tree: Vec<(&str, BlobKey)> = Vec::new();
@@ -364,6 +375,13 @@ fn build(
             if !blobs.contains_key(key) && seen.insert(key) {
                 wanted.push(key);
             }
+        }
+        if reindex && !wanted.is_empty() {
+            return Err(format!(
+                "{name}: {commit} is published, but the record of {} of its files is missing",
+                wanted.len()
+            )
+            .into());
         }
         let before = writer.end();
         let mut added = HashMap::new();
@@ -417,8 +435,13 @@ fn build(
         let parts = paths::format_parts(tree.iter().map(|(path, _)| *path))
             .ok_or_else(|| format!("{name}: a path appears twice"))?;
         let mut path_parts = Vec::new();
-        let paths_start = writer.next_offset()?;
-        for (n, part) in parts.iter().enumerate() {
+        let paths_start = if reindex {
+            writer.end()
+        } else {
+            writer.next_offset()?
+        };
+        // The row of a published commit has its path index and its tables.
+        for (n, part) in parts.iter().enumerate().filter(|_| !reindex) {
             let id = blob_id(part.as_bytes())?;
             let known = tables.get(&id).filter(|at| at.size == part.len() as u64);
             let at = match known {
@@ -433,14 +456,19 @@ fn build(
             path_parts.push((paths::tag(n), at));
         }
         let paths_end = writer.end();
-        let written = writer.tables(name, &entries, |dir| {
-            dirs.get(dir).and_then(|id| tables.get(*id)).copied()
-        })?;
-        let listings = written.written.len();
-        for (dir, at) in written.written {
-            let id = dirs.get(&*dir).ok_or_else(|| format!("{dir}: no tree"))?;
-            tables.insert(id.to_string(), at);
-            new_tables.insert(id.to_string());
+        let mut listings = 0;
+        let mut directory_table = None;
+        if !reindex {
+            let written = writer.tables(name, &entries, |dir| {
+                dirs.get(dir).and_then(|id| tables.get(*id)).copied()
+            })?;
+            listings = written.written.len();
+            for (dir, at) in written.written {
+                let id = dirs.get(&*dir).ok_or_else(|| format!("{dir}: no tree"))?;
+                tables.insert(id.to_string(), at);
+                new_tables.insert(id.to_string());
+            }
+            directory_table = Some(written.dirs);
         }
         let tables_end = writer.end();
         let index_start = writer.index(|writer| writer.next_offset())?;
@@ -497,8 +525,18 @@ fn build(
                 &mut writer,
             )?);
         }
+        let Some(directory_table) = directory_table else {
+            for (tag, at) in extra {
+                writer.attach(&commit, tag, at)?;
+            }
+            println!(
+                "{name}: {commit} was published without indexes and has them now, in {} bytes",
+                writer.end() - index_start
+            );
+            continue;
+        };
         extra.extend(path_parts.iter().map(|(tag, at)| (&**tag, *at)));
-        writer.release_tables(name, &commit, written.dirs, &extra)?;
+        writer.release_tables(name, &commit, directory_table, &extra)?;
         println!(
             "{name}: path index {} bytes in {} parts",
             paths_end - paths_start,
