@@ -236,13 +236,13 @@ impl Explorer {
             self.trees[at].catalog = Some(catalog);
         }
     }
-    /// The published trees as the version menu lists them: see [`rank`].
+    /// The published trees as the version menu lists them: see [`kex_format::site::rank`].
     /// Commits of one series keep the order of the release list.
     fn published(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.trees.len())
             .filter(|&at| self.trees[at].catalog.is_some())
             .collect();
-        order.sort_by_key(|&at| rank(self.trees[at].version));
+        order.sort_by_key(|&at| kex_format::site::rank(self.trees[at].version));
         order
     }
     /// The selection an empty hash stands for: the first line of the README
@@ -1045,30 +1045,6 @@ const CHAIN: usize = 8;
 /// the history of the file does not list them.
 const NAMED: usize = 12;
 
-/// Where a series stands in the version menu. A name that is no version
-/// number, such as `master`, is a branch that is ahead of every release and
-/// comes first. Then the newest version comes first: a stable series
-/// (`6.12`) before the release it continues (`v6.12`), and a release before
-/// its candidates (`v6.12-rc1`).
-fn rank(name: &str) -> (bool, std::cmp::Reverse<Vec<u32>>, bool, bool) {
-    let (version, candidate) = name.split_once('-').unwrap_or((name, ""));
-    let digits = version.strip_prefix('v');
-    let numbers: Option<Vec<u32>> = digits
-        .unwrap_or(version)
-        .split('.')
-        .map(|n| n.parse().ok())
-        .collect();
-    match numbers {
-        Some(numbers) => (
-            true,
-            std::cmp::Reverse(numbers),
-            !candidate.is_empty(),
-            digits.is_some(),
-        ),
-        None => (false, std::cmp::Reverse(Vec::new()), false, false),
-    }
-}
-
 /// The answer that asks the browser for index objects of the commit of
 /// `index`. Each token starts with the commit, so that the delivery finds
 /// its tree again.
@@ -1185,7 +1161,7 @@ mod tests {
             "6.6", "6.12", "master", "v7.4", "v6.12", "v6.6", "v7.5-rc1", "next",
         ];
         let mut sorted = names;
-        sorted.sort_by_key(|name| rank(name));
+        sorted.sort_by_key(|name| kex_format::site::rank(name));
         assert_eq!(
             sorted,
             [

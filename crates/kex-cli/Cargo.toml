@@ -10,6 +10,7 @@ name = "kex"
 path = "src/main.rs"
 
 [dependencies]
+argh = "0.1"
 kex-data = { path = "../kex-data" }
 kex-format = { path = "../kex-format" }
 kex-history = { path = "../kex-history" }

@@ -131,7 +131,17 @@ fn tells_no_use_from_no_index_and_bad_arguments() {
         assert_eq!(err, format!("kex: not found: uses of {name} in v1\n"));
     }
     assert_eq!(kex(&dir, &["uses", "v2", "run"]).0, 1);
-    assert_eq!(kex(&dir, &["uses", "v1"]).0, 2);
+    assert_eq!(kex(&dir, &["uses"]).0, 2);
+    // One word is an identifier, looked up in the newest release.
+    assert_eq!(
+        kex(&dir, &["uses", "run"]),
+        kex(&dir, &["uses", "v1", "run"])
+    );
+    assert_eq!(kex(&dir, &["uses", "run"]).0, 0);
+    assert_eq!(
+        kex(&dir, &["uses", "v1"]).2,
+        "kex: not found: uses of v1 in v1\n"
+    );
     assert_eq!(kex(&dir, &["uses", "v1", "run", "-n", "x"]).0, 2);
 
     let bare = site("bare", false);

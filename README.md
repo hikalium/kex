@@ -101,6 +101,16 @@ maintained-by	list	linux-kernel@vger.kernel.org	SCHEDULER	MAINTAINERS:20564
 ...
 ```
 
+A command reads the newest release when none is named: a branch such as
+`master` if one is published, and the highest version otherwise. `:<path>`
+is a path in that release:
+
+```console
+$ kex ls
+$ kex cat :kernel/sched/core.c:L6775
+$ kex def schedule
+```
+
 Other commands: `revs`, `ls`, `stat`, `verify`, `commit`, `mail`, `thread`
 and `search`.
 
@@ -108,8 +118,8 @@ and `search`.
 With neither, `kex` reads `target/site/data` if `make build` wrote it there,
 and otherwise the published data at <https://kex-data.hikalium.dev/>, so an
 installed `kex` works from any directory. `--json` prints one object per
-line. `kex --help` lists every command, and `kex --version` prints the
-version.
+line. `kex --help` lists every command, `kex <command> --help` describes
+the arguments of one, and `kex --version` prints the version.
 
 `make build` indexes a few sample commits and mails. The full indexes are
 optional because they need the kernel history:

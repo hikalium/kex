@@ -99,25 +99,84 @@ fn prints_whole_files_ranges_context_and_json() {
 #[test]
 fn answers_help_and_version_without_data_and_says_what_is_wrong() {
     let nowhere = std::env::temp_dir().join("kex-cli-no-such-data");
-    for args in [&["--help"][..], &["-h"], &["help"], &["cat", "--help"]] {
+    let help = kex(&nowhere, &["--help"]).1;
+    assert!(help.starts_with("Usage: kex [--data <dir or URL>] [--json] [-V] [<command>]"));
+    for command in [
+        "revs", "ls", "cat", "stat", "verify", "refs", "log", "commit", "mail", "thread", "def",
+        "uses", "search",
+    ] {
+        assert!(help.contains(&format!("\n  {command} ")), "{command}");
+        // Every command describes its own arguments.
+        for flag in ["--help", "-h"] {
+            let (code, out, err) = kex(&nowhere, &[command, flag]);
+            assert_eq!((code, err.as_str()), (0, ""), "{command}");
+            assert!(out.starts_with(&format!("Usage: kex {command}")), "{out}");
+        }
+    }
+    assert!(help.contains("Exit codes: 0 results, 1 nothing matches, 2 usage error"));
+    for args in [&["-h"][..], &["help"]] {
         let (code, out, err) = kex(&nowhere, args);
-        assert_eq!((code, out.as_str(), err.as_str()), (0, kex_cli::USAGE, ""));
+        assert_eq!((code, out.as_str(), err.as_str()), (0, help.as_str(), ""));
     }
     for args in [&["--version"][..], &["-V"]] {
         let (code, out, _) = kex(&nowhere, args);
         assert_eq!(code, 0);
         assert_eq!(out, format!("kex {}\n", env!("CARGO_PKG_VERSION")));
     }
-    // A mistake is named in two lines; only the bare command prints the help.
+    // A mistake is named in a few lines; only the bare command prints the help.
     let (code, out, err) = kex(&nowhere, &["frobnicate"]);
     assert_eq!((code, out.as_str()), (2, ""));
     assert_eq!(
         err,
-        "kex: unknown command or wrong arguments: frobnicate\nTry 'kex --help' for the commands.\n"
+        "kex: unknown command: frobnicate\nTry 'kex --help' for the commands.\n"
     );
     let (code, _, err) = kex(&nowhere, &[]);
     assert_eq!(code, 2);
-    assert!(err.starts_with("kex: a command is required\n") && err.contains(kex_cli::USAGE));
+    assert!(err.starts_with("kex: a command is required\n") && err.contains(help.trim_end()));
+    // A command with wrong arguments is known: its synopsis follows.
+    let wrong = |args: &[&str], said: &str, synopsis: &str| {
+        let (code, out, err) = kex(&nowhere, args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        let command = args.iter().find(|a| !a.starts_with('-')).unwrap();
+        assert_eq!(
+            err,
+            format!(
+                "kex: {command}: {said}\nUsage: kex {synopsis}\n\
+                 Try 'kex {command} --help' for its arguments.\n"
+            )
+        );
+    };
+    wrong(
+        &["cat"],
+        "an argument is missing",
+        "cat <position> [-C <n>]",
+    );
+    wrong(
+        &["--json", "def", "--arch", "arm64"],
+        "an argument is missing",
+        "def [<rev>] <name> [--arch <arch>]",
+    );
+    wrong(
+        &["ls", "v1", "v2"],
+        "Unrecognized argument: v2",
+        "ls [-r] [<rev>][:<dir>]",
+    );
+    wrong(
+        &["ls", "--frobnicate"],
+        "Unrecognized argument: --frobnicate",
+        "ls [-r] [<rev>][:<dir>]",
+    );
+    wrong(
+        &["cat", "v1:Makefile:L1", "-C", "-1"],
+        "Error parsing option '-C' with value '-1': a number is required",
+        "cat <position> [-C <n>]",
+    );
+    let (code, _, err) = kex(&nowhere, &["revs", "--data"]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        err,
+        "kex: --data needs a directory or a URL\nTry 'kex --help' for the options.\n"
+    );
     // A directory without data is named, with the ways to name another.
     let (code, out, err) = kex(&nowhere, &["revs"]);
     assert_eq!((code, out.as_str()), (3, ""));
@@ -325,7 +384,16 @@ fn lists_definition_candidates_and_ranks_them_for_an_architecture() {
         (1, "", "kex: not found: definition of missing in v1\n")
     );
     assert_eq!(kex(&dir, &["def", "v1", "word", "--arch", "mips"]).0, 2);
-    assert_eq!(kex(&dir, &["def", "v1"]).0, 2);
+    assert_eq!(kex(&dir, &["def"]).0, 2);
+    // One word is a name, looked up in the newest release.
+    assert_eq!(
+        kex(&dir, &["def", "word", "--arch", "arm64"]),
+        kex(&dir, &["def", "v1", "word", "--arch", "arm64"])
+    );
+    assert_eq!(
+        kex(&dir, &["def", "v1"]).2,
+        "kex: not found: definition of v1 in v1\n"
+    );
     // A release without a definition index has nothing to match.
     let plain = site("def-plain");
     let (code, _, err) = kex(&plain, &["def", "v1", "word"]);
@@ -346,4 +414,72 @@ fn a_closed_pipe_is_not_an_error() {
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(0));
+}
+
+/// A site with releases in the order a builder added them.
+fn releases(name: &str, names: &[&str]) -> PathBuf {
+    let files: Vec<[(&str, bool, Vec<u8>); 2]> = names
+        .iter()
+        .map(|name| {
+            [
+                ("VERSION", false, format!("{name}\n").into_bytes()),
+                ("src/main.c", false, format!("int {name};\n").into_bytes()),
+            ]
+        })
+        .collect();
+    let files: Vec<Vec<kex_data::Sample>> = files
+        .iter()
+        .map(|files| files.iter().map(|(p, x, b)| (*p, *x, &b[..])).collect())
+        .collect();
+    let shas: Vec<String> = (0..names.len())
+        .map(|n| format!("{:x}", n + 1).repeat(40))
+        .collect();
+    let list: Vec<(&str, &str, &[kex_data::Sample])> = (0..names.len())
+        .map(|n| (names[n], shas[n].as_str(), &files[n][..]))
+        .collect();
+    let memory = Memory::publish(CHUNK, &list);
+    let dir = std::env::temp_dir().join(format!("kex-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (key, bytes) in &memory.objects {
+        let path = dir.join(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    dir
+}
+
+#[test]
+fn reads_the_newest_release_when_none_is_named() {
+    // Without a branch, the highest version is the newest release.
+    let dir = releases("newest", &["v6.6", "v6.12", "v6.12-rc1"]);
+    let root = "dir\t-\t-\tsrc/\ntext\t1\t6\tVERSION\n";
+    assert_eq!(kex(&dir, &["ls"]), (0, root.into(), String::new()));
+    assert_eq!(kex(&dir, &["ls"]), kex(&dir, &["ls", "v6.12"]));
+    assert_eq!(kex(&dir, &["cat", ":VERSION"]).1, "v6.12\n");
+    assert_eq!(kex(&dir, &["cat", ":VERSION:L1"]).1, "1:v6.12\n");
+    assert_eq!(kex(&dir, &["ls", ":src"]).1, "text\t1\t11\tsrc/main.c\n");
+    assert_eq!(
+        kex(&dir, &["ls", "-r"]).1,
+        "text\t1\t6\tVERSION\ntext\t1\t11\tsrc/main.c\n"
+    );
+    assert_eq!(
+        kex(&dir, &["stat", ":src/main.c"]),
+        kex(&dir, &["stat", "v6.12:src/main.c"])
+    );
+    let json = kex(&dir, &["ls", "--json"]).1;
+    assert!(
+        json.contains(&format!("\"commit\":\"{}\"", "2".repeat(40))),
+        "{json}"
+    );
+    // A release that is named is still the one that is read.
+    assert_eq!(kex(&dir, &["cat", "v6.6:VERSION"]).1, "v6.6\n");
+    assert_eq!(kex(&dir, &["cat", "v9:VERSION"]).0, 1);
+    assert_eq!(
+        kex(&dir, &["cat", ":missing"]).2,
+        "kex: not found: v6.12:missing\n"
+    );
+    // A branch is ahead of every release, as on the page.
+    let dir = releases("branch", &["v6.6", "master", "v7.4"]);
+    assert_eq!(kex(&dir, &["cat", ":VERSION"]).1, "master\n");
+    assert_eq!(kex(&dir, &["ls"]), kex(&dir, &["ls", "master"]));
 }

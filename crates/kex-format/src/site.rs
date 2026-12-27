@@ -50,6 +50,37 @@ pub struct Release {
     pub extra: Vec<(String, Location)>,
 }
 
+/// Where a series stands in the version menu. A name that is no version
+/// number, such as `master`, is a branch that is ahead of every release and
+/// comes first. Then the newest version comes first: a stable series
+/// (`6.12`) before the release it continues (`v6.12`), and a release before
+/// its candidates (`v6.12-rc1`).
+pub fn rank(name: &str) -> (bool, std::cmp::Reverse<Vec<u32>>, bool, bool) {
+    let (version, candidate) = name.split_once('-').unwrap_or((name, ""));
+    let digits = version.strip_prefix('v');
+    let numbers: Option<Vec<u32>> = digits
+        .unwrap_or(version)
+        .split('.')
+        .map(|n| n.parse().ok())
+        .collect();
+    match numbers {
+        Some(numbers) => (
+            true,
+            std::cmp::Reverse(numbers),
+            !candidate.is_empty(),
+            digits.is_some(),
+        ),
+        None => (false, std::cmp::Reverse(Vec::new()), false, false),
+    }
+}
+
+/// The commit that a reader opens when none is named: the latest commit of
+/// the series that [`rank`] puts first, and of the one listed first when
+/// several rank the same.
+pub fn newest(rows: &[Release]) -> Option<&Release> {
+    rows.iter().min_by_key(|row| rank(&row.name))
+}
+
 /// The release list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Releases {
@@ -284,6 +315,28 @@ pub fn format_file(name: &str, at: Location, lines: u64, kind: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_release_is_a_branch_or_the_highest_version() {
+        let row = |name: &str, commit: &str| Release {
+            name: name.into(),
+            commit: commit.into(),
+            dirs: Location {
+                offset: 0,
+                packed: 1,
+                size: 1,
+            },
+            extra: Vec::new(),
+        };
+        let pick = |rows: &[Release]| newest(rows).map(|r| r.commit.clone());
+        assert_eq!(pick(&[]), None);
+        let releases = [row("v6.6", "a"), row("v6.12", "b"), row("v6.12-rc1", "c")];
+        assert_eq!(pick(&releases).as_deref(), Some("b"));
+        // A branch is ahead of every release; its first row is its latest commit.
+        let mut with_branch = releases.to_vec();
+        with_branch.extend([row("master", "d"), row("master", "e"), row("next", "f")]);
+        assert_eq!(pick(&with_branch).as_deref(), Some("d"));
+    }
 
     const COMMIT: &str = "adc218676eef25575469234709c2d87185ca223a";
 

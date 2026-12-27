@@ -116,6 +116,13 @@ fn tells_no_match_from_no_index_and_bad_arguments() {
     let dir = site("codes", true);
     assert_eq!(kex(&dir, &["search", "v1", "preempt"]).0, 1);
     assert_eq!(kex(&dir, &["search", "v1", ""]).0, 2);
+    assert_eq!(kex(&dir, &["search"]).0, 2);
+    // One word is the text, searched in the newest release.
+    assert_eq!(
+        kex(&dir, &["search", "schedule", "-n", "2"]),
+        kex(&dir, &["search", "v1", "schedule", "-n", "2"])
+    );
+    assert_eq!(kex(&dir, &["search", "--", "->next"]).0, 1);
     assert_eq!(kex(&dir, &["search", "v1", "x", "--after", "soon"]).0, 2);
     assert_eq!(kex(&dir, &["search", "v9", "schedule"]).0, 1);
     let bare = site("bare", false);
