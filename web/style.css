@@ -114,7 +114,7 @@ summary::-webkit-details-marker {display:none}
 .tools a {padding:0 4px; gap:5px}
 .tools svg {width:16px}
 .badge {display:inline-grid; place-items:center; font:bold 14px var(--mono); height:19px; width:19px; background:var(--badge); color:var(--badge-ink); border-radius:4px; flex:none}
-#code {flex:auto; color:var(--code); font:14px/24px var(--mono); tab-size:4; overflow-anchor:none}
+#code {flex:auto; color:var(--code); font:14px/24px var(--mono); tab-size:8; overflow-anchor:none}
 .source-status {display:flex; justify-content:center; align-items:center; gap:12px; padding:30px 12px; color:var(--sub); font:14px system-ui}
 .source-status button,.source-status a {color:var(--teal); text-decoration:underline}
 .lines {width:100%; position:relative; padding:12px 0}

@@ -101,6 +101,32 @@ test('range anchor, browser history, bookmarks and a fresh context', async t => 
   assert.equal(await other.getAttribute('#save','aria-pressed'), 'false');
 });
 
+test('a tab reaches the next multiple of 8 columns, and 80 columns fit beside the panels', async t => {
+  // Documentation/process/coding-style.rst: tabs are 8 characters, and lines keep to 80 columns.
+  const p = await launch(t, 1440);
+  const columns = await p.locator('#code').evaluate(el => {
+    const code = el.querySelector('.line code');
+    const probe = code.cloneNode(false);
+    code.after(probe);
+    const width = text => {
+      const span = probe.appendChild(document.createElement('span'));
+      span.textContent = text;
+      const {width} = span.getBoundingClientRect();
+      span.remove();
+      return width;
+    };
+    const one = width('0'.repeat(80)) / 80;
+    const tabs = ['\t', 'abc\t', '\t\t', 'abcdefgh\t'].map(text => width(text) / one);
+    const {paddingLeft, paddingRight} = getComputedStyle(probe);
+    const room = (el.clientWidth - code.getBoundingClientRect().left + el.getBoundingClientRect().left
+      - parseFloat(paddingLeft) - parseFloat(paddingRight)) / one;
+    probe.remove();
+    return {tabs, room};
+  });
+  assert.deepEqual(columns.tabs.map(n => +n.toFixed(2)), [8, 8, 16, 16]);
+  assert.ok(columns.room >= 80, `${columns.room} columns`);
+});
+
 test('mobile panels and keyboard navigation survive unavailable storage', async t => {
   const p = await launch(t, 390, ['--disable-local-storage']);
   await p.context().setOffline(true);
