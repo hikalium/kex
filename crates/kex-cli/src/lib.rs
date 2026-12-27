@@ -6,6 +6,7 @@ use kex_data::{Child, Directory, Error, File, Release, Site, Store};
 use kex_format::address;
 use kex_format::checked;
 use std::io::{self, Write};
+use std::path::Path;
 
 mod def;
 mod history;
@@ -67,8 +68,11 @@ one whose #if condition or Kbuild condition is false on <arch>.
 more hex digits. <position> is <rev>:<path>, <rev>:<path>:L<first>[-L<last>],
 or a kex permalink (anything containing #/linux/<commit>/<path>:L<first>).
 
---data defaults to $KEX_DATA, then target/site/data. It names a directory
-that kex-build wrote, or the https:// or http:// URL where one is served.
+--data defaults to $KEX_DATA. It names a directory that kex-build wrote, or
+the https:// or http:// URL where one is served. With neither, kex reads
+target/site/data if kex-build wrote it there (a kex checkout after make
+build), and otherwise the published data at
+https://kex-data.hikalium.dev/
 HTTPS servers are checked against Mozilla's root certificates, or against
 the PEM file $SSL_CERT_FILE names. A proxy is taken from $ALL_PROXY,
 $HTTPS_PROXY or $HTTP_PROXY, unless $NO_PROXY matches.
@@ -195,7 +199,7 @@ struct Options {
 
 fn options(args: &[String], env: Option<&str>) -> Result<Options, Failure> {
     let mut o = Options {
-        data: env.unwrap_or("target/site/data").into(),
+        data: source(env.filter(|e| !e.is_empty()), Path::new(LOCAL_DATA)),
         json: false,
         recursive: false,
         context: 0,
@@ -445,6 +449,21 @@ fn verify(out: &mut dyn Write, o: &Options, site: &Site, rev: Option<&str>) -> O
     Ok(())
 }
 
+/// Where `make build` writes the data in a kex checkout.
+const LOCAL_DATA: &str = "target/site/data";
+/// The published data, for a command that runs outside a checkout.
+pub const PUBLIC_DATA: &str = "https://kex-data.hikalium.dev/";
+
+/// The data to read when `--data` names none: what `$KEX_DATA` names, then
+/// the data a checkout built in `local`, then the published data.
+fn source(env: Option<&str>, local: &Path) -> String {
+    match env {
+        Some(named) => named.into(),
+        None if local.join("releases").is_file() => local.to_string_lossy().into_owned(),
+        None => PUBLIC_DATA.into(),
+    }
+}
+
 /// The store that `--data` names: a URL or a directory.
 fn open(data: &str) -> Result<Box<dyn Store>, Error> {
     Ok(
@@ -452,8 +471,6 @@ fn open(data: &str) -> Result<Box<dyn Store>, Error> {
             let cert_file = std::env::var("SSL_CERT_FILE").ok();
             Box::new(http::Http::new(data, cert_file.as_deref())?)
         } else {
-            // The default is a directory of a kex checkout, which is not
-            // there when the command runs anywhere else.
             if !std::path::Path::new(data).join("releases").is_file() {
                 return Err(Error::Data(format!(
                     "no kex data in {data}: name a directory that kex-build wrote, or the \
@@ -557,6 +574,17 @@ pub fn run(args: &[String], env: Option<&str>, out: &mut dyn Write, err: &mut dy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_data_is_the_checkout_then_the_published_data() {
+        let dir = std::env::temp_dir().join(format!("kex-cli-source-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(source(None, &dir), PUBLIC_DATA);
+        std::fs::write(dir.join("releases"), "").unwrap();
+        assert_eq!(source(None, &dir), dir.to_str().unwrap());
+        assert_eq!(source(Some("elsewhere"), &dir), "elsewhere");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn positions_accept_revisions_paths_ranges_and_permalinks() {

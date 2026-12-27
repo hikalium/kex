@@ -101,8 +101,10 @@ maintained-by	list	linux-kernel@vger.kernel.org	SCHEDULER	MAINTAINERS:20564
 Other commands: `revs`, `ls`, `stat`, `verify`, `commit`, `mail`, `thread`
 and `search`.
 
-`kex` reads `target/site/data` by default. `--data` or `$KEX_DATA` names
-another directory or an `http(s)://` URL. `--json` prints one object per
+`--data` or `$KEX_DATA` names the data: a directory or an `http(s)://` URL.
+With neither, `kex` reads `target/site/data` if `make build` wrote it there,
+and otherwise the published data at <https://kex-data.hikalium.dev/>, so an
+installed `kex` works from any directory. `--json` prints one object per
 line. `kex --help` lists every command, and `kex --version` prints the
 version.
 
