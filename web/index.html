@@ -1,5 +1,6 @@
 <!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>kex · Kernel source explorer</title>
@@ -8,6 +9,8 @@
 <link rel="stylesheet" href="style.css">
 <!-- The stored theme is set before the first paint, so that the page does not flash in the other one. -->
 <script>try { if (localStorage.getItem('kex:theme') === 'light') document.documentElement.dataset.theme = 'light'; } catch {}</script>
+</head>
+<body>
 <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
   <symbol id="searchIcon" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7.5"/><path d="m16 16 5 5"/></symbol>
   <symbol id="bookmark" viewBox="0 0 24 24"><path d="M6 21V4q0-1 1-1h10q1 0 1 1v17l-6-4z"/></symbol>
@@ -68,6 +71,6 @@
 <dialog id="fallback"><form method="dialog"><button title="Close">Close</button></form><h2>Copy this link</h2><input aria-label="Permalink" readonly></dialog>
 <div id="toast" role="status"></div>
 <script type="module" src="app.js"></script>
-<!-- Cloudflare Web Analytics adds its script before this end tag, and only where there is one. -->
+<!-- head and body are written out: Cloudflare Pages adds its Web Analytics script only to a page that has them. -->
 </body>
 </html>
