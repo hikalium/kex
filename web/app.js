@@ -329,7 +329,6 @@ function expand(folder) {
   }).finally(() => folder.ariaBusy = null);
 }
 main.addEventListener('toggle', e => {
-  if (e.target.matches?.('details.more')) mails();
   if (e.target.id === 'maintainers') {
     // Once opened, the section is filled for every file that is shown.
     maintained = e.target.open;
@@ -658,26 +657,26 @@ async function discussion(button) {
   }
 }
 // A link to a mail says what the mail index has for that mail: its sender, its date
-// and its subject. The panels are drawn again as their data arrives, so every link
-// that is in the page and not inside a folded list is filled, one mail at a time.
-// Each mail costs two shards of the mail index, which the first view must not pay for:
-// nothing is fetched until the pointer, the focus or a touch reaches one of the two panels
-// that list mails. From then on the links are filled as they are drawn.
+// and its subject. Each mail costs two shards of the mail index, so a link is filled
+// once it is on the screen and not before: the links of a folded list, of a panel that
+// is scrolled away or of a hidden Context fetch nothing. The panels are drawn again as
+// their data arrives; a mail that was read once is filled in again without a request.
 const headers = new Map();
-let heading = false, wanted = false;
-for (const type of ['pointerover', 'focusin', 'touchstart']) {
-  main.addEventListener(type, e => {
-    if (wanted || !e.target.closest?.('#mails,#changes')) return;
-    wanted = true;
-    mails();
-  }, {passive:true});
-}
+let heading = false;
+const onScreen = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    entry.target.dataset.shown = '';
+    onScreen.unobserve(entry.target);
+  }
+  mails();
+});
 async function mails() {
-  if (!wanted || heading || !document.body.classList.contains('threads')) return;
+  if (heading || !document.body.classList.contains('threads')) return;
   heading = true;
   try {
     for (;;) {
-      const link = [...main.querySelectorAll('a[data-mail]')].find(a => !a.closest('details.more:not([open])'));
+      const link = main.querySelector('a[data-mail][data-shown]') || [...main.querySelectorAll('a[data-mail]')].find(a => headers.has(a.dataset.mail));
       if (!link) break;
       const id = link.dataset.mail;
       if (!headers.has(id)) {
@@ -700,7 +699,10 @@ async function mails() {
     heading = false;
   }
 }
-new MutationObserver(mails).observe(main, {childList:true, subtree:true});
+new MutationObserver(() => {
+  for (const a of main.querySelectorAll('a[data-mail]:not([data-shown])')) onScreen.observe(a);
+  mails();
+}).observe(main, {childList:true, subtree:true});
 // Fills the Maintainers section: fetches the MAINTAINERS file of the commit
 // when Wasm does not hold it yet.
 let maintained = false;

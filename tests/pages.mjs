@@ -76,9 +76,10 @@ test('Pages works under /kex/ on a server that ignores Range and preserves deep 
   await page.goto(`${base}#/linux/${rev}/kernel/sched/core.c:L6775`);
   await page.waitForSelector('[data-range=L6775] .selected');
   // The directory table, the listings of three directories and one file, each in at most two chunks,
-  // and the chunks with the history index and the line index when their requests have already left.
+  // the chunks with the history index and the line index when their requests have already left,
+  // and the chunk with the mail index when a link to a mail is already on the screen.
   const chunks = requests.filter(([path]) => path.startsWith('data/pack/'));
-  assert.ok(chunks.length <= 7, `${chunks.length} chunks for the first view`);
+  assert.ok(chunks.length <= 8, `${chunks.length} chunks for the first view`);
   assert.equal(new Set(chunks.map(([path]) => path)).size, chunks.length, 'a chunk was fetched twice');
   await page.waitForSelector('#mails article a[href^="https://lore.kernel.org/all/"]');
   await page.waitForSelector('#changes article a[href^="https://lore.kernel.org/all/"]');

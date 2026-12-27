@@ -681,9 +681,8 @@ test('a commit of the Mailing list opens the thread of its mail and the other ve
   // The link to a mail names the sender, the date and the subject of the mail itself,
   // and the line of the commit names the author of the commit.
   const linked = `#mails article a.meta[href="https://lore.kernel.org/all/${second}/"]`;
-  // Nothing of the mail index is fetched before the pointer reaches the panel.
-  assert.equal(await p.textContent(linked), 'Mail');
-  await p.hover('#mails summary');
+  // A link is filled when it is on the screen, without a click or a pointer.
+  await p.locator(linked).scrollIntoViewIfNeeded();
   await p.waitForSelector(`${linked}:has-text("From:")`);
   assert.equal(await p.textContent(linked), 'From: Sample Sender <sender@example.org> · 2024-08-09 · [PATCH v2] sched/core: Introduce SM_IDLE and an idle re-entry fast-path in __schedule()');
   assert.match(await p.textContent(`#mails article:has(${linked.slice(15)}) a.meta:has-text("Commit:")`), /^Commit: .+ · \d{4}-\d\d-\d\d$/);
